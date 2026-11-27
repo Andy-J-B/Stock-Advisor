@@ -218,6 +218,12 @@ def init_db(skip_migration: bool = False):
         ],
         safe=True,
     )
+    # Versioned migrations own the schema going forward.  The legacy
+    # create_tables call above remains temporarily so older model modules keep
+    # working while the ledger migration is rolled out.
+    from src.migrations.runner import apply_pending
+
+    apply_pending(db)
     if not skip_migration:
         _migrate_from_json()
         _migrate_holdings_to_lots()

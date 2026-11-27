@@ -1,0 +1,12 @@
+"""Ordered migration package for the local SQLite database.
+
+Migrations are plain modules exposing ``VERSION``, ``DESCRIPTION`` and
+``up(db)`` / ``down(db)``.  The runner records applied versions in
+``schema_version`` and keeps an audit trail in ``migration_run``.
+"""
+
+from __future__ import annotations
+
+# Populated as migrations are added.  Kept here (instead of importing modules
+# from runner.py) to avoid import cycles with src.database.
+MIGRATIONS: list = []

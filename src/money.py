@@ -8,7 +8,7 @@ helpers so rounding is deterministic (ROUND_HALF_UP).
 
 from __future__ import annotations
 
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Any
 
@@ -105,4 +105,9 @@ def to_iso_date(value: Any) -> str:
 
 def utc_now_iso() -> str:
     """Return the current UTC timestamp as ``YYYY-MM-DDTHH:MM:SSZ``."""
-    return datetime.utcnow().replace(microsecond=0).isoformat() + "Z"
+    return (
+        datetime.now(timezone.utc)
+        .replace(microsecond=0)
+        .isoformat()
+        .replace("+00:00", "Z")
+    )

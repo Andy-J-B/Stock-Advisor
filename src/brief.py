@@ -24,7 +24,6 @@ from src.config import load_brief_weights
 from src.database import (
     get_watchlist,
     init_db,
-    Account,
 )
 
 log = logging.getLogger(__name__)
@@ -353,12 +352,13 @@ def compute_composite(
 
 def _get_all_tickers() -> list[str]:
     """Return holdings ∪ watchlist, deduplicated."""
+    from src import portfolio
+
     init_db()
     tickers: set[str] = set()
 
-    for acc in Account.select():
-        for h in acc.holdings:
-            tickers.add(h.ticker)
+    for acc_data in portfolio.load()["accounts"].values():
+        tickers.update(acc_data.get("holdings", {}).keys())
 
     for t in get_watchlist():
         tickers.add(t)
@@ -468,10 +468,12 @@ def _signal_agreement(s: TickerScore) -> str:
 
 def _get_holdings_map() -> dict[str, dict]:
     """Return {ticker: {"shares": float, "account": str}} for current holdings."""
+    from src import portfolio
+
     holdings: dict[str, dict] = {}
-    for acc in Account.select():
-        for h in acc.holdings:
-            holdings[h.ticker] = {"shares": h.shares, "account": acc.name}
+    for acc_name, acc_data in portfolio.load()["accounts"].items():
+        for ticker, h in acc_data.get("holdings", {}).items():
+            holdings[ticker] = {"shares": h["shares"], "account": acc_name}
     return holdings
 
 
@@ -1423,17 +1425,26 @@ def _upsert_portfolio_holdings(client, rest_url, headers, snap: dict) -> None:
     fresh CI runner) so the nightly brief cannot wipe the remote portfolio
     mirror that was populated from a previous local --persist.
     """
-    from src.database import init_db, Account
+    from src import portfolio
 
     init_db()
     local = [
-        {"account": acc.name, "ticker": h.ticker, "shares": h.shares, "avg_price": h.avg_price}
-        for acc in Account.select()
-        for h in acc.holdings
+        {
+            "account": acc_name,
+            "ticker": ticker,
+            "shares": h["shares"],
+            "avg_price": h["avg_price"],
+        }
+        for acc_name, acc_data in portfolio.load()["accounts"].items()
+        for ticker, h in acc_data.get("holdings", {}).items()
     ]
     accounts = [
-        {"account": acc.name, "cash": acc.cash, "initial_cash": acc.initial_cash}
-        for acc in Account.select()
+        {
+            "account": acc_name,
+            "cash": acc_data.get("cash", 0.0),
+            "initial_cash": acc_data.get("initial_cash", 0.0),
+        }
+        for acc_name, acc_data in portfolio.load()["accounts"].items()
     ]
 
     # Fresh CI runner has no local portfolio — don't wipe the remote mirror.

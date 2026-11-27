@@ -14,12 +14,7 @@ from src.database import (
     cache_get,
     cache_set,
     CacheEntry,
-    Account,
-    Holding,
-    Transaction,
-    NetWorthSnapshot,
-    Setting,
-    Watchlist,
+    ALL_MODELS,
 )
 
 
@@ -33,9 +28,7 @@ def memory_db():
     db.connect()
     init_db(skip_migration=True)
     yield
-    db.drop_tables(
-        [Account, Holding, Transaction, NetWorthSnapshot, Setting, Watchlist, CacheEntry]
-    )
+    db.drop_tables(list(reversed(ALL_MODELS)), safe=True)
     db.close()
     db.init(original)
 

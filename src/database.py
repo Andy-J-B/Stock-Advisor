@@ -1,26 +1,45 @@
+"""SQLite models for the lot-level ledger (schema v2).
+
+Money is stored as integer cents, share quantities as integer micro-shares and
+FX rates as integer e-8 values.  See :mod:`src.money` for the conversion
+helpers.  ``Account.cash`` and ``Holding`` are intentionally gone: cash and
+positions are derived from the append-only ``txn`` / ``lot`` ledger.
+"""
+
 from __future__ import annotations
 
 import json
-from datetime import date, datetime
+import logging
+import os
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
 from peewee import (
-    SqliteDatabase,
-    Model,
-    CharField,
-    FloatField,
-    DateTimeField,
-    DateField,
-    ForeignKeyField,
-    TextField,
+    AutoField,
+    BigIntegerField,
     BooleanField,
+    CharField,
+    CompositeKey,
+    FloatField,
+    ForeignKeyField,
+    IntegerField,
+    Model,
+    SqliteDatabase,
+    TextField,
 )
+
+from src.instruments import infer_currency, infer_exchange, normalise_symbol
+from src.money import utc_now_iso
+
+log = logging.getLogger(__name__)
 
 DATA_DIR = Path(__file__).parent.parent / "data"
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 
-db = SqliteDatabase(DATA_DIR / "portfolio.db")
+DB_PATH = Path(os.environ.get("STOCK_ADVISOR_DB", DATA_DIR / "portfolio.db"))
+
+db = SqliteDatabase(str(DB_PATH))
 
 
 class BaseModel(Model):
@@ -28,59 +47,171 @@ class BaseModel(Model):
         database = db
 
 
-class Account(BaseModel):
-    name = CharField(unique=True, max_length=10)
-    cash = FloatField(default=0.0)
-    initial_cash = FloatField(default=0.0)
-    currency = CharField(max_length=3, default="CAD")
-
-
-class Holding(BaseModel):
-    account = ForeignKeyField(Account, backref="holdings")
-    ticker = CharField(max_length=20)
-    shares = FloatField(default=0.0)
-    avg_price = FloatField(default=0.0)
+class SchemaVersion(BaseModel):
+    version = IntegerField(primary_key=True)
+    applied_at = TextField()
+    description = TextField()
+    checksum = TextField(null=True)
 
     class Meta:
-        indexes = ((("account", "ticker"), True),)
+        table_name = "schema_version"
+
+
+class Account(BaseModel):
+    id = AutoField()
+    name = CharField(unique=True, max_length=32)
+    currency = CharField(max_length=3, default="CAD")
+    kind = CharField(max_length=20, default="brokerage")
+    cost_basis_method = CharField(max_length=20, default="fifo")
+    initial_cash_cents = BigIntegerField(default=0)
+    opened_at = TextField(null=True)
+    is_active = BooleanField(default=True)
+    created_at = TextField(default=utc_now_iso)
+
+    class Meta:
+        table_name = "account"
+
+
+class Instrument(BaseModel):
+    id = AutoField()
+    symbol = CharField(max_length=32)
+    exchange = CharField(max_length=16, default="")
+    currency = CharField(max_length=3)
+    name = TextField(null=True)
+    asset_type = CharField(max_length=20, default="equity")
+    us_equivalent_symbol = CharField(max_length=32, null=True)
+    is_active = BooleanField(default=True)
+    created_at = TextField(default=utc_now_iso)
+
+    class Meta:
+        table_name = "instrument"
+        indexes = ((("symbol", "exchange"), True),)
 
 
 class Transaction(BaseModel):
+    id = AutoField()
     account = ForeignKeyField(Account, backref="transactions")
-    ticker = CharField(max_length=20, null=True)
+    instrument = ForeignKeyField(Instrument, backref="transactions", null=True)
     type = CharField(max_length=20)
-    shares = FloatField(default=0.0)
-    price = FloatField(default=0.0)
-    currency = CharField(max_length=3, default="USD")
-    fee = FloatField(default=0.0)
-    timestamp = DateTimeField(default=datetime.now)
-    notes = TextField(null=True)
-
-
-class PositionLot(BaseModel):
-    """Lot-level tracking for accurate cost basis."""
-
-    account = ForeignKeyField(Account, backref="lots")
-    holding = ForeignKeyField(Holding, backref="lots", null=True)
-    ticker = CharField(max_length=20)
-    quantity = FloatField(default=0.0)
-    remaining_quantity = FloatField(default=0.0)
-    cost_price = FloatField(default=0.0)
-    cost_currency = CharField(max_length=3, default="USD")
-    acquired_at = DateTimeField(default=datetime.now)
-    fee = FloatField(default=0.0)
-    lot_source = CharField(max_length=20, default="buy")
-    is_closed = BooleanField(default=False)
+    trade_date = TextField()
+    settle_date = TextField(null=True)
+    quantity_micros = BigIntegerField(default=0)
+    price_cents = BigIntegerField(default=0)
+    gross_cents = BigIntegerField(default=0)
+    fee_cents = BigIntegerField(default=0)
+    currency = CharField(max_length=3)
+    fx_rate_e8 = BigIntegerField(default=100_000_000)
+    cash_delta_cents = BigIntegerField(default=0)
+    transfer_group_id = TextField(null=True)
+    external_id = TextField(null=True)
+    note = TextField(null=True)
+    created_at = TextField(default=utc_now_iso)
 
     class Meta:
-        indexes = ((("ticker", "account", "acquired_at"), False),)
+        table_name = "txn"
+        indexes = (
+            (("account", "external_id"), True),
+            (("account", "trade_date"), False),
+            (("instrument", "trade_date"), False),
+            (("type", "trade_date"), False),
+        )
+
+
+class Lot(BaseModel):
+    id = AutoField()
+    account = ForeignKeyField(Account, backref="lots")
+    instrument = ForeignKeyField(Instrument, backref="lots")
+    open_txn = ForeignKeyField(Transaction, unique=True, backref="lot")
+    acquired_date = TextField()
+    original_quantity_micros = BigIntegerField()
+    remaining_quantity_micros = BigIntegerField()
+    cost_per_share_cents = BigIntegerField(default=0)
+    cost_currency = CharField(max_length=3)
+    original_cost_basis_cents = BigIntegerField(default=0)
+    remaining_cost_basis_cents = BigIntegerField(default=0)
+    original_cost_basis_account_cents = BigIntegerField(default=0)
+    remaining_cost_basis_account_cents = BigIntegerField(default=0)
+    fx_rate_e8 = BigIntegerField(default=100_000_000)
+    fee_cents_account = BigIntegerField(default=0)
+    source = CharField(max_length=20, default="buy")
+    is_estimated = BooleanField(default=False)
+    closed_at = TextField(null=True)
+
+    class Meta:
+        table_name = "lot"
+        indexes = (
+            (("account", "instrument", "remaining_quantity_micros"), False),
+            (("account", "instrument", "acquired_date"), False),
+        )
+
+
+class LotDisposal(BaseModel):
+    id = AutoField()
+    lot = ForeignKeyField(Lot, backref="disposals")
+    sell_txn = ForeignKeyField(Transaction, backref="disposals")
+    account = ForeignKeyField(Account, backref="disposals")
+    instrument = ForeignKeyField(Instrument, backref="disposals")
+    quantity_micros = BigIntegerField()
+    proceeds_cents = BigIntegerField(default=0)
+    cost_basis_cents = BigIntegerField(default=0)
+    realized_pnl_cents = BigIntegerField(default=0)
+    proceeds_instrument_cents = BigIntegerField(default=0)
+    cost_basis_instrument_cents = BigIntegerField(default=0)
+    realized_pnl_instrument_cents = BigIntegerField(default=0)
+    currency = CharField(max_length=3)
+    fx_rate_e8 = BigIntegerField(default=100_000_000)
+    realized_at = TextField()
+
+    class Meta:
+        table_name = "lot_disposal"
+        indexes = (
+            (("lot", "sell_txn"), True),
+            (("sell_txn",), False),
+            (("instrument", "realized_at"), False),
+        )
+
+
+class Dividend(BaseModel):
+    id = AutoField()
+    account = ForeignKeyField(Account, backref="dividends")
+    instrument = ForeignKeyField(Instrument, backref="dividends")
+    txn = ForeignKeyField(Transaction, unique=True, backref="dividend")
+    ex_date = TextField(null=True)
+    pay_date = TextField()
+    shares_micros = BigIntegerField(default=0)
+    amount_per_share_cents = BigIntegerField(default=0)
+    gross_cents = BigIntegerField(default=0)
+    withholding_cents = BigIntegerField(default=0)
+    net_cents = BigIntegerField(default=0)
+    currency = CharField(max_length=3)
+    fx_rate_e8 = BigIntegerField(default=100_000_000)
+    created_at = TextField(default=utc_now_iso)
+
+    class Meta:
+        table_name = "dividend"
+        indexes = ((("account", "pay_date"), False),)
+
+
+class CorporateAction(BaseModel):
+    id = AutoField()
+    instrument = ForeignKeyField(Instrument, backref="corporate_actions")
+    type = CharField(max_length=20)
+    effective_date = TextField()
+    ratio_e8 = BigIntegerField(null=True)
+    cash_per_share_cents = BigIntegerField(null=True)
+    from_symbol = CharField(max_length=32, null=True)
+    to_symbol = CharField(max_length=32, null=True)
+    processed_at = TextField(null=True)
+    note = TextField(null=True)
+
+    class Meta:
+        table_name = "corporate_action"
+        indexes = ((("instrument", "type", "effective_date"), True),)
 
 
 class PriceBar(BaseModel):
-    """Historical OHLCV price bars."""
-
-    ticker = CharField(max_length=20)
-    date = DateField()
+    instrument = ForeignKeyField(Instrument, backref="price_bars")
+    date = TextField()
     open = FloatField(null=True)
     high = FloatField(null=True)
     low = FloatField(null=True)
@@ -90,84 +221,86 @@ class PriceBar(BaseModel):
     source = CharField(max_length=20, default="yfinance")
 
     class Meta:
-        indexes = ((("ticker", "date"), True),)
-
-
-class CorporateAction(BaseModel):
-    ticker = CharField(max_length=20)
-    ex_date = DateField()
-    type = CharField(max_length=20)
-    ratio = FloatField(null=True)
-    amount = FloatField(null=True)
-    currency = CharField(max_length=3, default="USD")
-    processed = BooleanField(default=False)
-
-
-class Dividend(BaseModel):
-    account = ForeignKeyField(Account, backref="dividends")
-    ticker = CharField(max_length=20)
-    ex_date = DateField(null=True)
-    pay_date = DateField(null=True)
-    amount_per_share = FloatField(default=0.0)
-    total_amount = FloatField(default=0.0)
-    currency = CharField(max_length=3, default="USD")
-    received_at = DateTimeField(default=datetime.now)
-
-
-class RealizedPnL(BaseModel):
-    account = ForeignKeyField(Account, backref="realized_pnl")
-    ticker = CharField(max_length=20)
-    lot = ForeignKeyField(PositionLot, backref="realized_trades", null=True)
-    quantity = FloatField(default=0.0)
-    cost_basis = FloatField(default=0.0)
-    proceeds = FloatField(default=0.0)
-    realized_gain_loss = FloatField(default=0.0)
-    currency = CharField(max_length=3, default="USD")
-    realized_at = DateTimeField(default=datetime.now)
-
-
-class PositionPerformanceDaily(BaseModel):
-    account = ForeignKeyField(Account, backref="daily_perf")
-    ticker = CharField(max_length=20)
-    date = DateField()
-    shares = FloatField(default=0.0)
-    price_close = FloatField(default=0.0)
-    value_local = FloatField(default=0.0)
-    value_cad = FloatField(default=0.0)
-    cost_basis_cad = FloatField(default=0.0)
-    unrealized_pnl_cad = FloatField(default=0.0)
-    realized_pnl_cad = FloatField(default=0.0)
-    day_pnl_cad = FloatField(default=0.0)
-    weight = FloatField(default=0.0)
-
-    class Meta:
-        indexes = ((("account", "ticker", "date"), True),)
-
-
-class NetWorthSnapshot(BaseModel):
-    date = DateField(unique=True)
-    value = FloatField()
-    invested = FloatField(default=0.0)
-    cash = FloatField(default=0.0)
-    cost_basis = FloatField(default=0.0)
-    day_change = FloatField(default=0.0)
-    return_pct = FloatField(default=0.0)
-    all_time_pct = FloatField(default=0.0)
-    fx_usd_cad = FloatField(default=1.35)
+        table_name = "price_bar"
+        primary_key = CompositeKey("instrument", "date")
+        indexes = ((("date",), False),)
 
 
 class FxRate(BaseModel):
-    date = DateField()
-    pair = CharField(max_length=10)
-    rate = FloatField(default=1.0)
+    date = TextField()
+    base = CharField(max_length=3)
+    quote = CharField(max_length=3)
+    rate_e8 = BigIntegerField()
+    source = CharField(max_length=20, null=True)
 
     class Meta:
-        indexes = ((("date", "pair"), True),)
+        table_name = "fx_rate"
+        primary_key = CompositeKey("date", "base", "quote")
+
+
+class Watchlist(BaseModel):
+    instrument = ForeignKeyField(Instrument, primary_key=True, backref="watchlist")
+    added_at = TextField(default=utc_now_iso)
+
+    class Meta:
+        table_name = "watchlist"
+
+
+class Setting(BaseModel):
+    key = CharField(primary_key=True, max_length=80)
+    value = TextField()
+
+    class Meta:
+        table_name = "setting"
+
+
+class CacheEntry(BaseModel):
+    key = CharField(primary_key=True, max_length=256)
+    value = TextField()
+    fetched_at = TextField(default=utc_now_iso)
+
+    class Meta:
+        table_name = "cache_entry"
+
+
+class PortfolioSnapshot(BaseModel):
+    id = AutoField()
+    snapshot_date = TextField()
+    account = ForeignKeyField(Account, backref="snapshots", null=True)
+    net_worth_cents = BigIntegerField(default=0)
+    invested_cents = BigIntegerField(default=0)
+    cash_cents = BigIntegerField(default=0)
+    cost_basis_cents = BigIntegerField(default=0)
+    day_change_cents = BigIntegerField(default=0)
+    fx_rate_e8 = BigIntegerField(default=100_000_000)
+    created_at = TextField(default=utc_now_iso)
+
+    class Meta:
+        table_name = "portfolio_snapshot"
+        indexes = ((("snapshot_date", "account"), True),)
+
+
+class PositionSnapshot(BaseModel):
+    id = AutoField()
+    snapshot = ForeignKeyField(PortfolioSnapshot, backref="positions")
+    account = ForeignKeyField(Account, backref="position_snapshots")
+    instrument = ForeignKeyField(Instrument, backref="position_snapshots")
+    shares_micros = BigIntegerField(default=0)
+    price_cents = BigIntegerField(null=True)
+    value_cents = BigIntegerField(null=True)
+    cost_basis_cents = BigIntegerField(null=True)
+    unrealized_pnl_cents = BigIntegerField(null=True)
+    realized_pnl_cents = BigIntegerField(default=0)
+    weight_e6 = BigIntegerField(default=0)
+
+    class Meta:
+        table_name = "position_snapshot"
+        indexes = ((("snapshot", "account", "instrument"), True),)
 
 
 class Recommendation(BaseModel):
-    ticker = CharField(max_length=20)
-    run_date = DateField()
+    ticker = CharField(max_length=32)
+    run_date = TextField()
     action = CharField(max_length=20)
     score = FloatField(default=0.0)
     rationale = TextField()
@@ -176,177 +309,160 @@ class Recommendation(BaseModel):
     outcome_1d = TextField(null=True)
     outcome_7d = TextField(null=True)
     outcome_30d = TextField(null=True)
-    created_at = DateTimeField(default=datetime.now)
+    instrument = ForeignKeyField(Instrument, backref="recommendations", null=True)
+    created_at = TextField(default=utc_now_iso)
+
+    class Meta:
+        table_name = "recommendation"
 
 
-class Setting(BaseModel):
-    key = CharField(unique=True, max_length=50)
-    value = TextField()
-
-
-class Watchlist(BaseModel):
-    ticker = CharField(unique=True, max_length=20)
-    added_at = DateTimeField(default=datetime.now)
-
-
-class CacheEntry(BaseModel):
-    key = CharField(unique=True, max_length=256)
-    value = TextField()
-    fetched_at = DateTimeField(default=datetime.now)
+ALL_MODELS = [
+    Account,
+    Instrument,
+    Transaction,
+    Lot,
+    LotDisposal,
+    Dividend,
+    CorporateAction,
+    PriceBar,
+    FxRate,
+    Watchlist,
+    Setting,
+    CacheEntry,
+    PortfolioSnapshot,
+    PositionSnapshot,
+    Recommendation,
+]
 
 
 def init_db(skip_migration: bool = False):
+    """Connect, apply pending migrations and optionally import legacy JSON."""
     if db.is_closed():
         db.connect()
-    db.create_tables(
-        [
-            Account,
-            Holding,
-            Transaction,
-            PositionLot,
-            PriceBar,
-            CorporateAction,
-            Dividend,
-            RealizedPnL,
-            PositionPerformanceDaily,
-            NetWorthSnapshot,
-            FxRate,
-            Recommendation,
-            Setting,
-            Watchlist,
-            CacheEntry,
-        ],
-        safe=True,
-    )
-    # Versioned migrations own the schema going forward.  The legacy
-    # create_tables call above remains temporarily so older model modules keep
-    # working while the ledger migration is rolled out.
+    db.execute_sql("PRAGMA foreign_keys = ON")
+    if str(db.database) != ":memory:":
+        try:
+            db.execute_sql("PRAGMA journal_mode = WAL")
+        except Exception:
+            pass
+
     from src.migrations.runner import apply_pending
 
     apply_pending(db)
     if not skip_migration:
         _migrate_from_json()
-        _migrate_holdings_to_lots()
 
 
 def _migrate_from_json():
-    """One-time migration of existing JSON data into SQLite."""
-    if db.database != str(DATA_DIR / "portfolio.db"):
+    """One-time import of legacy ``data/portfolio.json`` on a fresh v2 database."""
+    if str(db.database) != str(DB_PATH):
         return
     if Account.select().count() > 0:
         return
 
     portfolio_file = DATA_DIR / "portfolio.json"
     settings_file = DATA_DIR / "settings.json"
+    if not portfolio_file.exists():
+        return
 
-    if portfolio_file.exists():
+    try:
+        from src.ledger import Ledger
+        from src.money import to_cents
+
+        ledger = Ledger()
         with open(portfolio_file) as f:
             data = json.load(f)
-
+        migration_date = datetime.now().date().isoformat()
         for acc_name, acc_data in data.get("accounts", {}).items():
-            account = Account.get_or_create(
-                name=acc_name.upper(),
-                defaults={
-                    "cash": acc_data.get("cash", 0.0),
-                    "initial_cash": acc_data.get("initial_cash", 0.0),
-                },
-            )[0]
-            if account.cash == 0.0 and account.initial_cash == 0.0:
-                account.cash = acc_data.get("cash", 0.0)
-                account.initial_cash = acc_data.get("initial_cash", 0.0)
+            account = ledger.ensure_account(
+                acc_name.upper(),
+                currency=acc_name.upper() if acc_name.upper() in ("USD", "CAD") else "CAD",
+            )
+            cash = float(acc_data.get("cash", 0.0))
+            initial = float(acc_data.get("initial_cash", 0.0))
+            if initial:
+                account.initial_cash_cents = to_cents(initial)
                 account.save()
-
+            if cash:
+                ledger.record_opening(account, cash, migration_date, note="Imported from portfolio.json")
             for ticker, h in acc_data.get("holdings", {}).items():
-                Holding.get_or_create(
-                    account=account,
-                    ticker=ticker.upper(),
-                    defaults={"shares": h["shares"], "avg_price": h["avg_price"]},
+                ledger.record_buy(
+                    account,
+                    ticker,
+                    float(h.get("shares", 0.0)),
+                    float(h.get("avg_price", 0.0)),
+                    currency=account.currency,
+                    trade_date=migration_date,
+                    note="Imported from portfolio.json",
                 )
-
-        # Migrate net worth history
-        history_file = DATA_DIR / "history.json"
-        if history_file.exists():
-            with open(history_file) as f:
-                history = json.load(f)
-            for date_str, val in history.items():
-                NetWorthSnapshot.get_or_create(
-                    date=date.fromisoformat(date_str),
-                    defaults={"value": val},
+        if settings_file.exists():
+            with open(settings_file) as f:
+                settings = json.load(f)
+            for key, val in settings.items():
+                Setting.get_or_create(
+                    key=key,
+                    defaults={"value": json.dumps(val) if isinstance(val, dict) else str(val)},
                 )
-
-    if settings_file.exists():
-        with open(settings_file) as f:
-            settings = json.load(f)
-        for key, val in settings.items():
-            if isinstance(val, dict):
-                Setting.get_or_create(key=key, defaults={"value": json.dumps(val)})
-            else:
-                Setting.get_or_create(key=key, defaults={"value": str(val)})
+        log.info("Imported legacy portfolio.json into the v2 ledger")
+    except Exception as exc:
+        log.warning("Could not import legacy portfolio.json: %s", exc)
 
 
-def _migrate_holdings_to_lots():
-    """Create lots from existing holdings if none exist."""
+# ---------------------------------------------------------------------------
+# Watchlist helpers (instrument-backed, symbol-facing)
+# ---------------------------------------------------------------------------
+
+
+def _instrument_for_symbol(symbol: str) -> Optional[Instrument]:
+    text = normalise_symbol(symbol)
     try:
-        if PositionLot.select().count() > 0:
-            return
-        for acc in Account.select():
-            for h in acc.holdings:
-                if h.shares <= 0:
-                    continue
-                lot, created = PositionLot.get_or_create(
-                    account=acc,
-                    holding=h,
-                    ticker=h.ticker,
-                    quantity=h.shares,
-                    defaults={
-                        "remaining_quantity": h.shares,
-                        "cost_price": h.avg_price,
-                        "cost_currency": "USD" if acc.name == "USD" else "CAD",
-                        "acquired_at": datetime.now(),
-                        "lot_source": "migration",
-                    },
-                )
-                if not created and lot.remaining_quantity == 0:
-                    lot.remaining_quantity = h.shares
-                    lot.quantity = h.shares
-                    lot.cost_price = h.avg_price
-                    lot.save()
+        return (
+            Instrument.select()
+            .where(Instrument.symbol == text)
+            .order_by(Instrument.id)
+            .first()
+        )
     except Exception:
-        pass
-
-
-# ---------------------------------------------------------------------------
-# Cache helpers – generic key/value cache backed by SQLite
-# ---------------------------------------------------------------------------
-
-# ---------------------------------------------------------------------------
-# Watchlist helpers
-# ---------------------------------------------------------------------------
+        return None
 
 
 def get_watchlist() -> list[str]:
-    """Return the list of tickers on the watchlist."""
-    return [w.ticker for w in Watchlist.select().order_by(Watchlist.added_at)]
+    """Return watchlist symbols ordered by when they were added."""
+    query = (
+        Watchlist.select(Watchlist, Instrument)
+        .join(Instrument)
+        .order_by(Watchlist.added_at, Instrument.symbol)
+    )
+    return [w.instrument.symbol for w in query]
 
 
 def add_to_watchlist(ticker: str) -> bool:
-    """Add a ticker to the watchlist. Returns True if added, False if already present."""
-    _, created = Watchlist.get_or_create(ticker=ticker.upper().strip())
+    """Add a ticker to the watchlist. Returns True if newly added."""
+    symbol = normalise_symbol(ticker)
+    if not symbol:
+        return False
+    instrument = _instrument_for_symbol(symbol)
+    if instrument is None:
+        instrument = Instrument.create(
+            symbol=symbol,
+            exchange=infer_exchange(symbol),
+            currency=infer_currency(symbol),
+        )
+    _, created = Watchlist.get_or_create(instrument=instrument)
     return created
 
 
 def remove_from_watchlist(ticker: str) -> bool:
     """Remove a ticker from the watchlist. Returns True if removed."""
-    try:
-        w = Watchlist.get(Watchlist.ticker == ticker.upper().strip())
-        w.delete_instance()
-        return True
-    except Watchlist.DoesNotExist:
+    instrument = _instrument_for_symbol(ticker)
+    if instrument is None:
         return False
+    deleted = Watchlist.delete().where(Watchlist.instrument == instrument).execute()
+    return bool(deleted)
 
 
 # ---------------------------------------------------------------------------
-# Cache helpers – generic key/value cache backed by SQLite
+# Cache helpers
 # ---------------------------------------------------------------------------
 
 
@@ -354,10 +470,14 @@ def cache_get(key: str, ttl_seconds: int) -> Optional[Any]:
     """Return cached value if fresh, else None."""
     try:
         entry = CacheEntry.get(CacheEntry.key == key)
-        age = (datetime.now() - entry.fetched_at).total_seconds()
+        fetched = entry.fetched_at
+        if isinstance(fetched, str):
+            fetched = datetime.fromisoformat(fetched.replace("Z", ""))
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        age = (now - fetched).total_seconds()
         if age < ttl_seconds:
             return json.loads(entry.value)
-    except (CacheEntry.DoesNotExist, json.JSONDecodeError):
+    except (CacheEntry.DoesNotExist, json.JSONDecodeError, ValueError, TypeError):
         pass
     return None
 
@@ -365,39 +485,26 @@ def cache_get(key: str, ttl_seconds: int) -> Optional[Any]:
 def cache_set(key: str, value: Any) -> None:
     """Store a JSON-serializable value in the cache (upsert)."""
     serialized = json.dumps(value)
+    now = utc_now_iso()
     entry, created = CacheEntry.get_or_create(
         key=key,
-        defaults={"value": serialized, "fetched_at": datetime.now()},
+        defaults={"value": serialized, "fetched_at": now},
     )
     if not created:
         entry.value = serialized
-        entry.fetched_at = datetime.now()
+        entry.fetched_at = now
         entry.save()
 
 
-def _migrate_holdings_to_lots():
-    """Create lots from existing holdings if none exist."""
-    try:
-        if PositionLot.select().count() > 0:
-            return
-        for acc in Account.select():
-            for h in acc.holdings:
-                if h.shares <= 0:
-                    continue
-                PositionLot.get_or_create(
-                    account=acc,
-                    holding=h,
-                    ticker=h.ticker,
-                    quantity=h.shares,
-                    defaults={
-                        "remaining_quantity": h.shares,
-                        "cost_price": h.avg_price,
-                        "cost_currency": getattr(acc, "currency", "USD")
-                        if acc.name == "USD"
-                        else "CAD",
-                        "acquired_at": datetime.now(),
-                        "lot_source": "migration",
-                    },
-                )
-    except Exception:
-        pass
+def backup_db() -> Optional[Path]:
+    """Back up the local database file (used by ``migrate-db``)."""
+    from src.migrations.runner import backup_db as _backup
+
+    return _backup(db)
+
+
+def reconcile(account: str | None = None) -> list[dict]:
+    """Compatibility wrapper around :meth:`src.ledger.Ledger.reconcile`."""
+    from src.ledger import Ledger
+
+    return Ledger().reconcile(account)

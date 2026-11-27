@@ -6,78 +6,74 @@ from typing import Any
 from src.database import (
     init_db,
     Account,
-    Holding,
-    NetWorthSnapshot,
+    Instrument,
     PriceBar,
 )
+from src.instruments import normalise_symbol
+from src.ledger import Ledger
 
 
 class SqlitePortfolioRepo:
     def get_accounts(self) -> list[dict[str, Any]]:
         init_db()
+        ledger = Ledger()
         return [
             {
                 "name": a.name,
-                "cash": a.cash,
-                "initial_cash": a.initial_cash,
-                "currency": getattr(a, "currency", "CAD"),
+                "cash": float(ledger.get_cash(a)),
+                "initial_cash": a.initial_cash_cents / 100.0,
+                "currency": a.currency,
             }
-            for a in Account.select()
+            for a in Account.select().order_by(Account.name)
         ]
 
     def get_holdings(self, account: str | None = None) -> list[dict[str, Any]]:
         init_db()
-        q = Holding.select()
-        if account:
-            q = q.join(Account).where(Account.name == account.upper())
+        ledger = Ledger()
         return [
             {
-                "account": h.account.name,
-                "ticker": h.ticker,
-                "shares": h.shares,
-                "avg_price": h.avg_price,
+                "account": position.account,
+                "ticker": position.symbol,
+                "shares": float(position.shares),
+                "avg_price": float(position.avg_cost),
+                "currency": position.currency,
+                "cost_basis": float(position.cost_basis),
             }
-            for h in q
+            for position in ledger.get_positions(account)
         ]
 
     def get_cash(self, account: str) -> float:
         init_db()
         try:
             a = Account.get(Account.name == account.upper())
-            return float(a.cash)
         except Account.DoesNotExist:
             return 0.0
+        return float(Ledger().get_cash(a))
 
     def get_net_worth_history(self) -> dict[str, float]:
+        from src import portfolio
+
         init_db()
-        return {
-            str(s.date): s.value for s in NetWorthSnapshot.select().order_by(NetWorthSnapshot.date)
-        }
+        return portfolio.get_history()
 
 
 class SqliteMarketRepo:
+    def _instrument(self, ticker: str) -> Instrument:
+        return Ledger().get_or_create_instrument(ticker)
+
     def get_price_bars(
         self, ticker: str, start: str | None = None, end: str | None = None
     ) -> list[dict[str, Any]]:
         init_db()
-        q = PriceBar.select().where(PriceBar.ticker == ticker.upper()).order_by(PriceBar.date)
+        instrument = self._instrument(ticker)
+        q = PriceBar.select().where(PriceBar.instrument == instrument).order_by(PriceBar.date)
         if start:
-            try:
-                from datetime import date as _date
-
-                q = q.where(PriceBar.date >= _date.fromisoformat(start))
-            except Exception:
-                pass
+            q = q.where(PriceBar.date >= start[:10])
         if end:
-            try:
-                from datetime import date as _date
-
-                q = q.where(PriceBar.date <= _date.fromisoformat(end))
-            except Exception:
-                pass
+            q = q.where(PriceBar.date <= end[:10])
         return [
             {
-                "ticker": b.ticker,
+                "ticker": instrument.symbol,
                 "date": str(b.date),
                 "open": b.open,
                 "high": b.high,
@@ -92,30 +88,30 @@ class SqliteMarketRepo:
 
     def save_price_bars(self, bars: list[dict[str, Any]]) -> int:
         init_db()
+        ledger = Ledger()
         count = 0
         for b in bars:
             try:
-                ticker = (b.get("ticker") or "").upper()
+                ticker = normalise_symbol(b.get("ticker") or "")
                 d = b.get("date")
                 if isinstance(d, str):
-                    d = date.fromisoformat(d)
+                    d = date.fromisoformat(d[:10])
                 elif isinstance(d, datetime):
                     d = d.date()
                 if not ticker or not d:
                     continue
-                PriceBar.get_or_create(
-                    ticker=ticker,
-                    date=d,
-                    defaults={
-                        "open": b.get("open"),
-                        "high": b.get("high"),
-                        "low": b.get("low"),
-                        "close": b.get("close"),
-                        "adj_close": b.get("adj_close") or b.get("close"),
-                        "volume": b.get("volume"),
-                        "source": b.get("source", "yfinance"),
-                    },
-                )
+                instrument = ledger.get_or_create_instrument(ticker)
+                PriceBar.replace(
+                    instrument=instrument,
+                    date=d.isoformat(),
+                    open=b.get("open"),
+                    high=b.get("high"),
+                    low=b.get("low"),
+                    close=b.get("close"),
+                    adj_close=b.get("adj_close") or b.get("close"),
+                    volume=b.get("volume"),
+                    source=b.get("source", "yfinance"),
+                ).execute()
                 count += 1
             except Exception:
                 continue

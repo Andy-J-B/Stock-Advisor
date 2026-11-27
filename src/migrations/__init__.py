@@ -9,4 +9,6 @@ from __future__ import annotations
 
 # Populated as migrations are added.  Kept here (instead of importing modules
 # from runner.py) to avoid import cycles with src.database.
-MIGRATIONS: list = []
+from src.migrations import m001_initial, m002_backfill
+
+MIGRATIONS: list = [m001_initial, m002_backfill]

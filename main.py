@@ -244,7 +244,8 @@ def sell_stock(
 
         console.print(f"[bold green]Sold {shares} {ticker}![/bold green]")
         console.print(
-            f"Proceeds added to CAD cash: [bold]${proceeds:,.2f}[/bold] (FX Rate: {rate:.4f})"
+            f"Proceeds added to {account.upper()} cash: [bold]${proceeds:,.2f}[/bold]"
+            f" (FX Rate: {rate:.4f})"
         )
     except ValueError as e:
         console.print(f"[red]Error: {e}[/red]")
@@ -276,7 +277,6 @@ def view_portfolio(
     current_portfolio = portfolio.load()
     for acc in ["USD", "CAD"]:
         portfolio.ensure_account_exists(current_portfolio, acc)
-    portfolio.save(current_portfolio)
     accounts = current_portfolio.get("accounts", {})
 
     if not accounts:

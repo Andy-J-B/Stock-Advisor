@@ -1,73 +1,156 @@
+"""Portfolio compatibility facade over the append-only ledger.
+
+The public functions keep the dict shape used by the CLI, brief, newsletter
+and advisor, but all state is now derived from :mod:`src.ledger`.
+"""
+
 from __future__ import annotations
 
+import warnings
 from datetime import date
+from decimal import Decimal
 from typing import Optional
 
 from src import data_client
 from src.database import (
-    init_db,
     Account,
-    Holding,
-    NetWorthSnapshot,
+    PortfolioSnapshot,
+    PositionSnapshot,
+    db,
+    init_db,
 )
+from src.instruments import infer_currency
+from src.ledger import Ledger, Position
+from src.money import from_cents, to_cents, to_e8
+
+_ONE_E8 = 100_000_000
+
+
+def _ledger() -> Ledger:
+    return Ledger()
+
+
+def _default_account_currency(name: str) -> str:
+    upper = (name or "").upper()
+    if upper in ("USD", "CAD"):
+        return upper
+    if len(upper) == 3 and upper.isalpha():
+        return upper
+    return "CAD"
+
+
+def _instrument_to_account_fx(
+    instrument_currency: str, account_currency: str, usd_cad: float
+) -> float:
+    source = (instrument_currency or account_currency).upper()
+    target = (account_currency or "CAD").upper()
+    if source == target:
+        return 1.0
+    if {source, target} == {"USD", "CAD"}:
+        return usd_cad if target == "CAD" else (1.0 / usd_cad if usd_cad else 1.0)
+    return 1.0
+
+
+def _net_contributions(account: Account) -> Decimal:
+    row = db.execute_sql(
+        "SELECT COALESCE(contributions_cents, 0) FROM v_net_contributions"
+        " WHERE account_id = ?",
+        (account.id,),
+    ).fetchone()
+    return from_cents(int(row[0] if row else 0))
+
+
+def _baseline(account: Account) -> Decimal:
+    if account.initial_cash_cents:
+        return from_cents(account.initial_cash_cents)
+    return _net_contributions(account)
 
 
 def load() -> dict:
-    """Returns the full portfolio dict (JSON-compatible structure for backward compat)."""
+    """Return the legacy portfolio dict, derived from the ledger."""
     init_db()
-    result = {"accounts": {}}
-    for acc in Account.select():
-        acc_data = {"holdings": {}, "cash": acc.cash, "initial_cash": acc.initial_cash}
-        for h in acc.holdings:
-            acc_data["holdings"][h.ticker] = {"shares": h.shares, "avg_price": h.avg_price}
-        result["accounts"][acc.name] = acc_data
+    ledger = _ledger()
+    result: dict = {"accounts": {}}
+    for acc in Account.select().order_by(Account.name):
+        holdings = {}
+        for position in ledger.get_positions(acc):
+            holdings[position.symbol] = {
+                "shares": float(position.shares),
+                "avg_price": float(position.avg_cost),
+                "currency": position.currency,
+                "cost_basis": float(position.cost_basis),
+                "lot_count": position.lot_count,
+            }
+        result["accounts"][acc.name] = {
+            "holdings": holdings,
+            "cash": float(ledger.get_cash(acc)),
+            "initial_cash": float(from_cents(acc.initial_cash_cents)),
+            "currency": acc.currency,
+        }
     if not result["accounts"]:
         for name in ["USD", "CAD"]:
-            result["accounts"][name] = {"holdings": {}, "cash": 0.0, "initial_cash": 0.0}
+            result["accounts"][name] = {
+                "holdings": {},
+                "cash": 0.0,
+                "initial_cash": 0.0,
+                "currency": name,
+            }
     return result
 
 
 def snapshot() -> dict:
-    """Live portfolio snapshot (all values in CAD) for the newsletter/CI.
-
-    Mirrors ``view-portfolio``: prices fetched in parallel and USD converted
-    to CAD. Returns rows + summary, or an empty snapshot when no holdings
-    exist locally (callers can fall back to a remote copy meanwhile).
-    """
+    """Live portfolio snapshot (all aggregate values in CAD)."""
     init_db()
+    ledger = _ledger()
     fx = data_client.get_usd_to_cad()
-    tickers = [h.ticker for acc in Account.select() for h in acc.holdings]
-    prices = data_client.get_current_prices_batch(tickers)
+
+    accounts = list(Account.select().order_by(Account.name))
+    tickers: list[str] = []
+    positions_by_account: dict[str, list[Position]] = {}
+    for acc in accounts:
+        positions = ledger.get_positions(acc)
+        positions_by_account[acc.name] = positions
+        tickers.extend(position.symbol for position in positions)
+    tickers = list(dict.fromkeys(tickers))
+    prices = data_client.get_current_prices_batch(tickers) if tickers else {}
 
     grand = {"value": 0.0, "cost": 0.0, "cash": 0.0, "initial": 0.0, "day_chg": 0.0}
     rows: list[dict] = []
-    for acc in Account.select():
-        multiplier = fx if acc.name == "USD" else 1.0
-        grand["cash"] += acc.cash * multiplier
-        grand["initial"] += acc.initial_cash * multiplier
-        for h in acc.holdings:
-            live, prev = prices.get(h.ticker, (0.0, 0.0))
-            cost = h.shares * h.avg_price
-            value = h.shares * live if live else cost
-            day_chg = (live - prev) * h.shares if prev else 0.0
+    for acc in accounts:
+        account_multiplier = fx if acc.currency.upper() == "USD" else 1.0
+        cash_account = float(ledger.get_cash(acc))
+        grand["cash"] += cash_account * account_multiplier
+        grand["initial"] += float(_baseline(acc)) * account_multiplier
+
+        for position in positions_by_account.get(acc.name, []):
+            live, prev = prices.get(position.symbol, (0.0, 0.0))
+            inst_fx = _instrument_to_account_fx(position.currency, acc.currency, fx)
+            live_account = live * inst_fx
+            prev_account = prev * inst_fx
+            shares = float(position.shares)
+            cost = float(position.cost_basis)
+            value = shares * live_account if live_account else cost
+            day_chg = (live_account - prev_account) * shares if prev_account else 0.0
             ret = value - cost
             rows.append(
                 {
-                    "ticker": h.ticker,
+                    "ticker": position.symbol,
                     "account": acc.name,
-                    "shares": h.shares,
-                    "avg_price": h.avg_price,
+                    "shares": shares,
+                    "avg_price": float(position.avg_cost),
                     "price": live,
+                    "price_account": live_account,
+                    "currency": position.currency,
                     "day_pct": ((live - prev) / prev * 100) if (prev and live) else 0.0,
-                    "day_chg_cad": day_chg * multiplier,
-                    "value_cad": value * multiplier,
+                    "day_chg_cad": day_chg * account_multiplier,
+                    "value_cad": value * account_multiplier,
                     "return_pct": (ret / cost * 100) if cost else 0.0,
-                    "return_cad": ret * multiplier,
+                    "return_cad": ret * account_multiplier,
                 }
             )
-            grand["value"] += value * multiplier
-            grand["cost"] += cost * multiplier
-            grand["day_chg"] += day_chg * multiplier
+            grand["value"] += value * account_multiplier
+            grand["cost"] += cost * account_multiplier
+            grand["day_chg"] += day_chg * account_multiplier
 
     net_worth = grand["value"] + grand["cash"]
     return {
@@ -93,42 +176,24 @@ def snapshot() -> dict:
 
 
 def save(data: dict):
-    """Pushes a full dict back into the database (used for backward compat)."""
-    init_db()
-    for acc_name, acc_data in data.get("accounts", {}).items():
-        account, _ = Account.get_or_create(
-            name=acc_name.upper(),
-            defaults={
-                "cash": acc_data.get("cash", 0.0),
-                "initial_cash": acc_data.get("initial_cash", 0.0),
-            },
-        )
-        account.cash = acc_data.get("cash", 0.0)
-        account.initial_cash = acc_data.get("initial_cash", 0.0)
-        account.save()
+    """Deprecated no-op for the old mutable JSON-shaped save.
 
-        existing = {h.ticker: h for h in account.holdings}
-        seen = set()
-        for ticker, h_data in acc_data.get("holdings", {}).items():
-            seen.add(ticker)
-            if ticker in existing:
-                h = existing[ticker]
-                h.shares = h_data["shares"]
-                h.avg_price = h_data["avg_price"]
-                h.save()
-            else:
-                Holding.create(
-                    account=account,
-                    ticker=ticker,
-                    shares=h_data["shares"],
-                    avg_price=h_data["avg_price"],
-                )
-        for ticker in set(existing) - seen:
-            existing[ticker].delete_instance()
+    The ledger is the source of truth; callers must use the explicit
+    ``add_position`` / ``sell_position`` / ``deposit_cash`` operations instead.
+    """
+    warnings.warn(
+        "portfolio.save() is deprecated; the ledger is append-only. "
+        "Use add_position/sell_position/deposit_cash/update_cash instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    init_db()
+    for acc_name in data.get("accounts", {}):
+        _ledger().ensure_account(acc_name, _default_account_currency(acc_name))
 
 
 def ensure_account_exists(portfolio_data: dict, account_name: str) -> tuple[dict, str]:
-    """Patches a dict to ensure an account exists (backward compat wrapper)."""
+    """Ensure an account exists in the dict and the ledger."""
     account_name = account_name.upper()
     if "accounts" not in portfolio_data:
         portfolio_data["accounts"] = {}
@@ -137,92 +202,74 @@ def ensure_account_exists(portfolio_data: dict, account_name: str) -> tuple[dict
             "holdings": {},
             "cash": 0.0,
             "initial_cash": 0.0,
+            "currency": _default_account_currency(account_name),
         }
     if "initial_cash" not in portfolio_data["accounts"][account_name]:
         portfolio_data["accounts"][account_name]["initial_cash"] = 0.0
-
-    # Ensure DB account also exists
-    Account.get_or_create(name=account_name, defaults={"cash": 0.0, "initial_cash": 0.0})
+    _ledger().ensure_account(account_name, _default_account_currency(account_name))
     return portfolio_data, account_name
 
 
 def set_initial_cash(account: str, amount: float):
-    Account.get_or_create(name=account.upper(), defaults={"cash": 0.0, "initial_cash": 0.0})
-    Account.update(initial_cash=float(amount)).where(Account.name == account.upper()).execute()
+    init_db()
+    acc = _ledger().ensure_account(account, _default_account_currency(account))
+    acc.initial_cash_cents = to_cents(amount)
+    acc.save()
     _auto_sync_portfolio()
 
 
 def deposit_cash(amount: float, currency: str, account: str = "CAD") -> tuple[float, float]:
-    """Deposit cash into an account (default: master CAD wallet).
-
-    USD deposits are auto-converted to CAD (at live rates) for CAD accounts;
-    USD-denominated accounts (e.g. the USD portfolio) accept USD directly.
-    Returns (final_amount_in_account_ccy, rate).
-    """
-    account = account.upper()
-    Account.get_or_create(name=account, defaults={"cash": 0.0, "initial_cash": 0.0})
-    dep_ccy = (currency or "USD").upper()
-
-    final_amt = amount
-    rate = 1.0
-    if account == "CAD" and dep_ccy == "USD":
-        rate = data_client.get_usd_to_cad()
-        final_amt = amount * rate
-    elif account != "CAD" and dep_ccy == "CAD":
-        # Convert the deposited CAD into the account's (USD) denomination.
-        rate = data_client.get_usd_to_cad()
-        final_amt = amount / rate
-
-    Account.update(cash=Account.cash + final_amt).where(Account.name == account).execute()
+    """Deposit cash; returns ``(amount_in_account_currency, display_rate)``."""
+    init_db()
+    acc = _ledger().ensure_account(account, _default_account_currency(account))
+    _, final_amount, display_rate = _ledger().record_deposit(
+        acc, amount, currency, trade_date=date.today()
+    )
     _auto_sync_portfolio()
-    return final_amt, rate
+    return float(final_amount), float(display_rate)
 
 
-def sell_position(account: str, ticker: str, shares: float, price: float) -> tuple[float, float]:
-    account = account.upper()
-    ticker = ticker.upper()
-
-    try:
-        acc = Account.get(Account.name == account)
-    except Account.DoesNotExist:
-        raise ValueError(f"Account '{account}' not found.")
-
-    try:
-        holding = Holding.get(account=acc, ticker=ticker)
-    except Holding.DoesNotExist:
-        raise ValueError(f"Position {ticker} not found in {account} account.")
-
-    if holding.shares < shares:
-        raise ValueError(f"Insufficient shares of {ticker} in {account} account.")
-
-    proceeds = shares * price
-    rate = data_client.get_usd_to_cad() if account == "USD" else 1.0
-    final_proceeds = proceeds * rate
-
-    holding.shares -= shares
-    if holding.shares <= 0:
-        holding.delete_instance()
-    else:
-        holding.save()
-
-    Account.update(cash=Account.cash + final_proceeds).where(Account.name == "CAD").execute()
+def sell_position(
+    account: str,
+    ticker: str,
+    shares: float,
+    price: float,
+    trade_date=None,
+    fee: float = 0,
+    fx_rate: float | None = None,
+    note: str | None = None,
+) -> tuple[float, float]:
+    """Sell shares. Proceeds stay in the selling account (accounting fix)."""
+    init_db()
+    result = _ledger().record_sell(
+        account,
+        ticker,
+        shares,
+        price,
+        trade_date=trade_date,
+        fee=fee,
+        fx_rate=fx_rate,
+        note=note,
+    )
     _auto_sync_portfolio()
-
-    return final_proceeds, rate
+    return float(result["proceeds"]), float(result["fx_rate"])
 
 
 def update_cash(account: str, amount: float):
-    Account.get_or_create(name=account.upper(), defaults={"cash": 0.0, "initial_cash": 0.0})
-    Account.update(cash=float(amount)).where(Account.name == account.upper()).execute()
+    """Set an absolute cash target by writing an adjustment transaction."""
+    init_db()
+    acc = _ledger().ensure_account(account, _default_account_currency(account))
+    _ledger().adjust_cash(acc, amount, trade_date=date.today())
     _auto_sync_portfolio()
 
 
 def get_cash(account: str) -> float:
+    init_db()
     try:
         acc = Account.get(Account.name == account.upper())
-        return acc.cash
     except Account.DoesNotExist:
         return 0.0
+    return float(_ledger().get_cash(acc))
 
 
 def _auto_sync_portfolio():
@@ -236,95 +283,156 @@ def _auto_sync_portfolio():
 
 
 def add_position(
-    account: str, ticker: str, shares: float, price: float, currency: Optional[str] = None
+    account: str,
+    ticker: str,
+    shares: float,
+    price: float,
+    currency: Optional[str] = None,
+    trade_date=None,
+    fee: float = 0,
+    fx_rate: float | None = None,
+    note: str | None = None,
 ):
-    account = account.upper()
-    ticker = ticker.upper()
-    acc, _ = Account.get_or_create(name=account, defaults={"cash": 0.0, "initial_cash": 0.0})
-
-    holding, created = Holding.get_or_create(
-        account=acc,
-        ticker=ticker,
-        defaults={"shares": shares, "avg_price": price},
+    init_db()
+    acc = _ledger().ensure_account(account, _default_account_currency(account))
+    _ledger().record_buy(
+        acc,
+        ticker,
+        shares,
+        price,
+        currency=currency or infer_currency(ticker),
+        trade_date=trade_date,
+        fee=fee,
+        fx_rate=fx_rate,
+        note=note,
     )
-    if not created:
-        total_shares = holding.shares + shares
-        total_cost = (holding.shares * holding.avg_price) + (shares * price)
-        holding.shares = total_shares
-        holding.avg_price = total_cost / total_shares
-        holding.save()
-
-    proceeds = shares * price
-    ccy = (currency or account).upper()
-    if ccy != account:
-        # Convert the purchase amount into the account's denomination.
-        rate = data_client.get_usd_to_cad()
-        proceeds = proceeds * rate if account == "CAD" else proceeds / rate
-    Account.update(cash=Account.cash - proceeds).where(Account.name == account).execute()
     _auto_sync_portfolio()
 
 
-def remove_position(account: str, ticker: str, shares: Optional[float] = None):
-    account = account.upper()
-    ticker = ticker.upper()
-
-    try:
-        acc = Account.get(Account.name == account)
-    except Account.DoesNotExist:
-        raise ValueError(f"Account '{account}' not found.")
-
-    try:
-        holding = Holding.get(account=acc, ticker=ticker)
-    except Holding.DoesNotExist:
-        raise ValueError(f"Position {ticker} not found in {account} account.")
-
-    if shares is None or shares >= holding.shares:
-        holding.delete_instance()
-    else:
-        holding.shares -= shares
-        holding.save()
+def remove_position(
+    account: str,
+    ticker: str,
+    shares: Optional[float] = None,
+    price: Optional[float] = None,
+    trade_date=None,
+):
+    init_db()
+    if price is not None:
+        result = _ledger().record_sell(
+            account, ticker, shares, price, trade_date=trade_date, note="Position removal"
+        )
+        _auto_sync_portfolio()
+        return result
+    result = _ledger().record_write_off(account, ticker, shares, trade_date=trade_date)
     _auto_sync_portfolio()
+    return result
 
 
 def get_account_holdings(account: str) -> dict:
+    init_db()
     try:
         acc = Account.get(Account.name == account.upper())
     except Account.DoesNotExist:
         return {}
-    return {h.ticker: {"shares": h.shares, "avg_price": h.avg_price} for h in acc.holdings}
+    return {
+        position.symbol: {
+            "shares": float(position.shares),
+            "avg_price": float(position.avg_cost),
+            "currency": position.currency,
+            "cost_basis": float(position.cost_basis),
+        }
+        for position in _ledger().get_positions(acc)
+    }
 
 
 def log_net_worth():
-    accounts = Account.select()
-    fx_rate = data_client.get_usd_to_cad()
-    total = 0.0
+    """Write an aggregate + per-account + per-position daily snapshot."""
+    init_db()
+    snap = snapshot()
+    today = date.today().isoformat()
+    ledger = _ledger()
+    fx = snap["fx_usd_cad"]
+    fx_e8 = to_e8(fx)
 
-    # Collect all tickers across accounts for batch pricing
-    all_tickers = []
-    accounts_with_holdings = []
-    for acc in accounts:
-        tickers = [h.ticker for h in acc.holdings]
-        if tickers:
-            accounts_with_holdings.append((acc, tickers))
-            all_tickers.extend(tickers)
-    all_tickers = list(dict.fromkeys(all_tickers))  # dedupe, preserve order
+    aggregate, _ = PortfolioSnapshot.get_or_create(
+        snapshot_date=today,
+        account=None,
+        defaults={
+            "net_worth_cents": to_cents(snap["net_worth"]),
+            "invested_cents": to_cents(snap["invested"]),
+            "cash_cents": to_cents(snap["cash"]),
+            "cost_basis_cents": to_cents(snap["cost"]),
+            "day_change_cents": to_cents(snap["day_chg"]),
+            "fx_rate_e8": fx_e8,
+        },
+    )
+    aggregate.net_worth_cents = to_cents(snap["net_worth"])
+    aggregate.invested_cents = to_cents(snap["invested"])
+    aggregate.cash_cents = to_cents(snap["cash"])
+    aggregate.cost_basis_cents = to_cents(snap["cost"])
+    aggregate.day_change_cents = to_cents(snap["day_chg"])
+    aggregate.fx_rate_e8 = fx_e8
+    aggregate.save()
 
-    prices = data_client.get_current_prices_batch(all_tickers) if all_tickers else {}
+    rows_by_account: dict[str, list[dict]] = {}
+    for row in snap["rows"]:
+        rows_by_account.setdefault(row["account"], []).append(row)
 
-    for acc, _ in accounts_with_holdings:
-        multiplier = fx_rate if acc.name == "USD" else 1.0
-        total += acc.cash * multiplier
-        for h in acc.holdings:
-            live_price, _ = prices.get(h.ticker, (0.0, 0.0))
-            if live_price > 0:
-                total += (h.shares * live_price) * multiplier
+    for acc in Account.select():
+        account_multiplier = fx if acc.currency.upper() == "USD" else 1.0
+        cash_cad = float(ledger.get_cash(acc)) * account_multiplier
+        acc_rows = rows_by_account.get(acc.name, [])
+        invested = sum(r["value_cad"] for r in acc_rows)
+        cost = sum(r["value_cad"] - r["return_cad"] for r in acc_rows)
+        day = sum(r["day_chg_cad"] for r in acc_rows)
+        snapshot_row, _ = PortfolioSnapshot.get_or_create(
+            snapshot_date=today,
+            account=acc,
+            defaults={
+                "net_worth_cents": to_cents(invested + cash_cad),
+                "invested_cents": to_cents(invested),
+                "cash_cents": to_cents(cash_cad),
+                "cost_basis_cents": to_cents(cost),
+                "day_change_cents": to_cents(day),
+                "fx_rate_e8": fx_e8,
+            },
+        )
+        snapshot_row.net_worth_cents = to_cents(invested + cash_cad)
+        snapshot_row.invested_cents = to_cents(invested)
+        snapshot_row.cash_cents = to_cents(cash_cad)
+        snapshot_row.cost_basis_cents = to_cents(cost)
+        snapshot_row.day_change_cents = to_cents(day)
+        snapshot_row.fx_rate_e8 = fx_e8
+        snapshot_row.save()
 
-    today_str = date.today()
-    NetWorthSnapshot.get_or_create(date=today_str, defaults={"value": round(total, 2)})
-    NetWorthSnapshot.update(value=round(total, 2)).where(
-        NetWorthSnapshot.date == today_str
-    ).execute()
+        total_value = invested or 1.0
+        for position in ledger.get_positions(acc):
+            row = next((r for r in acc_rows if r["ticker"] == position.symbol), None)
+            value_cad = row["value_cad"] if row else float(position.cost_basis) * account_multiplier
+            cost_cad = value_cad - (row["return_cad"] if row else 0.0)
+            pos_snap, _ = PositionSnapshot.get_or_create(
+                snapshot=snapshot_row,
+                account=acc,
+                instrument=position.instrument_id,
+                defaults={},
+            )
+            pos_snap.shares_micros = position.shares_micros
+            pos_snap.price_cents = to_cents(row["price_account"]) if row else None
+            pos_snap.value_cents = to_cents(value_cad)
+            pos_snap.cost_basis_cents = to_cents(cost_cad)
+            pos_snap.unrealized_pnl_cents = to_cents(value_cad - cost_cad)
+            pos_snap.weight_e6 = int(round(value_cad / total_value * 1_000_000))
+            pos_snap.save()
 
 
 def get_history() -> dict:
-    return {str(s.date): s.value for s in NetWorthSnapshot.select().order_by(NetWorthSnapshot.date)}
+    init_db()
+    query = (
+        PortfolioSnapshot.select()
+        .where(PortfolioSnapshot.account.is_null(True))
+        .order_by(PortfolioSnapshot.snapshot_date)
+    )
+    return {
+        str(snapshot.snapshot_date): float(from_cents(snapshot.net_worth_cents))
+        for snapshot in query
+    }

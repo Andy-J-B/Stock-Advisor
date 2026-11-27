@@ -2,7 +2,7 @@
 
 import pandas as pd
 import pytest
-from src.database import init_db, db, Account, Holding, Setting
+from src.database import init_db, db, ALL_MODELS
 from src import brief
 
 
@@ -24,7 +24,7 @@ def memory_db(monkeypatch):
     )
     monkeypatch.setattr(brief.data_client, "get_usd_to_cad", lambda: 1.0)
     yield
-    db.drop_tables([Account, Holding, Setting])
+    db.drop_tables(list(reversed(ALL_MODELS)), safe=True)
     db.close()
     db.init(original)
 
@@ -230,8 +230,11 @@ def test_run_brief_handles_errors(monkeypatch):
 
 
 def test_run_brief_uses_holdings_and_watchlist(monkeypatch):
-    acc = Account.create(name="USD", cash=0.0, initial_cash=0.0)
-    Holding.create(account=acc, ticker="AAPL", shares=10, avg_price=150.0)
+    from src.ledger import Ledger
+
+    ledger = Ledger()
+    acc = ledger.ensure_account("USD", "USD")
+    ledger.record_buy(acc, "AAPL", 10, 150.0, currency="USD")
     from src.database import add_to_watchlist
 
     add_to_watchlist("NVDA")
@@ -488,10 +491,11 @@ def test_persist_portfolio_snapshot_payloads():
 
 
 def test_upsert_holdings_prunes_sold(monkeypatch, memory_db):
-    from src.database import Account, Holding
+    from src.ledger import Ledger
 
-    acc = Account.create(name="CAD", cash=0.0, initial_cash=0.0)
-    Holding.create(account=acc, ticker="MU.NE", shares=100, avg_price=40.0)
+    ledger = Ledger()
+    acc = ledger.ensure_account("CAD", "CAD")
+    ledger.record_buy(acc, "MU.NE", 100, 40.0, currency="CAD")
 
     deleted_urls = []
 

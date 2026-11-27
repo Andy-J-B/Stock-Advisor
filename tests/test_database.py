@@ -1,16 +1,20 @@
-"""Tests for the database module."""
+"""Tests for the v2 database models and helpers."""
 
 import pytest
+
 from src.database import (
-    init_db,
-    db,
+    ALL_MODELS,
     Account,
-    Holding,
-    NetWorthSnapshot,
+    Instrument,
+    Lot,
+    PortfolioSnapshot,
     Setting,
+    Transaction,
     Watchlist,
-    get_watchlist,
     add_to_watchlist,
+    db,
+    get_watchlist,
+    init_db,
     remove_from_watchlist,
 )
 
@@ -25,15 +29,17 @@ def memory_db():
     db.connect()
     init_db(skip_migration=True)
     yield
-    db.drop_tables([Account, Holding, NetWorthSnapshot, Setting, Watchlist])
+    db.drop_tables(list(reversed(ALL_MODELS)), safe=True)
     db.close()
     db.init(original)
 
 
 def test_tables_created():
     assert Account.table_exists()
-    assert Holding.table_exists()
-    assert NetWorthSnapshot.table_exists()
+    assert Instrument.table_exists()
+    assert Transaction.table_exists()
+    assert Lot.table_exists()
+    assert PortfolioSnapshot.table_exists()
     assert Setting.table_exists()
     assert Watchlist.table_exists()
 
@@ -45,47 +51,100 @@ def test_init_db_idempotent():
 
 
 def test_account_create_and_retrieve():
-    acc = Account.create(name="TEST", cash=100.0, initial_cash=500.0)
+    acc = Account.create(
+        name="TEST",
+        currency="CAD",
+        initial_cash_cents=50_000,
+    )
     assert acc.name == "TEST"
-    assert acc.cash == 100.0
-    assert acc.initial_cash == 500.0
+    assert acc.currency == "CAD"
+    assert acc.initial_cash_cents == 50_000
+    assert acc.cost_basis_method == "fifo"
 
 
 def test_account_unique_name():
-    Account.create(name="UNIQUE", cash=0.0, initial_cash=0.0)
+    Account.create(name="UNIQUE", currency="CAD")
     with pytest.raises(Exception):
-        Account.create(name="UNIQUE", cash=0.0, initial_cash=0.0)
+        Account.create(name="UNIQUE", currency="USD")
 
 
-def test_holding_relation():
-    acc = Account.create(name="HOLD_TEST", cash=0.0, initial_cash=0.0)
-    h = Holding.create(account=acc, ticker="AAPL", shares=10, avg_price=150.0)
-    assert h.ticker == "AAPL"
-    assert h.shares == 10
-    assert h.avg_price == 150.0
-    assert h.account.name == "HOLD_TEST"
-
-
-def test_holding_unique_per_account():
-    acc = Account.create(name="DUPE", cash=0.0, initial_cash=0.0)
-    Holding.create(account=acc, ticker="AAPL", shares=10, avg_price=150.0)
+def test_instrument_unique_symbol_exchange():
+    Instrument.create(symbol="AAPL", exchange="", currency="USD")
     with pytest.raises(Exception):
-        Holding.create(account=acc, ticker="AAPL", shares=5, avg_price=200.0)
+        Instrument.create(symbol="AAPL", exchange="", currency="USD")
 
 
-def test_same_ticker_different_accounts():
-    a1 = Account.create(name="A1", cash=0.0, initial_cash=0.0)
-    a2 = Account.create(name="A2", cash=0.0, initial_cash=0.0)
-    Holding.create(account=a1, ticker="AAPL", shares=10, avg_price=150.0)
-    Holding.create(account=a2, ticker="AAPL", shares=5, avg_price=200.0)
-    assert Holding.select().where(Holding.ticker == "AAPL").count() == 2
+def test_same_symbol_different_exchange():
+    Instrument.create(symbol="AAPL", exchange="", currency="USD")
+    Instrument.create(symbol="AAPL", exchange="TO", currency="CAD")
+    assert Instrument.select().where(Instrument.symbol == "AAPL").count() == 2
+
+
+def test_transaction_and_lot_relation():
+    acc = Account.create(name="HOLD_TEST", currency="USD")
+    inst = Instrument.create(symbol="AAPL", exchange="", currency="USD")
+    txn = Transaction.create(
+        account=acc,
+        instrument=inst,
+        type="buy",
+        trade_date="2026-01-02",
+        quantity_micros=10_000_000,
+        price_cents=15_000,
+        gross_cents=150_000,
+        currency="USD",
+        cash_delta_cents=-150_000,
+    )
+    lot = Lot.create(
+        account=acc,
+        instrument=inst,
+        open_txn=txn,
+        acquired_date="2026-01-02",
+        original_quantity_micros=10_000_000,
+        remaining_quantity_micros=10_000_000,
+        cost_per_share_cents=15_000,
+        cost_currency="USD",
+        original_cost_basis_cents=150_000,
+        remaining_cost_basis_cents=150_000,
+        original_cost_basis_account_cents=150_000,
+        remaining_cost_basis_account_cents=150_000,
+    )
+    assert lot.open_txn.id == txn.id
+    assert lot.account.name == "HOLD_TEST"
+    assert Lot.get(Lot.open_txn == txn).id == lot.id
+
+
+def test_lot_one_per_open_txn():
+    acc = Account.create(name="ONE_LOT", currency="USD")
+    inst = Instrument.create(symbol="MSFT", exchange="", currency="USD")
+    txn = Transaction.create(
+        account=acc,
+        instrument=inst,
+        type="buy",
+        trade_date="2026-01-02",
+        quantity_micros=1_000_000,
+        currency="USD",
+    )
+    kwargs = {
+        "account": acc,
+        "instrument": inst,
+        "open_txn": txn,
+        "acquired_date": "2026-01-02",
+        "original_quantity_micros": 1_000_000,
+        "remaining_quantity_micros": 1_000_000,
+        "cost_currency": "USD",
+    }
+    Lot.create(**kwargs)
+    with pytest.raises(Exception):
+        Lot.create(**kwargs)
 
 
 def test_net_worth_snapshot():
-    from datetime import date
-
-    ns = NetWorthSnapshot.create(date=date.today(), value=50000.0)
-    assert ns.value == 50000.0
+    ns = PortfolioSnapshot.create(
+        snapshot_date="2026-01-02",
+        net_worth_cents=5_000_000,
+        account=None,
+    )
+    assert ns.net_worth_cents == 5_000_000
 
 
 def test_setting_create():
@@ -98,23 +157,6 @@ def test_setting_unique_key():
     Setting.create(key="dup", value="v1")
     with pytest.raises(Exception):
         Setting.create(key="dup", value="v2")
-
-
-def test_backref_holdings():
-    acc = Account.create(name="BACKREF", cash=0.0, initial_cash=0.0)
-    Holding.create(account=acc, ticker="A", shares=1, avg_price=10.0)
-    Holding.create(account=acc, ticker="B", shares=2, avg_price=20.0)
-    assert acc.holdings.count() == 2
-    tickers = {h.ticker for h in acc.holdings}
-    assert tickers == {"A", "B"}
-
-
-def test_delete_account_leaves_orphan_holdings():
-    """Deleting an Account does not cascade-delete its Holdings by default in peewee."""
-    acc = Account.create(name="ORPHAN", cash=0.0, initial_cash=0.0)
-    Holding.create(account=acc, ticker="LEFT_BEHIND", shares=1, avg_price=10.0)
-    acc.delete_instance()
-    assert Holding.select().where(Holding.ticker == "LEFT_BEHIND").count() == 1
 
 
 # ---------------------------------------------------------------------------

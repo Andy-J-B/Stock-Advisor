@@ -15,7 +15,7 @@ from typing import Any
 from google import genai
 
 from src import data_client
-from src.database import init_db, Account
+from src.database import init_db
 from src.ticker_map import resolve_us_ticker
 from src.alpha_vantage import (
     get_company_overview,
@@ -40,6 +40,8 @@ def _gemini_generate(prompt: str, model: str = "gemini-2.5-flash") -> str | None
 
 
 def get_position_context(ticker: str) -> dict[str, Any]:
+    from src import portfolio
+
     init_db()
     context = {
         "ticker": ticker.upper(),
@@ -53,32 +55,36 @@ def get_position_context(ticker: str) -> dict[str, Any]:
         "unrealized_gain_loss_pct": 0.0,
     }
 
-    for acc in Account.select():
-        for h in acc.holdings:
-            if h.ticker.upper() == ticker.upper():
-                live, _ = data_client.get_current_price(ticker)
-                if live <= 0:
-                    live = h.avg_price
-                cost = h.shares * h.avg_price
-                value = h.shares * live
-                gain = value - cost
-                gain_pct = (gain / cost * 100) if cost > 0 else 0.0
-                context["accounts"].append(
-                    {
-                        "account": acc.name,
-                        "shares": h.shares,
-                        "avg_price": h.avg_price,
-                        "cost_basis": cost,
-                        "current_price": live,
-                        "market_value": value,
-                        "unrealized_gain_loss": gain,
-                        "unrealized_gain_loss_pct": gain_pct,
-                    }
-                )
-                context["total_shares"] += h.shares
-                context["total_cost_basis"] += cost
-                context["current_value"] += value
-                context["has_position"] = True
+    symbol = ticker.upper()
+    for acc_name, acc_data in portfolio.load()["accounts"].items():
+        h = acc_data.get("holdings", {}).get(symbol)
+        if not h:
+            continue
+        shares = h["shares"]
+        avg_price = h["avg_price"]
+        live, _ = data_client.get_current_price(ticker)
+        if live <= 0:
+            live = avg_price
+        cost = shares * avg_price
+        value = shares * live
+        gain = value - cost
+        gain_pct = (gain / cost * 100) if cost > 0 else 0.0
+        context["accounts"].append(
+            {
+                "account": acc_name,
+                "shares": shares,
+                "avg_price": avg_price,
+                "cost_basis": cost,
+                "current_price": live,
+                "market_value": value,
+                "unrealized_gain_loss": gain,
+                "unrealized_gain_loss_pct": gain_pct,
+            }
+        )
+        context["total_shares"] += shares
+        context["total_cost_basis"] += cost
+        context["current_value"] += value
+        context["has_position"] = True
 
     if context["has_position"] and context["total_shares"] > 0:
         context["avg_cost"] = context["total_cost_basis"] / context["total_shares"]

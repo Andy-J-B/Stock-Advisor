@@ -1,13 +1,22 @@
-"""Tests for portfolio operations using an in-memory SQLite database."""
+"""Tests for the portfolio compatibility facade over the v2 ledger."""
+
+from unittest.mock import patch
 
 import pytest
-from unittest.mock import patch
-from src.database import init_db, db, Account, Holding, NetWorthSnapshot, CacheEntry
+
 from src import portfolio
+from src.database import (
+    ALL_MODELS,
+    Account,
+    PortfolioSnapshot,
+    db,
+    init_db,
+)
+from src.ledger import Ledger
 
 
 @pytest.fixture(autouse=True)
-def fresh_db():
+def fresh_db(monkeypatch):
     """Use a fresh in-memory database for each test."""
     if not db.is_closed():
         db.close()
@@ -15,8 +24,12 @@ def fresh_db():
     db.init(":memory:")
     db.connect()
     init_db(skip_migration=True)
+    # Keep the suite hermetic: no FX network calls unless a test overrides it.
+    monkeypatch.setattr("src.data_client.get_usd_to_cad", lambda: 1.35)
+    # Auto-sync runs a full brief on every write; disable it for unit tests.
+    monkeypatch.setattr("src.portfolio._auto_sync_portfolio", lambda: None)
     yield
-    db.drop_tables([Account, Holding, NetWorthSnapshot, CacheEntry])
+    db.drop_tables(list(reversed(ALL_MODELS)), safe=True)
     db.close()
     db.init(original)
 
@@ -38,7 +51,12 @@ def test_empty_portfolio():
 
 
 def test_load_with_accounts_in_db():
-    Account.create(name="EUR", cash=500.0, initial_cash=1000.0)
+    ledger = Ledger()
+    acc = ledger.ensure_account("EUR", "EUR")
+    acc.initial_cash_cents = 100_000
+    acc.save()
+    ledger.record_opening(acc, 500.0, "2026-01-02")
+
     p = portfolio.load()
     assert "EUR" in p["accounts"]
     assert p["accounts"]["EUR"]["cash"] == 500.0
@@ -46,30 +64,24 @@ def test_load_with_accounts_in_db():
 
 
 # ---------------------------------------------------------------------------
-# Save
+# Save (deprecated no-op)
 # ---------------------------------------------------------------------------
 
 
-def test_save_and_load():
-    data = {"accounts": {"USD": {"holdings": {}, "cash": 500.0, "initial_cash": 1000.0}}}
-    portfolio.save(data)
-    p = portfolio.load()
-    assert p["accounts"]["USD"]["cash"] == 500.0
-    assert p["accounts"]["USD"]["initial_cash"] == 1000.0
-
-
-def test_save_empty_accounts():
-    portfolio.save({"accounts": {}})
-    p = portfolio.load()
-    assert "USD" in p["accounts"]
-
-
-def test_save_removes_stale_holdings():
+def test_save_is_deprecated_noop():
     portfolio.add_position("USD", "AAPL", 10, 150.0)
-    data = {"accounts": {"USD": {"holdings": {}, "cash": 0.0, "initial_cash": 0.0}}}
-    portfolio.save(data)
+    with pytest.warns(DeprecationWarning):
+        portfolio.save(
+            {"accounts": {"USD": {"holdings": {}, "cash": 0.0, "initial_cash": 0.0}}}
+        )
     p = portfolio.load()
-    assert "AAPL" not in p["accounts"]["USD"]["holdings"]
+    assert "AAPL" in p["accounts"]["USD"]["holdings"]
+
+
+def test_save_creates_missing_accounts():
+    with pytest.warns(DeprecationWarning):
+        portfolio.save({"accounts": {"EUR": {"holdings": {}, "cash": 0.0}}})
+    assert Account.get(Account.name == "EUR")
 
 
 # ---------------------------------------------------------------------------
@@ -117,7 +129,7 @@ def test_add_position_to_new_account():
 
 
 def test_add_position_currency_defaults_to_account():
-    """Omitting currency should use the account's own denomination."""
+    """Omitting currency should use the instrument's inferred currency."""
     portfolio.add_position("CAD", "VFV.TO", 5, 100.0)
     p = portfolio.load()
     assert p["accounts"]["CAD"]["holdings"]["VFV.TO"]["shares"] == 5
@@ -175,11 +187,19 @@ def test_remove_position_exact_shares():
 
 
 def test_remove_position_excess_shares():
-    """Removing more shares than owned should delete the holding."""
+    """Removing more shares than owned should remove the whole holding."""
     portfolio.add_position("USD", "AAPL", 10, 150.0)
     portfolio.remove_position("USD", "AAPL", shares=99)
     p = portfolio.load()
     assert "AAPL" not in p["accounts"]["USD"]["holdings"]
+
+
+def test_remove_position_with_price_records_sale():
+    portfolio.add_position("CAD", "VFV.TO", 10, 50.0)
+    result = portfolio.remove_position("CAD", "VFV.TO", shares=4, price=55.0)
+    assert result["proceeds"] > 0
+    p = portfolio.load()
+    assert p["accounts"]["CAD"]["holdings"]["VFV.TO"]["shares"] == 6
 
 
 def test_remove_position_not_found():
@@ -246,6 +266,14 @@ def test_sell_position_full_liquidates():
     portfolio.sell_position("CAD", "VFV.TO", 10, 55.0)
     p = portfolio.load()
     assert "VFV.TO" not in p["accounts"]["CAD"]["holdings"]
+
+
+def test_sell_proceeds_stay_in_selling_account():
+    portfolio.add_position("USD", "AAPL", 10, 150.0)
+    portfolio.sell_position("USD", "AAPL", 10, 160.0)
+    # Bought for 1500 (cash went to -1500), sold for 1600 -> +100 USD.
+    assert portfolio.get_cash("USD") == pytest.approx(100.0)
+    assert portfolio.get_cash("CAD") == 0.0
 
 
 def test_sell_insufficient_shares():
@@ -376,7 +404,6 @@ def test_log_net_worth():
     portfolio.add_position("CAD", "VFV.TO", 10, 50.0)
     portfolio.update_cash("CAD", 1000.0)
 
-    # Mock batch to avoid threading + in-memory DB issues
     def _seq_batch(tickers):
         return {t: (0.0, 0.0) for t in tickers}
 
@@ -391,6 +418,18 @@ def test_log_net_worth_updates_same_day():
     portfolio.log_net_worth()
     history = portfolio.get_history()
     assert len(history) == 1
+
+
+def test_log_net_worth_writes_account_rows():
+    portfolio.add_position("CAD", "VFV.TO", 10, 50.0)
+
+    def _seq_batch(tickers):
+        return {t: (60.0, 59.0) for t in tickers}
+
+    with patch("src.data_client.get_current_prices_batch", side_effect=_seq_batch):
+        portfolio.log_net_worth()
+    assert PortfolioSnapshot.select().where(PortfolioSnapshot.account.is_null(True)).count() == 1
+    assert PortfolioSnapshot.select().where(PortfolioSnapshot.account.is_null(False)).count() == 1
 
 
 def test_get_history_empty():

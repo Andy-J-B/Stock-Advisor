@@ -518,6 +518,60 @@ def test_upsert_holdings_prunes_sold(monkeypatch, memory_db):
     assert any("account=eq.USD" in u and "not.in" not in u for u in deleted_urls)
 
 
+def test_upsert_ledger_mirrors_transactions_lots_and_dividends():
+    from src.ledger import Ledger
+
+    ledger = Ledger()
+    usd = ledger.ensure_account("USD", "USD")
+    ledger.record_deposit(usd, 5000, "USD", "2026-01-01")
+    ledger.record_buy(usd, "AAPL", 10, 100, currency="USD", trade_date="2026-01-02")
+    ledger.record_sell("USD", "AAPL", 4, 150, currency="USD", trade_date="2026-02-01")
+    ledger.record_dividend(
+        "USD", "AAPL", 6, 0.5, currency="USD", pay_date="2026-03-01"
+    )
+
+    client = _CapClient()
+    brief._upsert_ledger(
+        client, "https://db.example/rest/v1", {"apikey": "k"}, {"fx_usd_cad": 1.25}
+    )
+
+    posts = {
+        url.split("/")[-1].split("?")[0]: payload
+        for method, url, payload in client.calls
+        if method == "post"
+    }
+
+    txns = posts["ledger_transactions"]
+    assert {t["type"] for t in txns} == {"deposit", "buy", "sell", "dividend"}
+    buy = next(t for t in txns if t["type"] == "buy")
+    assert buy["ledger_id"].startswith("USD:txn:")
+    assert buy["ticker"] == "AAPL" and buy["quantity"] == 10.0
+    assert buy["price"] == 100.0 and buy["cash_delta"] == -1000.0
+
+    lots = posts["ledger_lots"]
+    assert len(lots) == 1
+    assert lots[0]["remaining_quantity"] == 6.0
+    assert lots[0]["remaining_cost_basis"] == 600.0
+    assert lots[0]["remaining_cost_basis_cad"] == 750.0  # USD lot × 1.25
+
+    disposals = posts["ledger_disposals"]
+    assert len(disposals) == 1
+    assert disposals[0]["realized_pnl"] == 200.0
+    assert disposals[0]["sell_ledger_id"].startswith("USD:txn:")
+
+    dividends = posts["ledger_dividends"]
+    assert len(dividends) == 1
+    assert dividends[0]["net"] == 3.0 and dividends[0]["pay_date"] == "2026-03-01"
+
+
+def test_upsert_ledger_skips_without_local_accounts():
+    client = _CapClient()
+    brief._upsert_ledger(
+        client, "https://db.example/rest/v1", {"apikey": "k"}, {"fx_usd_cad": 1.25}
+    )
+    assert client.calls == []
+
+
 def test_remote_derived_snapshot_rebuilds(monkeypatch):
     """CI path: no local holdings, rebuild the snapshot from remote tables."""
     from src import brief as b

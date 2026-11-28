@@ -102,10 +102,15 @@ create table if not exists portfolio_holdings (
     ticker     text not null,
     shares     numeric not null default 0,
     avg_price  numeric not null default 0,
+    currency   text,
+    cost_basis_cad numeric,
     updated_at timestamptz not null default now(),
     unique (account, ticker)
 );
 create index if not exists idx_portfolio_holdings_ticker on portfolio_holdings (ticker);
+-- Schema evolution for existing mirrors: cost currency and CAD cost basis.
+alter table portfolio_holdings add column if not exists currency text;
+alter table portfolio_holdings add column if not exists cost_basis_cad numeric;
 
 -- Account cash/initial balances (in the account's native currency, mirroring
 -- the local Account table) — lets a CI brief rebuild the exact net worth even
@@ -117,6 +122,87 @@ create table if not exists portfolio_accounts (
     initial_cash  numeric not null default 0,
     updated_at    timestamptz not null default now()
 );
+
+-- Append-only ledger mirror (deterministic ledger_id = account:kind:local_id).
+create table if not exists ledger_transactions (
+    ledger_id         text primary key,
+    account           text not null,
+    external_id       text,
+    trade_date        date not null,
+    type              text not null,
+    ticker            text,
+    quantity          numeric default 0,
+    price             numeric default 0,
+    fee               numeric default 0,
+    gross             numeric default 0,
+    currency          text,
+    fx_rate           numeric default 1,
+    cash_delta        numeric default 0,
+    transfer_group_id text,
+    note              text,
+    created_at        timestamptz,
+    updated_at        timestamptz not null default now()
+);
+create index if not exists idx_ledger_txn_account_date on ledger_transactions (account, trade_date);
+create index if not exists idx_ledger_txn_ticker_date on ledger_transactions (ticker, trade_date);
+
+create table if not exists ledger_lots (
+    ledger_id                 text primary key,
+    account                   text not null,
+    ticker                    text not null,
+    acquired_date             date not null,
+    original_quantity         numeric not null default 0,
+    remaining_quantity        numeric not null default 0,
+    cost_per_share            numeric not null default 0,
+    cost_currency             text,
+    original_cost_basis       numeric not null default 0,
+    remaining_cost_basis      numeric not null default 0,
+    remaining_cost_basis_cad  numeric not null default 0,
+    fx_rate                   numeric default 1,
+    source                    text,
+    is_estimated              boolean not null default false,
+    closed_at                 date,
+    updated_at                timestamptz not null default now()
+);
+create index if not exists idx_ledger_lots_account_ticker on ledger_lots (account, ticker);
+create index if not exists idx_ledger_lots_open on ledger_lots (account, ticker) where remaining_quantity > 0;
+
+create table if not exists ledger_disposals (
+    ledger_id               text primary key,
+    account                 text not null,
+    ticker                  text not null,
+    lot_ledger_id           text not null,
+    sell_ledger_id          text not null,
+    quantity                numeric not null default 0,
+    proceeds                numeric not null default 0,
+    cost_basis              numeric not null default 0,
+    realized_pnl            numeric not null default 0,
+    proceeds_instrument     numeric not null default 0,
+    cost_basis_instrument   numeric not null default 0,
+    realized_pnl_instrument numeric not null default 0,
+    currency                text,
+    fx_rate                 numeric default 1,
+    realized_at             date not null,
+    updated_at              timestamptz not null default now()
+);
+create index if not exists idx_ledger_disposals_ticker_date on ledger_disposals (ticker, realized_at);
+
+create table if not exists ledger_dividends (
+    ledger_id        text primary key,
+    account          text not null,
+    ticker           text not null,
+    pay_date         date not null,
+    ex_date          date,
+    shares           numeric not null default 0,
+    amount_per_share numeric not null default 0,
+    gross            numeric not null default 0,
+    withholding      numeric not null default 0,
+    net              numeric not null default 0,
+    currency         text,
+    fx_rate          numeric default 1,
+    updated_at       timestamptz not null default now()
+);
+create index if not exists idx_ledger_dividends_account_date on ledger_dividends (account, pay_date);
 
 create table if not exists portfolio_snapshots (
     id             bigserial primary key,
@@ -179,6 +265,10 @@ alter table portfolio_snapshots      enable row level security;
 alter table portfolio_snapshot_items enable row level security;
 alter table portfolio_holdings        enable row level security;
 alter table portfolio_accounts        enable row level security;
+alter table ledger_transactions       enable row level security;
+alter table ledger_lots               enable row level security;
+alter table ledger_disposals          enable row level security;
+alter table ledger_dividends          enable row level security;
 
 create policy "allow read" on brief_runs            for select using (true);
 create policy "allow read" on ticker_scores         for select using (true);
@@ -188,6 +278,10 @@ create policy "allow read" on portfolio_snapshots        for select using (true)
 create policy "allow read" on portfolio_snapshot_items   for select using (true);
 create policy "allow read" on portfolio_holdings          for select using (true);
 create policy "allow read" on portfolio_accounts          for select using (true);
+create policy "allow read" on ledger_transactions         for select using (true);
+create policy "allow read" on ledger_lots                 for select using (true);
+create policy "allow read" on ledger_disposals            for select using (true);
+create policy "allow read" on ledger_dividends            for select using (true);
 
 create policy "allow write" on brief_runs
     for insert with check (true);
@@ -236,6 +330,26 @@ create policy "allow update" on portfolio_accounts
     for update using (true) with check (true);
 create policy "allow delete" on portfolio_accounts
     for delete using (true);
+
+create policy "allow write" on ledger_transactions
+    for insert with check (true);
+create policy "allow update" on ledger_transactions
+    for update using (true) with check (true);
+
+create policy "allow write" on ledger_lots
+    for insert with check (true);
+create policy "allow update" on ledger_lots
+    for update using (true) with check (true);
+
+create policy "allow write" on ledger_disposals
+    for insert with check (true);
+create policy "allow update" on ledger_disposals
+    for update using (true) with check (true);
+
+create policy "allow write" on ledger_dividends
+    for insert with check (true);
+create policy "allow update" on ledger_dividends
+    for update using (true) with check (true);
 -- Enhanced schema additions
 create table if not exists price_bars_daily (
     ticker      text not null,

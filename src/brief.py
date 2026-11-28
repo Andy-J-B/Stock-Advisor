@@ -21,6 +21,7 @@ from datetime import date, datetime
 from src import data_client, features, indicators, ml_model, anomaly
 from src.sentiment import get_sentiment_engine
 from src.config import load_brief_weights
+from src.money import from_cents, from_e8, from_micros
 from src.database import (
     get_watchlist,
     init_db,
@@ -708,6 +709,10 @@ _SUPABASE_TABLE_PORTFOLIO = "portfolio_snapshots"
 _SUPABASE_TABLE_PORTFOLIO_ITEMS = "portfolio_snapshot_items"
 _SUPABASE_TABLE_HOLDINGS = "portfolio_holdings"
 _SUPABASE_TABLE_ACCOUNTS = "portfolio_accounts"
+_SUPABASE_TABLE_TXN = "ledger_transactions"
+_SUPABASE_TABLE_LOTS = "ledger_lots"
+_SUPABASE_TABLE_DISPOSALS = "ledger_disposals"
+_SUPABASE_TABLE_DIVIDENDS = "ledger_dividends"
 
 
 def _supabase_rest_config() -> tuple[str, str]:
@@ -1000,6 +1005,7 @@ def _persist_portfolio_snapshot(client, rest_url, headers, run_id, run, snap: di
     """Write the portfolio snapshot (aggregate + items) and current holdings."""
     _upsert_portfolio_snapshot_row(client, rest_url, headers, run_id, run, snap)
     _upsert_portfolio_holdings(client, rest_url, headers, snap)
+    _upsert_ledger(client, rest_url, headers, snap)
 
 
 def _load_portfolio_snapshot(client, rest_url, headers) -> dict | None:
@@ -1428,12 +1434,16 @@ def _upsert_portfolio_holdings(client, rest_url, headers, snap: dict) -> None:
     from src import portfolio
 
     init_db()
+    fx = float(snap.get("fx_usd_cad") or 1.0)
     local = [
         {
             "account": acc_name,
             "ticker": ticker,
             "shares": h["shares"],
             "avg_price": h["avg_price"],
+            "currency": h.get("currency"),
+            "cost_basis_cad": h.get("cost_basis", 0.0)
+            * (fx if acc_data.get("currency") == "USD" else 1.0),
         }
         for acc_name, acc_data in portfolio.load()["accounts"].items()
         for ticker, h in acc_data.get("holdings", {}).items()
@@ -1463,6 +1473,9 @@ def _upsert_portfolio_holdings(client, rest_url, headers, snap: dict) -> None:
                     "ticker": r["ticker"],
                     "shares": r["shares"],
                     "avg_price": r["avg_price"],
+                    "currency": r.get("currency"),
+                    "cost_basis_cad": float(r.get("value_cad") or 0.0)
+                    - float(r.get("return_cad") or 0.0),
                 }
                 for r in snap["rows"]
             ]
@@ -1520,6 +1533,136 @@ def _upsert_portfolio_holdings(client, rest_url, headers, snap: dict) -> None:
             headers=headers,
         )
         resp.raise_for_status()
+
+
+def _upsert_ledger(client, rest_url, headers, snap: dict) -> None:
+    """Mirror the append-only ledger (txn, lots, disposals, dividends).
+
+    Rows use deterministic ``ledger_id`` values so repeated brief runs upsert
+    instead of duplicating history.  Skipped entirely when the local DB has no
+    accounts (fresh CI runner), so it can never wipe the remote mirror.
+    """
+    from src.database import Account
+    from src.ledger import Ledger
+
+    init_db()
+    accounts = list(Account.select())
+    if not accounts:
+        log.info("No local accounts — skipping ledger mirror (CI).")
+        return
+
+    ledger = Ledger()
+    fx = float(snap.get("fx_usd_cad") or 1.0)
+
+    def _num(value):
+        return float(value) if value is not None else None
+
+    def _account_fx(account) -> float:
+        return fx if account.currency.upper() == "USD" else 1.0
+
+    def _push(table: str, payloads: list[dict]) -> None:
+        for start in range(0, len(payloads), 50):
+            batch = payloads[start : start + 50]
+            resp = client.post(
+                f"{rest_url}/{table}?on_conflict=ledger_id",
+                json=batch,
+                headers=headers,
+            )
+            resp.raise_for_status()
+
+    txn_payloads = [
+        {
+            "ledger_id": f"{txn.account.name}:txn:{txn.id}",
+            "account": txn.account.name,
+            "external_id": txn.external_id,
+            "trade_date": txn.trade_date,
+            "type": txn.type,
+            "ticker": txn.instrument.symbol if txn.instrument else None,
+            "quantity": _num(from_micros(txn.quantity_micros)),
+            "price": _num(from_cents(txn.price_cents)),
+            "fee": _num(from_cents(txn.fee_cents)),
+            "gross": _num(from_cents(txn.gross_cents)),
+            "currency": txn.currency,
+            "fx_rate": _num(from_e8(txn.fx_rate_e8)),
+            "cash_delta": _num(from_cents(txn.cash_delta_cents)),
+            "transfer_group_id": txn.transfer_group_id,
+            "note": txn.note,
+            "created_at": txn.created_at,
+        }
+        for txn in ledger.get_transactions()
+    ]
+    _push(_SUPABASE_TABLE_TXN, txn_payloads)
+
+    lot_payloads = []
+    for lot in ledger.get_lots(open_only=False):
+        lot_fx = _account_fx(lot.account)
+        lot_payloads.append(
+            {
+                "ledger_id": f"{lot.account.name}:lot:{lot.id}",
+                "account": lot.account.name,
+                "ticker": lot.instrument.symbol,
+                "acquired_date": lot.acquired_date,
+                "original_quantity": _num(from_micros(lot.original_quantity_micros)),
+                "remaining_quantity": _num(from_micros(lot.remaining_quantity_micros)),
+                "cost_per_share": _num(from_cents(lot.cost_per_share_cents)),
+                "cost_currency": lot.cost_currency,
+                "original_cost_basis": _num(from_cents(lot.original_cost_basis_cents)),
+                "remaining_cost_basis": _num(
+                    from_cents(lot.remaining_cost_basis_account_cents)
+                ),
+                "remaining_cost_basis_cad": _num(
+                    float(from_cents(lot.remaining_cost_basis_account_cents)) * lot_fx
+                ),
+                "fx_rate": _num(from_e8(lot.fx_rate_e8)),
+                "source": lot.source,
+                "is_estimated": bool(lot.is_estimated),
+                "closed_at": lot.closed_at,
+            }
+        )
+    _push(_SUPABASE_TABLE_LOTS, lot_payloads)
+
+    disposal_payloads = [
+        {
+            "ledger_id": f"{d.account.name}:disposal:{d.id}",
+            "account": d.account.name,
+            "ticker": d.instrument.symbol,
+            "lot_ledger_id": f"{d.account.name}:lot:{d.lot_id}",
+            "sell_ledger_id": f"{d.account.name}:txn:{d.sell_txn_id}",
+            "quantity": _num(from_micros(d.quantity_micros)),
+            "proceeds": _num(from_cents(d.proceeds_cents)),
+            "cost_basis": _num(from_cents(d.cost_basis_cents)),
+            "realized_pnl": _num(from_cents(d.realized_pnl_cents)),
+            "proceeds_instrument": _num(from_cents(d.proceeds_instrument_cents)),
+            "cost_basis_instrument": _num(from_cents(d.cost_basis_instrument_cents)),
+            "realized_pnl_instrument": _num(
+                from_cents(d.realized_pnl_instrument_cents)
+            ),
+            "currency": d.currency,
+            "fx_rate": _num(from_e8(d.fx_rate_e8)),
+            "realized_at": d.realized_at,
+        }
+        for d in ledger.get_realized_pnl()
+    ]
+    _push(_SUPABASE_TABLE_DISPOSALS, disposal_payloads)
+
+    dividend_payloads = [
+        {
+            "ledger_id": f"{d.account.name}:dividend:{d.id}",
+            "account": d.account.name,
+            "ticker": d.instrument.symbol,
+            "pay_date": d.pay_date,
+            "ex_date": d.ex_date,
+            "shares": _num(from_micros(d.shares_micros)),
+            "amount_per_share": _num(from_cents(d.amount_per_share_cents)),
+            "gross": _num(from_cents(d.gross_cents)),
+            "withholding": _num(from_cents(d.withholding_cents)),
+            "net": _num(from_cents(d.net_cents)),
+            "currency": d.currency,
+            "fx_rate": _num(from_e8(d.fx_rate_e8)),
+        }
+        for d in ledger.get_dividends()
+    ]
+    _push(_SUPABASE_TABLE_DIVIDENDS, dividend_payloads)
 
 
 def fetch_remote_portfolio_snapshot() -> dict | None:

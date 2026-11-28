@@ -218,15 +218,48 @@ def set_initial_cash(account: str, amount: float):
     _auto_sync_portfolio()
 
 
-def deposit_cash(amount: float, currency: str, account: str = "CAD") -> tuple[float, float]:
+def deposit_cash(
+    amount: float,
+    currency: str,
+    account: str = "CAD",
+    trade_date=None,
+) -> tuple[float, float]:
     """Deposit cash; returns ``(amount_in_account_currency, display_rate)``."""
     init_db()
     acc = _ledger().ensure_account(account, _default_account_currency(account))
     _, final_amount, display_rate = _ledger().record_deposit(
-        acc, amount, currency, trade_date=date.today()
+        acc, amount, currency, trade_date=trade_date or date.today()
     )
     _auto_sync_portfolio()
     return float(final_amount), float(display_rate)
+
+
+def sell_position_details(
+    account: str,
+    ticker: str,
+    shares: float,
+    price: float,
+    trade_date=None,
+    fee: float = 0,
+    fx_rate: float | None = None,
+    method: str = "fifo",
+    note: str | None = None,
+) -> dict:
+    """Sell shares and return the full ledger result (proceeds, P&L, lots)."""
+    init_db()
+    result = _ledger().record_sell(
+        account,
+        ticker,
+        shares,
+        price,
+        trade_date=trade_date,
+        fee=fee,
+        fx_rate=fx_rate,
+        method=method,
+        note=note,
+    )
+    _auto_sync_portfolio()
+    return result
 
 
 def sell_position(
@@ -240,8 +273,7 @@ def sell_position(
     note: str | None = None,
 ) -> tuple[float, float]:
     """Sell shares. Proceeds stay in the selling account (accounting fix)."""
-    init_db()
-    result = _ledger().record_sell(
+    result = sell_position_details(
         account,
         ticker,
         shares,
@@ -251,15 +283,14 @@ def sell_position(
         fx_rate=fx_rate,
         note=note,
     )
-    _auto_sync_portfolio()
     return float(result["proceeds"]), float(result["fx_rate"])
 
 
-def update_cash(account: str, amount: float):
+def update_cash(account: str, amount: float, trade_date=None):
     """Set an absolute cash target by writing an adjustment transaction."""
     init_db()
     acc = _ledger().ensure_account(account, _default_account_currency(account))
-    _ledger().adjust_cash(acc, amount, trade_date=date.today())
+    _ledger().adjust_cash(acc, amount, trade_date=trade_date or date.today())
     _auto_sync_portfolio()
 
 

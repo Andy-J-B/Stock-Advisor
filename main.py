@@ -1,7 +1,9 @@
 import csv
+import hashlib
 import io
 import time
 import typer
+from pathlib import Path
 from typing import Optional
 from rich.console import Console
 from rich.table import Table
@@ -17,7 +19,11 @@ from src.database import (
     add_to_watchlist,
     remove_from_watchlist,
     init_db,
+    db,
+    backup_db,
 )
+from src.ledger import Ledger
+from src.money import from_cents, from_micros
 
 load_dotenv()
 
@@ -213,10 +219,13 @@ def deposit(
         "CAD", "--account", "-a", help="Destination account (e.g., USD, CAD)"
     ),
     currency: str = typer.Option("USD", "--currency", "-c", help="USD or CAD"),
+    trade_date: Optional[str] = typer.Option(
+        None, "--date", help="Trade date (YYYY-MM-DD; defaults to today)."
+    ),
 ):
     """Deposit cash into an account (master CAD wallet auto-converts USD)."""
     with console.status("[bold green]Processing deposit...[/bold green]"):
-        final_amt, rate = portfolio.deposit_cash(amount, currency, account)
+        final_amt, rate = portfolio.deposit_cash(amount, currency, account, trade_date)
 
     target_ccy = (account or "CAD").upper()
     dep_ccy = (currency or "USD").upper()
@@ -234,19 +243,49 @@ def sell_stock(
     shares: float,
     price: float,
     account: str = typer.Option("USD", "--account", "-a"),
+    trade_date: Optional[str] = typer.Option(
+        None, "--date", help="Trade date (YYYY-MM-DD; defaults to today)."
+    ),
+    fee: float = typer.Option(0.0, "--fee", help="Commission in the instrument currency."),
+    fx_rate: Optional[float] = typer.Option(
+        None, "--fx-rate", help="Override the instrument-to-account FX rate."
+    ),
+    method: str = typer.Option(
+        "fifo", "--method", help="Cost basis method: fifo, lifo or average."
+    ),
 ):
-    """Sell stock and convert proceeds to CAD cash."""
+    """Sell stock; proceeds stay in the selling account and realized P&L is recorded."""
     if not _confirm(f"Sell {shares} shares of {ticker.upper()} at ${price:.2f}?"):
         raise typer.Exit()
     try:
         with console.status("[bold red]Processing sale...[/bold red]"):
-            proceeds, rate = portfolio.sell_position(account, ticker, shares, price)
+            result = portfolio.sell_position_details(
+                account,
+                ticker,
+                shares,
+                price,
+                trade_date=trade_date,
+                fee=fee,
+                fx_rate=fx_rate,
+                method=method,
+            )
 
         console.print(f"[bold green]Sold {shares} {ticker}![/bold green]")
         console.print(
-            f"Proceeds added to {account.upper()} cash: [bold]${proceeds:,.2f}[/bold]"
-            f" (FX Rate: {rate:.4f})"
+            f"Proceeds added to {account.upper()} cash: [bold]${float(result['proceeds']):,.2f}[/bold]"
+            f" (FX Rate: {float(result['fx_rate']):.4f})"
         )
+        console.print(
+            f"Realized P&L: {_colorize(float(result['realized_pnl']), '{:+,.2f}')}"
+            f" (cost basis ${float(result['cost_basis']):,.2f})"
+        )
+        remaining = portfolio.get_account_holdings(account).get(ticker.upper())
+        if remaining:
+            console.print(
+                f"Remaining: {remaining['shares']} shares at ${remaining['avg_price']:.2f}"
+            )
+        else:
+            console.print("Position fully closed.")
     except ValueError as e:
         console.print(f"[red]Error: {e}[/red]")
 
@@ -357,11 +396,27 @@ def add_stock(
         None,
         "--currency",
         "-c",
-        help="Purchase price currency (USD or CAD; defaults to the account's currency)",
+        help="Purchase price currency (USD or CAD; defaults to the instrument's currency)",
+    ),
+    trade_date: Optional[str] = typer.Option(
+        None, "--date", help="Trade date (YYYY-MM-DD; defaults to today)."
+    ),
+    fee: float = typer.Option(0.0, "--fee", help="Commission in the instrument currency."),
+    fx_rate: Optional[float] = typer.Option(
+        None, "--fx-rate", help="Override the instrument-to-account FX rate."
     ),
 ):
-    """Add or update a stock in a specific account portfolio."""
-    portfolio.add_position(account, ticker, shares, price, currency)
+    """Add a stock purchase as a new FIFO lot."""
+    portfolio.add_position(
+        account,
+        ticker,
+        shares,
+        price,
+        currency,
+        trade_date=trade_date,
+        fee=fee,
+        fx_rate=fx_rate,
+    )
     console.print(
         f"[bold green]Successfully added {shares} shares of {ticker.upper()} at ${price:.2f} to your {account.upper()} account.[/bold green]"
     )
@@ -373,11 +428,14 @@ def update_cash_cmd(
     account: str = typer.Option(
         "USD", "--account", "-a", help="Account to update (e.g., USD, CAD)"
     ),
+    trade_date: Optional[str] = typer.Option(
+        None, "--date", help="Effective date (YYYY-MM-DD; defaults to today)."
+    ),
 ):
     """Update the available buying power (cash) in an account."""
     if not _confirm(f"Update {account.upper()} cash balance to ${amount:,.2f}?"):
         raise typer.Exit()
-    portfolio.update_cash(account, amount)
+    portfolio.update_cash(account, amount, trade_date)
     console.print(
         f"[bold green]Successfully updated {account.upper()} buying power to ${amount:,.2f}[/bold green]"
     )
@@ -395,24 +453,38 @@ def remove_stock(
     account: str = typer.Option(
         "USD", "--account", "-a", help="Account to remove from (e.g., USD, CAD)"
     ),
+    price: Optional[float] = typer.Option(
+        None,
+        "--price",
+        "-p",
+        help="Sale price. With a price this records a real sale; without it the shares are written off.",
+    ),
+    trade_date: Optional[str] = typer.Option(
+        None, "--date", help="Trade date (YYYY-MM-DD; defaults to today)."
+    ),
 ):
-    """Remove a stock position (or partial shares) from your portfolio."""
+    """Remove a stock position: a sale with --price, otherwise a write-off."""
     label = (
         f"Remove entire position of {ticker.upper()}"
         if not shares
         else f"Remove {shares} shares of {ticker.upper()}"
     )
+    if price is None:
+        label += " (write-off, no cash proceeds)"
     if not _confirm(f"{label} from {account.upper()}?"):
         raise typer.Exit()
     try:
-        portfolio.remove_position(account, ticker, shares)
-        if shares:
+        result = portfolio.remove_position(account, ticker, shares, price, trade_date)
+        if price is None:
             console.print(
-                f"[bold green]Removed {shares} shares of {ticker.upper()} from {account.upper()}.[/bold green]"
+                f"[yellow]Wrote off {shares or 'all'} shares of {ticker.upper()} "
+                f"from {account.upper()} (no cash proceeds).[/yellow]"
             )
         else:
             console.print(
-                f"[bold green]Removed entire position of {ticker.upper()} from {account.upper()}.[/bold green]"
+                f"[bold green]Sold {shares} shares of {ticker.upper()} from "
+                f"{account.upper()} for ${float(result['proceeds']):,.2f} "
+                f"(realized P&L {float(result['realized_pnl']):+,.2f}).[/bold green]"
             )
     except ValueError as e:
         console.print(f"[red]Error: {e}[/red]")
@@ -930,28 +1002,83 @@ def research(ticker: str):
 @app.command()
 def export(
     account: str = typer.Option("ALL", "--account", "-a", help="Account to export"),
+    transactions: bool = typer.Option(
+        False, "--transactions", help="Export the ledger transactions instead of holdings."
+    ),
+    lots: bool = typer.Option(
+        False, "--lots", help="Export tax lots instead of holdings."
+    ),
 ):
-    """Export portfolio holdings to CSV."""
-    current_portfolio = portfolio.load()
-    accounts = current_portfolio.get("accounts", {})
-    accs = [account.upper()] if account.upper() != "ALL" else list(accounts.keys())
-
+    """Export holdings, transactions or lots to CSV."""
+    ledger = Ledger()
+    account_filter = None if account.upper() == "ALL" else account
     output = io.StringIO()
     writer = csv.writer(output)
-    writer.writerow(["Account", "Ticker", "Shares", "Avg Price"])
 
-    for acc_name in accs:
-        for ticker, data in accounts.get(acc_name, {}).get("holdings", {}).items():
-            writer.writerow([acc_name, ticker, data["shares"], data["avg_price"]])
+    if transactions:
+        writer.writerow(
+            ["Date", "Account", "Type", "Ticker", "Quantity", "Price", "Fee", "Cash Delta", "Currency"]
+        )
+        for txn in ledger.get_transactions(account_filter):
+            writer.writerow(
+                [
+                    txn.trade_date,
+                    txn.account.name,
+                    txn.type,
+                    txn.instrument.symbol if txn.instrument else "",
+                    float(from_micros(txn.quantity_micros)),
+                    float(from_cents(txn.price_cents)),
+                    float(from_cents(txn.fee_cents)),
+                    float(from_cents(txn.cash_delta_cents)),
+                    txn.currency,
+                ]
+            )
+    elif lots:
+        writer.writerow(
+            [
+                "Account",
+                "Ticker",
+                "Acquired",
+                "Original Qty",
+                "Remaining Qty",
+                "Cost/Share",
+                "Cost Basis",
+                "Currency",
+                "Source",
+                "Estimated",
+            ]
+        )
+        for lot in ledger.get_lots(account_filter, open_only=False):
+            writer.writerow(
+                [
+                    lot.account.name,
+                    lot.instrument.symbol,
+                    lot.acquired_date,
+                    float(from_micros(lot.original_quantity_micros)),
+                    float(from_micros(lot.remaining_quantity_micros)),
+                    float(from_cents(lot.cost_per_share_cents)),
+                    float(from_cents(lot.remaining_cost_basis_account_cents)),
+                    lot.cost_currency,
+                    lot.source,
+                    lot.is_estimated,
+                ]
+            )
+    else:
+        current_portfolio = portfolio.load()
+        accounts = current_portfolio.get("accounts", {})
+        accs = [account.upper()] if account.upper() != "ALL" else list(accounts.keys())
+        writer.writerow(["Account", "Ticker", "Shares", "Avg Price"])
+        for acc_name in accs:
+            for ticker, data in accounts.get(acc_name, {}).get("holdings", {}).items():
+                writer.writerow([acc_name, ticker, data["shares"], data["avg_price"]])
 
-    csv_content = output.getvalue()
-    console.print(csv_content)
-    console.print(f"[green]Exported {len(accs)} account(s) to CSV above.[/green]")
+    console.print(output.getvalue())
+    console.print("[green]Exported CSV above.[/green]")
 
 
 @app.command()
 def dividends():
-    """Show projected annual dividend income from your holdings."""
+    """Show projected annual dividend income (see `dividend list` for actuals)."""
     current_portfolio = portfolio.load()
     total_projected = 0.0
     table = Table(title="Projected Annual Dividend Income")
@@ -981,6 +1108,469 @@ def dividends():
     console.print(
         f"\n[bold]Total Projected Annual Income:[/bold] [green]${total_projected:,.2f}[/green]"
     )
+    console.print(
+        "[dim]Use `dividend add` to record an actual dividend and `dividend list` to review them.[/dim]"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Commands – Ledger history
+# ---------------------------------------------------------------------------
+
+
+def _year_range(year: int | None) -> tuple[str | None, str | None]:
+    if not year:
+        return None, None
+    return f"{year}-01-01", f"{year}-12-31"
+
+
+@app.command()
+def history(
+    account: str = typer.Option(
+        "ALL", "--account", "-a", help="Account to show (default: all)."
+    ),
+    ticker: str = typer.Option(
+        None, "--ticker", "-t", help="Filter by ticker symbol."
+    ),
+    start: Optional[str] = typer.Option(
+        None, "--from", help="Start date (YYYY-MM-DD, inclusive)."
+    ),
+    end: Optional[str] = typer.Option(
+        None, "--to", help="End date (YYYY-MM-DD, inclusive)."
+    ),
+):
+    """List ledger transactions (date, type, symbol, qty, price, fee, cash delta)."""
+    init_db()
+    account_filter = None if account.upper() == "ALL" else account
+    transactions = Ledger().get_transactions(
+        account_filter, start=start, end=end, symbol=ticker
+    )
+    if not transactions:
+        console.print("[yellow]No transactions found.[/yellow]")
+        return
+
+    table = Table(title="Ledger Transactions")
+    for column in ("Date", "Account", "Type", "Ticker", "Qty", "Price", "Fee", "Cash Δ", "Ccy"):
+        table.add_column(column, justify="right" if column not in ("Date", "Account", "Type", "Ticker", "Ccy") else "left")
+
+    for txn in transactions:
+        table.add_row(
+            txn.trade_date,
+            txn.account.name,
+            txn.type,
+            txn.instrument.symbol if txn.instrument else "",
+            f"{float(from_micros(txn.quantity_micros)):,.6f}".rstrip("0").rstrip("."),
+            f"{float(from_cents(txn.price_cents)):,.2f}",
+            f"{float(from_cents(txn.fee_cents)):,.2f}",
+            f"{float(from_cents(txn.cash_delta_cents)):+,.2f}",
+            txn.currency,
+        )
+    console.print(table)
+
+
+@app.command()
+def lots(
+    account: str = typer.Option(
+        "ALL", "--account", "-a", help="Account to show (default: all)."
+    ),
+    ticker: str = typer.Option(
+        None, "--ticker", "-t", help="Filter by ticker symbol."
+    ),
+    all_lots: bool = typer.Option(
+        False, "--all", help="Include fully closed lots (default: open lots only)."
+    ),
+):
+    """Show tax lots with acquired date, remaining quantity and cost basis."""
+    init_db()
+    account_filter = None if account.upper() == "ALL" else account
+    rows = Ledger().get_lots(account_filter, symbol=ticker, open_only=not all_lots)
+    if not rows:
+        console.print("[yellow]No lots found.[/yellow]")
+        return
+
+    table = Table(title="Tax Lots" + (" (all)" if all_lots else " (open)"))
+    for column in (
+        "Account",
+        "Ticker",
+        "Acquired",
+        "Original",
+        "Remaining",
+        "Cost/Share",
+        "Cost Basis",
+        "Ccy",
+        "Source",
+        "Est.",
+    ):
+        table.add_column(column, justify="right" if column in ("Original", "Remaining", "Cost/Share", "Cost Basis") else "left")
+
+    for lot in rows:
+        table.add_row(
+            lot.account.name,
+            lot.instrument.symbol,
+            lot.acquired_date,
+            f"{float(from_micros(lot.original_quantity_micros)):,.6f}".rstrip("0").rstrip("."),
+            f"{float(from_micros(lot.remaining_quantity_micros)):,.6f}".rstrip("0").rstrip("."),
+            f"{float(from_cents(lot.cost_per_share_cents)):,.2f}",
+            f"{float(from_cents(lot.remaining_cost_basis_account_cents)):,.2f}",
+            lot.cost_currency,
+            lot.source,
+            "yes" if lot.is_estimated else "",
+        )
+    console.print(table)
+
+
+@app.command()
+def realized(
+    account: str = typer.Option(
+        "ALL", "--account", "-a", help="Account to show (default: all)."
+    ),
+    ticker: str = typer.Option(
+        None, "--ticker", "-t", help="Filter by ticker symbol."
+    ),
+    year: Optional[int] = typer.Option(
+        None, "--year", "-y", help="Only disposals in this calendar year."
+    ),
+):
+    """Show realized P&L per lot disposal and totals."""
+    init_db()
+    start, end = _year_range(year)
+    account_filter = None if account.upper() == "ALL" else account
+    disposals = Ledger().get_realized_pnl(
+        account_filter, start=start, end=end, symbol=ticker
+    )
+    if not disposals:
+        console.print("[yellow]No realized disposals found.[/yellow]")
+        return
+
+    table = Table(title="Realized P&L")
+    for column in ("Date", "Account", "Ticker", "Qty", "Proceeds", "Cost Basis", "Realized", "Ccy"):
+        table.add_column(column, justify="right" if column not in ("Date", "Account", "Ticker", "Ccy") else "left")
+
+    totals: dict[str, int] = {}
+    for disposal in disposals:
+        currency = disposal.account.currency
+        totals[currency] = totals.get(currency, 0) + disposal.realized_pnl_cents
+        table.add_row(
+            disposal.realized_at,
+            disposal.account.name,
+            disposal.instrument.symbol,
+            f"{float(from_micros(disposal.quantity_micros)):,.6f}".rstrip("0").rstrip("."),
+            f"{float(from_cents(disposal.proceeds_cents)):,.2f}",
+            f"{float(from_cents(disposal.cost_basis_cents)):,.2f}",
+            f"{float(from_cents(disposal.realized_pnl_cents)):+,.2f}",
+            currency,
+        )
+    console.print(table)
+    for currency, cents in sorted(totals.items()):
+        console.print(
+            f"[bold]Total realized ({currency}):[/bold] "
+            f"{_colorize(float(from_cents(cents)), '{:+,.2f}')}"
+        )
+
+
+dividend_app = typer.Typer(help="Record and list actual dividends.")
+app.add_typer(dividend_app, name="dividend")
+
+
+@dividend_app.command("add")
+def dividend_add(
+    ticker: str,
+    shares: float,
+    amount_per_share: float,
+    account: str = typer.Option("CAD", "--account", "-a", help="Account that received it."),
+    pay_date: Optional[str] = typer.Option(
+        None, "--pay-date", help="Payment date (YYYY-MM-DD; defaults to today)."
+    ),
+    withholding: float = typer.Option(
+        0.0, "--withholding", help="Total withholding tax in the instrument currency."
+    ),
+    ex_date: Optional[str] = typer.Option(None, "--ex-date", help="Ex-dividend date."),
+    currency: Optional[str] = typer.Option(
+        None, "--currency", "-c", help="Dividend currency (defaults to the instrument's)."
+    ),
+    fx_rate: Optional[float] = typer.Option(
+        None, "--fx-rate", help="Override the instrument-to-account FX rate."
+    ),
+    note: Optional[str] = typer.Option(None, "--note"),
+):
+    """Record an actual cash dividend."""
+    init_db()
+    txn, dividend = Ledger().record_dividend(
+        account,
+        ticker,
+        shares,
+        amount_per_share,
+        currency=currency,
+        pay_date=pay_date,
+        withholding=withholding,
+        ex_date=ex_date,
+        fx_rate=fx_rate,
+        note=note,
+    )
+    console.print(
+        f"[green]Recorded {ticker.upper()} dividend: gross "
+        f"${float(from_cents(dividend.gross_cents)):,.2f} {dividend.currency}, "
+        f"net ${float(from_cents(dividend.net_cents)):,.2f} to {account.upper()}.[/green]"
+    )
+
+
+@dividend_app.command("list")
+def dividend_list(
+    account: str = typer.Option(
+        "ALL", "--account", "-a", help="Account to show (default: all)."
+    ),
+    year: Optional[int] = typer.Option(
+        None, "--year", "-y", help="Only dividends paid in this calendar year."
+    ),
+):
+    """List recorded dividends."""
+    init_db()
+    start, end = _year_range(year)
+    account_filter = None if account.upper() == "ALL" else account
+    rows = Ledger().get_dividends(account_filter, start=start, end=end)
+    if not rows:
+        console.print("[yellow]No dividends recorded.[/yellow]")
+        return
+
+    table = Table(title="Recorded Dividends")
+    for column in (
+        "Pay Date",
+        "Account",
+        "Ticker",
+        "Shares",
+        "Per Share",
+        "Gross",
+        "Withholding",
+        "Net",
+        "Ccy",
+    ):
+        table.add_column(column, justify="right" if column not in ("Pay Date", "Account", "Ticker", "Ccy") else "left")
+
+    for dividend in rows:
+        table.add_row(
+            dividend.pay_date,
+            dividend.account.name,
+            dividend.instrument.symbol,
+            f"{float(from_micros(dividend.shares_micros)):,.6f}".rstrip("0").rstrip("."),
+            f"{float(from_cents(dividend.amount_per_share_cents)):,.2f}",
+            f"{float(from_cents(dividend.gross_cents)):,.2f}",
+            f"{float(from_cents(dividend.withholding_cents)):,.2f}",
+            f"{float(from_cents(dividend.net_cents)):,.2f}",
+            dividend.currency,
+        )
+    console.print(table)
+
+
+@app.command()
+def transfer(
+    amount: float,
+    account_from: str = typer.Option(..., "--from", "-f", help="Source account."),
+    account_to: str = typer.Option(..., "--to", "-t", help="Destination account."),
+    trade_date: Optional[str] = typer.Option(
+        None, "--date", help="Transfer date (YYYY-MM-DD; defaults to today)."
+    ),
+    note: Optional[str] = typer.Option(None, "--note"),
+):
+    """Move cash between accounts with two linked ledger transactions."""
+    init_db()
+    out_txn, in_txn = Ledger().transfer(
+        account_from, account_to, amount, trade_date=trade_date, note=note
+    )
+    console.print(
+        f"[green]Transferred ${abs(float(from_cents(out_txn.cash_delta_cents))):,.2f} "
+        f"{out_txn.account.name} → "
+        f"${float(from_cents(in_txn.cash_delta_cents)):,.2f} {in_txn.account.name} "
+        f"(group {out_txn.transfer_group_id}).[/green]"
+    )
+
+
+@app.command()
+def reconcile(
+    account: str = typer.Option(
+        "ALL", "--account", "-a", help="Account to reconcile (default: all)."
+    ),
+):
+    """Verify cash, positions and lot integrity against the ledger."""
+    init_db()
+    account_filter = None if account.upper() == "ALL" else account
+    problems = Ledger().reconcile(account_filter)
+    if not problems:
+        console.print("[bold green]Reconciliation passed: no discrepancies.[/bold green]")
+        return
+    table = Table(title="Reconciliation Problems", border_style="red")
+    table.add_column("Type")
+    table.add_column("Account")
+    table.add_column("Ticker")
+    table.add_column("Message")
+    for problem in problems:
+        table.add_row(
+            problem.get("type", ""),
+            problem.get("account", ""),
+            problem.get("symbol", ""),
+            problem.get("message", ""),
+        )
+    console.print(table)
+    raise typer.Exit(code=1)
+
+
+@app.command("migrate-db")
+def migrate_db(
+    drop_legacy: bool = typer.Option(
+        False, "--drop-legacy", help="Drop legacy_* tables after reconciliation passes."
+    ),
+):
+    """Apply pending migrations and optionally drop the archived v1 tables."""
+    init_db()
+    version = db.execute_sql("SELECT MAX(version) FROM schema_version").fetchone()[0]
+    console.print(f"[green]Database schema version: {version}[/green]")
+
+    if not drop_legacy:
+        return
+    problems = Ledger().reconcile()
+    if problems:
+        console.print("[red]Refusing to drop legacy tables: reconciliation failed.[/red]")
+        for problem in problems:
+            console.print(f"  - {problem}")
+        raise typer.Exit(code=1)
+    if not _confirm("Drop all legacy_* tables? This cannot be undone."):
+        raise typer.Exit()
+
+    backup = backup_db()
+    if backup:
+        console.print(f"[dim]Backup written to {backup}[/dim]")
+    tables = [
+        row[0]
+        for row in db.execute_sql(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'legacy_%'"
+        )
+    ]
+    for name in tables:
+        db.execute_sql(f'DROP TABLE IF EXISTS "{name}"')
+    console.print(f"[green]Dropped {len(tables)} legacy table(s).[/green]")
+
+
+@app.command("import-csv")
+def import_csv(
+    path: Path = typer.Argument(..., exists=True, dir_okay=False, readable=True),
+    account: str = typer.Option(
+        "CAD", "--account", "-a", help="Default account when a row omits it."
+    ),
+):
+    """Import broker transactions from CSV, idempotently via external_id.
+
+    Recognised types: buy, sell, dividend, deposit, withdrawal.  Columns are
+    matched case-insensitively: date, type, account, symbol/ticker, quantity/
+    shares, price, fee, currency, fx_rate, amount, amount_per_share,
+    withholding, external_id, note.
+    """
+    init_db()
+    ledger = Ledger()
+    imported = 0
+    errors: list[str] = []
+
+    with path.open(newline="", encoding="utf-8-sig") as handle:
+        reader = csv.DictReader(handle)
+        for index, raw in enumerate(reader, start=2):
+            row = {
+                (key or "").strip().lower(): (value or "").strip()
+                for key, value in raw.items()
+            }
+            try:
+                txn_type = row.get("type", "").lower()
+                row_account = (row.get("account") or account).upper()
+                trade_date = row.get("date") or row.get("trade_date") or None
+                symbol = row.get("symbol") or row.get("ticker") or ""
+                quantity = float(row.get("quantity") or row.get("shares") or 0)
+                price = float(row.get("price") or 0)
+                fee = float(row.get("fee") or 0)
+                currency = row.get("currency") or None
+                fx_rate = float(row["fx_rate"]) if row.get("fx_rate") else None
+                note = row.get("note") or "Imported from CSV"
+                external_id = row.get("external_id")
+                if not external_id:
+                    digest = hashlib.sha1(
+                        "|".join(f"{k}={v}" for k, v in sorted(row.items())).encode()
+                    ).hexdigest()[:16]
+                    external_id = f"csv:{digest}"
+
+                if txn_type == "buy":
+                    ledger.record_buy(
+                        row_account,
+                        symbol,
+                        quantity,
+                        price,
+                        currency=currency,
+                        trade_date=trade_date,
+                        fee=fee,
+                        fx_rate=fx_rate,
+                        external_id=external_id,
+                        note=note,
+                    )
+                elif txn_type == "sell":
+                    ledger.record_sell(
+                        row_account,
+                        symbol,
+                        quantity,
+                        price,
+                        currency=currency,
+                        trade_date=trade_date,
+                        fee=fee,
+                        fx_rate=fx_rate,
+                        external_id=external_id,
+                        note=note,
+                    )
+                elif txn_type == "dividend":
+                    amount = float(row.get("amount") or 0)
+                    per_share = float(row.get("amount_per_share") or 0)
+                    if not per_share and quantity:
+                        per_share = amount / quantity
+                    ledger.record_dividend(
+                        row_account,
+                        symbol,
+                        quantity,
+                        per_share,
+                        currency=currency,
+                        pay_date=trade_date,
+                        withholding=float(row.get("withholding") or 0),
+                        ex_date=row.get("ex_date") or None,
+                        fx_rate=fx_rate,
+                        external_id=external_id,
+                        note=note,
+                    )
+                elif txn_type in ("deposit", "withdrawal"):
+                    amount = float(row.get("amount") or 0)
+                    if txn_type == "deposit":
+                        ledger.record_deposit(
+                            row_account,
+                            amount,
+                            currency or row_account,
+                            trade_date=trade_date,
+                            fx_rate=fx_rate,
+                            external_id=external_id,
+                            note=note,
+                        )
+                    else:
+                        ledger.record_withdrawal(
+                            row_account,
+                            amount,
+                            currency or row_account,
+                            trade_date=trade_date,
+                            fx_rate=fx_rate,
+                            external_id=external_id,
+                            note=note,
+                        )
+                else:
+                    raise ValueError(f"unsupported type '{txn_type or '(missing)'}'")
+                imported += 1
+            except Exception as exc:  # noqa: BLE001 - report per-row, keep importing
+                errors.append(f"row {index}: {exc}")
+
+    console.print(f"[green]Processed {imported} row(s) from {path}.[/green]")
+    if errors:
+        console.print(f"[red]{len(errors)} row(s) failed:[/red]")
+        for message in errors:
+            console.print(f"  - {message}")
+        raise typer.Exit(code=1)
 
 
 @app.command()

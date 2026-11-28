@@ -82,6 +82,8 @@ tabs = st.tabs(
         "Top Buys",
         "Stock Status",
         "Ticker Deep Dive",
+        "Transactions",
+        "Lots",
     ]
 )
 
@@ -727,3 +729,159 @@ with tabs[7]:
             st.info("No tickers available")
     except Exception as e:
         st.warning(f"Deep dive error: {e}")
+
+with tabs[8]:
+    st.header("Transactions")
+    try:
+        tx_accounts = pd.read_sql(
+            text(
+                "SELECT DISTINCT account FROM ledger_transactions ORDER BY account"
+            ),
+            engine,
+        )["account"].tolist()
+        tx_filters = st.columns([1, 1, 2])
+        tx_account = tx_filters[0].selectbox(
+            "Account", ["All", *tx_accounts], key="tx_account"
+        )
+        tx_tickers = pd.read_sql(
+            text(
+                "SELECT DISTINCT ticker FROM ledger_transactions "
+                "WHERE ticker IS NOT NULL ORDER BY ticker"
+            ),
+            engine,
+        )["ticker"].tolist()
+        tx_ticker = tx_filters[1].selectbox(
+            "Ticker", ["All", *tx_tickers], key="tx_ticker"
+        )
+        tx_limit = tx_filters[2].slider(
+            "Rows", min_value=50, max_value=1000, value=250, step=50, key="tx_limit"
+        )
+
+        clauses = ["trade_date <= :d"]
+        params: dict = {"d": selected_date_str, "limit": tx_limit}
+        if tx_account != "All":
+            clauses.append("account = :account")
+            params["account"] = tx_account
+        if tx_ticker != "All":
+            clauses.append("ticker = :ticker")
+            params["ticker"] = tx_ticker
+
+        tx_df = pd.read_sql(
+            text(
+                "SELECT trade_date, account, type, ticker, quantity, price, fee, "
+                "cash_delta, currency, fx_rate, note "
+                f"FROM ledger_transactions WHERE {' AND '.join(clauses)} "
+                "ORDER BY trade_date DESC, ledger_id DESC LIMIT :limit"
+            ),
+            engine,
+            params=params,
+        )
+        if tx_df.empty:
+            st.info("No ledger transactions mirrored yet.")
+        else:
+            st.caption(
+                f"{len(tx_df)} transaction(s) on or before {selected_date_str}"
+            )
+            st.dataframe(
+                tx_df.rename(
+                    columns={
+                        "trade_date": "Date",
+                        "account": "Account",
+                        "type": "Type",
+                        "ticker": "Ticker",
+                        "quantity": "Qty",
+                        "price": "Price",
+                        "fee": "Fee",
+                        "cash_delta": "Cash Δ",
+                        "currency": "Ccy",
+                        "fx_rate": "FX",
+                        "note": "Note",
+                    }
+                ),
+                use_container_width=True,
+                hide_index=True,
+            )
+    except Exception as e:
+        st.info(
+            f"Ledger transactions unavailable: {e}. Run `sql/supabase_brief.sql` to "
+            "create the `ledger_transactions` table."
+        )
+
+with tabs[9]:
+    st.header("Tax Lots")
+    try:
+        lot_accounts = pd.read_sql(
+            text("SELECT DISTINCT account FROM ledger_lots ORDER BY account"),
+            engine,
+        )["account"].tolist()
+        lot_filters = st.columns([1, 1, 1])
+        lot_account = lot_filters[0].selectbox(
+            "Account", ["All", *lot_accounts], key="lot_account"
+        )
+        lot_tickers = pd.read_sql(
+            text("SELECT DISTINCT ticker FROM ledger_lots ORDER BY ticker"),
+            engine,
+        )["ticker"].tolist()
+        lot_ticker = lot_filters[1].selectbox(
+            "Ticker", ["All", *lot_tickers], key="lot_ticker"
+        )
+        include_closed = lot_filters[2].checkbox(
+            "Include fully closed lots", value=False, key="lot_closed"
+        )
+
+        clauses = []
+        params = {}
+        if lot_account != "All":
+            clauses.append("account = :account")
+            params["account"] = lot_account
+        if lot_ticker != "All":
+            clauses.append("ticker = :ticker")
+            params["ticker"] = lot_ticker
+        if not include_closed:
+            clauses.append("remaining_quantity > 0")
+        where = f"WHERE {' AND '.join(clauses)} " if clauses else ""
+
+        lots_df = pd.read_sql(
+            text(
+                "SELECT account, ticker, acquired_date, original_quantity, "
+                "remaining_quantity, cost_per_share, cost_currency, "
+                "remaining_cost_basis, remaining_cost_basis_cad, source, "
+                "is_estimated, closed_at "
+                f"FROM ledger_lots {where}"
+                "ORDER BY account, ticker, acquired_date"
+            ),
+            engine,
+            params=params,
+        )
+        if lots_df.empty:
+            st.info("No lots mirrored yet.")
+        else:
+            open_basis = lots_df.loc[
+                lots_df["remaining_quantity"] > 0, "remaining_cost_basis_cad"
+            ].sum()
+            st.metric("Open cost basis (CAD)", f"${open_basis:,.2f}")
+            st.dataframe(
+                lots_df.rename(
+                    columns={
+                        "account": "Account",
+                        "ticker": "Ticker",
+                        "acquired_date": "Acquired",
+                        "original_quantity": "Original Qty",
+                        "remaining_quantity": "Remaining Qty",
+                        "cost_per_share": "Cost/Share",
+                        "cost_currency": "Ccy",
+                        "remaining_cost_basis": "Cost Basis",
+                        "remaining_cost_basis_cad": "Cost Basis (CAD)",
+                        "source": "Source",
+                        "is_estimated": "Estimated",
+                        "closed_at": "Closed",
+                    }
+                ),
+                use_container_width=True,
+                hide_index=True,
+            )
+    except Exception as e:
+        st.info(
+            f"Tax lots unavailable: {e}. Run `sql/supabase_brief.sql` to "
+            "create the `ledger_lots` table."
+        )

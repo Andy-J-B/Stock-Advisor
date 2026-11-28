@@ -54,6 +54,14 @@ GROUPS: dict[str, list[str]] = {
         "set-initial",
         "export",
         "dividends",
+        "dividend",
+        "history",
+        "lots",
+        "realized",
+        "transfer",
+        "reconcile",
+        "migrate-db",
+        "import-csv",
     ],
     "Analysis & Advice": [
         "analyze",
@@ -131,6 +139,17 @@ EXAMPLES: dict[str, str] = {
     "advisor-chat": (
         'advisor-chat AAPL\nadvisor-chat VISA.NE --question "Should I trim?"'
     ),
+    "history": (
+        "history --account USD\n"
+        "history --ticker AAPL --from 2026-01-01 --to 2026-12-31"
+    ),
+    "lots": "lots --account USD\nlots --ticker AAPL --all",
+    "realized": "realized --year 2026\nrealized --account CAD --ticker VFV.TO",
+    "transfer": "transfer 500 --from CAD --to USD\ntransfer 100 --from USD --to CAD --date 2026-01-15",
+    "reconcile": "reconcile\nreconcile --account USD",
+    "migrate-db": "migrate-db\nmigrate-db --drop-legacy",
+    "import-csv": "import-csv trades.csv\nimport-csv trades.csv --account USD",
+    "dividends": "dividends\ndividend add AAPL 10 0.25 --account USD --pay-date 2026-03-01",
 }
 
 # Non-Typer shortcuts that still belong in the launcher menu.

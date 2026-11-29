@@ -187,17 +187,18 @@ class Ledger:
         external_id: str | None = None,
     ) -> Transaction:
         acc = self._account(account) if not isinstance(account, str) else self.ensure_account(account)
-        return Transaction.create(
-            account=acc,
-            type="opening",
-            trade_date=to_iso_date(trade_date),
-            currency=acc.currency,
-            fx_rate_e8=ONE_E8,
-            cash_delta_cents=to_cents(amount),
-            external_id=external_id,
-            note=note,
-            created_at=utc_now_iso(),
-        )
+        with db.atomic():
+            return Transaction.create(
+                account=acc,
+                type="opening",
+                trade_date=to_iso_date(trade_date),
+                currency=acc.currency,
+                fx_rate_e8=ONE_E8,
+                cash_delta_cents=to_cents(amount),
+                external_id=external_id,
+                note=note,
+                created_at=utc_now_iso(),
+            )
 
     def _record_cash_transfer_event(
         self,
@@ -245,17 +246,18 @@ class Ledger:
             if existing:
                 return existing, from_cents(abs(existing.cash_delta_cents)), from_e8(existing.fx_rate_e8)
 
-        txn = Transaction.create(
-            account=acc,
-            type=txn_type,
-            trade_date=to_iso_date(trade_date),
-            currency=dep_ccy,
-            fx_rate_e8=fx_e8,
-            cash_delta_cents=sign * to_cents(final),
-            external_id=external_id,
-            note=note,
-            created_at=utc_now_iso(),
-        )
+        with db.atomic():
+            txn = Transaction.create(
+                account=acc,
+                type=txn_type,
+                trade_date=to_iso_date(trade_date),
+                currency=dep_ccy,
+                fx_rate_e8=fx_e8,
+                cash_delta_cents=sign * to_cents(final),
+                external_id=external_id,
+                note=note,
+                created_at=utc_now_iso(),
+            )
         return txn, final, display_rate
 
     def record_deposit(
@@ -273,17 +275,18 @@ class Ledger:
             # Explicit rate is account-per-deposit-currency.
             fx_e8 = to_e8(fx_rate)
             final = Decimal(str(amount)) * from_e8(fx_e8)
-            txn = Transaction.create(
-                account=acc,
-                type="deposit",
-                trade_date=to_iso_date(trade_date),
-                currency=(currency or acc.currency).upper(),
-                fx_rate_e8=fx_e8,
-                cash_delta_cents=to_cents(final),
-                external_id=external_id,
-                note=note,
-                created_at=utc_now_iso(),
-            )
+            with db.atomic():
+                txn = Transaction.create(
+                    account=acc,
+                    type="deposit",
+                    trade_date=to_iso_date(trade_date),
+                    currency=(currency or acc.currency).upper(),
+                    fx_rate_e8=fx_e8,
+                    cash_delta_cents=to_cents(final),
+                    external_id=external_id,
+                    note=note,
+                    created_at=utc_now_iso(),
+                )
             return txn, final, from_e8(fx_e8)
         return self._record_cash_transfer_event(
             acc, amount, currency, trade_date, "deposit", note, external_id, sign=1
@@ -303,17 +306,18 @@ class Ledger:
         if fx_rate is not None:
             fx_e8 = to_e8(fx_rate)
             final = Decimal(str(amount)) * from_e8(fx_e8)
-            txn = Transaction.create(
-                account=acc,
-                type="withdrawal",
-                trade_date=to_iso_date(trade_date),
-                currency=(currency or acc.currency).upper(),
-                fx_rate_e8=fx_e8,
-                cash_delta_cents=-to_cents(final),
-                external_id=external_id,
-                note=note,
-                created_at=utc_now_iso(),
-            )
+            with db.atomic():
+                txn = Transaction.create(
+                    account=acc,
+                    type="withdrawal",
+                    trade_date=to_iso_date(trade_date),
+                    currency=(currency or acc.currency).upper(),
+                    fx_rate_e8=fx_e8,
+                    cash_delta_cents=-to_cents(final),
+                    external_id=external_id,
+                    note=note,
+                    created_at=utc_now_iso(),
+                )
             return txn, final, from_e8(fx_e8)
         return self._record_cash_transfer_event(
             acc, amount, currency, trade_date, "withdrawal", note, external_id, sign=-1
@@ -331,16 +335,17 @@ class Ledger:
         delta = Decimal(str(target_amount)) - current
         if delta == 0:
             return None
-        return Transaction.create(
-            account=acc,
-            type="adjustment",
-            trade_date=to_iso_date(trade_date),
-            currency=acc.currency,
-            fx_rate_e8=ONE_E8,
-            cash_delta_cents=to_cents(delta),
-            note=note or f"Cash adjustment to {target_amount}",
-            created_at=utc_now_iso(),
-        )
+        with db.atomic():
+            return Transaction.create(
+                account=acc,
+                type="adjustment",
+                trade_date=to_iso_date(trade_date),
+                currency=acc.currency,
+                fx_rate_e8=ONE_E8,
+                cash_delta_cents=to_cents(delta),
+                note=note or f"Cash adjustment to {target_amount}",
+                created_at=utc_now_iso(),
+            )
 
     def transfer(
         self,

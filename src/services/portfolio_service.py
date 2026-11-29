@@ -27,6 +27,43 @@ class PortfolioService:
     def get_holdings(self, account: str | None = None) -> list[dict[str, Any]]:
         return self.portfolio_repo.get_holdings(account)
 
+    def get_transactions(
+        self,
+        account: str | None = None,
+        start: str | None = None,
+        end: str | None = None,
+        symbol: str | None = None,
+    ) -> list[dict[str, Any]]:
+        return self.portfolio_repo.get_transactions(account, start=start, end=end, symbol=symbol)
+
+    def get_lots(
+        self,
+        account: str | None = None,
+        symbol: str | None = None,
+        open_only: bool = True,
+    ) -> list[dict[str, Any]]:
+        return self.portfolio_repo.get_lots(account, symbol=symbol, open_only=open_only)
+
+    def get_realized_pnl(
+        self,
+        account: str | None = None,
+        start: str | None = None,
+        end: str | None = None,
+        symbol: str | None = None,
+    ) -> list[dict[str, Any]]:
+        return self.portfolio_repo.get_realized_pnl(account, start=start, end=end, symbol=symbol)
+
+    def get_dividends(
+        self,
+        account: str | None = None,
+        start: str | None = None,
+        end: str | None = None,
+    ) -> list[dict[str, Any]]:
+        return self.portfolio_repo.get_dividends(account, start=start, end=end)
+
+    def get_cost_basis(self, account: str, symbol: str) -> float:
+        return self.portfolio_repo.get_cost_basis(account, symbol)
+
     def ensure_price_bars(self, tickers: list[str], period: str = "1y") -> int:
         total = 0
         for t in set([x.upper() for x in tickers if x]):

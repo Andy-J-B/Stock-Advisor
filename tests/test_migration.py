@@ -196,6 +196,38 @@ def test_v1_backfill_creates_backup(file_db):
     assert len(backups) == 1
 
 
+def test_failed_migration_restores_backup(file_db, monkeypatch):
+    if not db.is_closed():
+        db.close()
+    _make_v1_database(file_db)
+
+    class FailingMigration:
+        VERSION = 1
+        DESCRIPTION = "intentional failure"
+
+        @staticmethod
+        def up(database):
+            database.execute_sql("CREATE TABLE should_not_survive (id INTEGER)")
+            raise RuntimeError("boom")
+
+    monkeypatch.setattr(runner, "MIGRATIONS", [FailingMigration])
+
+    with pytest.raises(RuntimeError, match="boom"):
+        runner.apply_pending(db)
+
+    # The v1 database is intact and still at version 0.
+    assert runner.current_version(db) == 0
+    assert (
+        db.execute_sql(
+            "SELECT name FROM sqlite_master"
+            " WHERE type='table' AND name='should_not_survive'"
+        ).fetchone()
+        is None
+    )
+    assert db.execute_sql("SELECT COUNT(*) FROM account").fetchone()[0] == 2
+    assert len(list((file_db.parent / "backups").glob("*.db"))) == 1
+
+
 def test_legacy_lot_is_reused_when_it_reconciles(file_db):
     if not db.is_closed():
         db.close()

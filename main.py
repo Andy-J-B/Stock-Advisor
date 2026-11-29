@@ -481,8 +481,9 @@ def remove_stock(
                 f"from {account.upper()} (no cash proceeds).[/yellow]"
             )
         else:
+            sold_shares = float(from_micros(result["txn"].quantity_micros))
             console.print(
-                f"[bold green]Sold {shares} shares of {ticker.upper()} from "
+                f"[bold green]Sold {sold_shares:g} shares of {ticker.upper()} from "
                 f"{account.upper()} for ${float(result['proceeds']):,.2f} "
                 f"(realized P&L {float(result['realized_pnl']):+,.2f}).[/bold green]"
             )

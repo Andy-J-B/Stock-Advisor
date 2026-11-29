@@ -457,6 +457,6 @@ Fetches S&P 500 / TSX 60 constituents from Wikipedia (cached 7d), narrows the un
 .venv/bin/python -m pytest tests/ -v
 ```
 
-376 tests across 25 files: cache, database, migrations (v1→v2 backfill + reconciliation + failure restore), ledger (FIFO/LIFO/average, FX, splits, dividends, transfers), money rounding, portfolio facade, repositories/services, CLI ledger commands, setup, indicators, risk, optimizer, sentiment, features, ML model, anomaly detection, screener (pillar scores, risk flags, revisions, multi-factor ranking), brief (scores, market overview, enrichment + recommendations, Supabase ledger mirror), newsletter (render, exec summary, fundamentals, recipients, SMTP, preview), Canadian-to-US ticker mapping, and CLI helpers.
+377 tests across 25 files: cache, database, migrations (v1→v2 backfill + reconciliation + failure restore), ledger (FIFO/LIFO/average, FX, splits, dividends, transfers), money rounding, portfolio facade, repositories/services, CLI ledger commands, setup, indicators, risk, optimizer, sentiment, features, ML model, anomaly detection, screener (pillar scores, risk flags, revisions, multi-factor ranking), brief (scores, market overview, enrichment + recommendations, Supabase ledger mirror), newsletter (render, exec summary, fundamentals, recipients, SMTP, preview), Canadian-to-US ticker mapping, and CLI helpers.
 
 CI: ruff lint + pytest with coverage (Python 3.12). `run_brief()` is headless-safe under CI/non-TTY (default risk allocation instead of the interactive setup prompt).

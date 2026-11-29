@@ -11,6 +11,11 @@ from src.database import (
 )
 from src.instruments import normalise_symbol
 from src.ledger import Ledger
+from src.money import from_cents, from_e8, from_micros
+
+
+def _num(value):
+    return float(value) if value is not None else None
 
 
 class SqlitePortfolioRepo:
@@ -49,6 +54,114 @@ class SqlitePortfolioRepo:
         except Account.DoesNotExist:
             return 0.0
         return float(Ledger().get_cash(a))
+
+    def get_transactions(
+        self,
+        account: str | None = None,
+        start: str | None = None,
+        end: str | None = None,
+        symbol: str | None = None,
+    ) -> list[dict[str, Any]]:
+        init_db()
+        return [
+            {
+                "date": txn.trade_date,
+                "account": txn.account.name,
+                "type": txn.type,
+                "ticker": txn.instrument.symbol if txn.instrument else None,
+                "quantity": _num(from_micros(txn.quantity_micros)),
+                "price": _num(from_cents(txn.price_cents)),
+                "fee": _num(from_cents(txn.fee_cents)),
+                "gross": _num(from_cents(txn.gross_cents)),
+                "currency": txn.currency,
+                "fx_rate": _num(from_e8(txn.fx_rate_e8)),
+                "cash_delta": _num(from_cents(txn.cash_delta_cents)),
+                "external_id": txn.external_id,
+                "note": txn.note,
+            }
+            for txn in Ledger().get_transactions(account, start=start, end=end, symbol=symbol)
+        ]
+
+    def get_lots(
+        self,
+        account: str | None = None,
+        symbol: str | None = None,
+        open_only: bool = True,
+    ) -> list[dict[str, Any]]:
+        init_db()
+        return [
+            {
+                "account": lot.account.name,
+                "ticker": lot.instrument.symbol,
+                "acquired_date": lot.acquired_date,
+                "original_quantity": _num(from_micros(lot.original_quantity_micros)),
+                "remaining_quantity": _num(from_micros(lot.remaining_quantity_micros)),
+                "cost_per_share": _num(from_cents(lot.cost_per_share_cents)),
+                "cost_currency": lot.cost_currency,
+                "original_cost_basis": _num(from_cents(lot.original_cost_basis_cents)),
+                "remaining_cost_basis": _num(
+                    from_cents(lot.remaining_cost_basis_account_cents)
+                ),
+                "fx_rate": _num(from_e8(lot.fx_rate_e8)),
+                "source": lot.source,
+                "is_estimated": bool(lot.is_estimated),
+                "closed_at": lot.closed_at,
+            }
+            for lot in Ledger().get_lots(account, symbol=symbol, open_only=open_only)
+        ]
+
+    def get_realized_pnl(
+        self,
+        account: str | None = None,
+        start: str | None = None,
+        end: str | None = None,
+        symbol: str | None = None,
+    ) -> list[dict[str, Any]]:
+        init_db()
+        return [
+            {
+                "account": disposal.account.name,
+                "ticker": disposal.instrument.symbol,
+                "quantity": _num(from_micros(disposal.quantity_micros)),
+                "proceeds": _num(from_cents(disposal.proceeds_cents)),
+                "cost_basis": _num(from_cents(disposal.cost_basis_cents)),
+                "realized_pnl": _num(from_cents(disposal.realized_pnl_cents)),
+                "currency": disposal.currency,
+                "fx_rate": _num(from_e8(disposal.fx_rate_e8)),
+                "realized_at": disposal.realized_at,
+            }
+            for disposal in Ledger().get_realized_pnl(
+                account, start=start, end=end, symbol=symbol
+            )
+        ]
+
+    def get_dividends(
+        self,
+        account: str | None = None,
+        start: str | None = None,
+        end: str | None = None,
+    ) -> list[dict[str, Any]]:
+        init_db()
+        return [
+            {
+                "account": dividend.account.name,
+                "ticker": dividend.instrument.symbol,
+                "pay_date": dividend.pay_date,
+                "ex_date": dividend.ex_date,
+                "shares": _num(from_micros(dividend.shares_micros)),
+                "amount_per_share": _num(from_cents(dividend.amount_per_share_cents)),
+                "gross": _num(from_cents(dividend.gross_cents)),
+                "withholding": _num(from_cents(dividend.withholding_cents)),
+                "net": _num(from_cents(dividend.net_cents)),
+                "currency": dividend.currency,
+                "fx_rate": _num(from_e8(dividend.fx_rate_e8)),
+            }
+            for dividend in Ledger().get_dividends(account, start=start, end=end)
+        ]
+
+    def get_cost_basis(self, account: str, symbol: str) -> float:
+        init_db()
+        return float(Ledger().get_cost_basis(account, symbol))
 
     def get_net_worth_history(self) -> dict[str, float]:
         from src import portfolio

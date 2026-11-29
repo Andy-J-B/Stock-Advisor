@@ -63,15 +63,23 @@ Without `GEMINI_API_KEY`, commands fall back to locally-computed analysis.
 
 | Command                                        | Description                                       |
 | ---------------------------------------------- | ------------------------------------------------- |
-| `add-stock TICKER SHARES PRICE --account USD --currency USD` | Add a position (debits account cash, converts if currencies differ) |
-| `sell-stock TICKER SHARES PRICE --account USD` | Sell shares (proceeds auto-convert to CAD)        |
-| `deposit AMOUNT --account USD --currency USD` | Deposit cash into an account (e.g., USD portfolio; auto-converts to CAD at live rates) |
+| `add-stock TICKER SHARES PRICE --account USD --currency USD [--date] [--fee] [--fx-rate]` | Add a purchase as a new FIFO lot (debits account cash) |
+| `sell-stock TICKER SHARES PRICE --account USD [--date] [--fee] [--fx-rate] [--method fifo]` | Sell shares; proceeds stay in the selling account and realized P&L is recorded |
+| `deposit AMOUNT --account USD --currency USD [--date]` | Deposit cash into an account (auto-converts to the account currency) |
 | `view-portfolio`                               | Show all accounts + global CAD summary            |
-| `remove-stock TICKER --account USD`            | Remove a holding                                  |
+| `remove-stock TICKER --account USD [--price]`  | Remove shares: a sale with `--price`, otherwise a write-off |
 | `set-initial AMOUNT --account USD`             | Set initial cash balance                          |
-| `update-cash AMOUNT --account USD`             | Adjust cash balance                               |
-| `export`                                       | Export portfolio to CSV                           |
+| `update-cash AMOUNT --account USD [--date]`    | Adjust cash balance via an adjustment transaction |
+| `export [--transactions] [--lots]`             | Export holdings, ledger transactions or lots to CSV |
 | `dividends` | Show projected annual dividend income |
+| `history [--account] [--ticker] [--from] [--to]` | List ledger transactions |
+| `lots [--account] [--ticker] [--all]`          | Show open (or all) tax lots |
+| `realized [--account] [--ticker] [--year]`     | Show realized P&L per disposal and totals |
+| `dividend add/list`                            | Record and review actual cash dividends |
+| `transfer AMOUNT --from CAD --to USD [--date]` | Move cash between accounts with linked transactions |
+| `reconcile [--account]`                        | Verify cash, positions and lots against the ledger |
+| `migrate-db [--drop-legacy]`                   | Apply migrations / drop archived `legacy_*` tables |
+| `import-csv FILE [--account]`                  | Import broker transactions idempotently via `external_id` |
 
 ### Nightly Brief & History
 
@@ -176,14 +184,19 @@ Stock-Advisor/
 ├── .env                    # API keys (git-ignored)
 ├── data/                   # Runtime state (git-ignored)
 │   ├── portfolio.db        # SQLite database (Peewee ORM)
-│   ├── settings.json       # Legacy config (migrated to DB)
-│   ├── portfolio.json      # Legacy portfolio (migrated to DB)
+│   ├── backups/            # Automatic DB backups taken before migrations
+│   ├── settings.json       # Legacy config (auto-imported once, no longer created)
+│   ├── portfolio.json      # Legacy portfolio (auto-imported once, no longer created)
 │   └── models/             # Persisted LightGBM pickles
 └── src/
     ├── database.py         # Peewee ORM models + cache helpers + JSON migration
-    ├── portfolio.py        # Buy/sell/deposit CRUD + FX conversion + net worth
+    ├── money.py            # Exact integer cents / micro-shares / FX e-8 helpers
+    ├── instruments.py      # Ticker → currency/exchange resolution
+    ├── ledger.py           # Append-only transaction ledger, FIFO/LIFO lots, reconciliation
+    ├── migrations/         # Versioned schema runner + v1→v2 backfill
+    ├── portfolio.py        # Compatibility facade over the ledger + FX conversion + net worth
     ├── config.py           # Risk allocation settings
-    ├── setup.py            # First-run setup wizard
+    ├── setup.py            # First-run setup (seeds the setting table)
     ├── data_client.py      # yfinance + FMP + Finnhub + FX data fetching
     ├── alpha_vantage.py    # Alpha Vantage API client (news, fundamentals, technicals)
     ├── providers.py        # DataProvider protocol + adapter implementations
@@ -276,10 +289,13 @@ python main.py brief-weights --sentiment 0.30 --ml 0.30
      - `portfolio_snapshots` — one aggregate row per `run_date` (all metrics in CAD); re-running the same day overwrites it in place instead of adding a second entry
      - `portfolio_snapshot_items` — per-holding breakdown of each snapshot
        (`ticker`, `account`, `shares`, `avg_price`, `price`, day/return deltas)
-     - `portfolio_holdings` — current positions (portfolio of record), kept in
-       sync and pruned on every persist
+     - `portfolio_holdings` — current positions (portfolio of record) with
+       `currency` and `cost_basis_cad`, kept in sync and pruned on every persist
      - `portfolio_accounts` — per-account `cash`/`initial_cash`, so a CI brief
        (no local DB) can rebuild the exact net worth
+     - Ledger mirror (append-only history; deterministic `ledger_id` upserts):
+       `ledger_transactions`, `ledger_lots`, `ledger_disposals`,
+       `ledger_dividends`
 4. `python main.py top-buys --persist` upserts the multi-factor screen into:
    - `top_buys_runs` — one row per `run_date` (universe, weights, pick count, AI narrative)
    - `top_buys_picks` — one ranked row per finalist (price, target, upside, score,
@@ -362,15 +378,29 @@ The dashboard is a pure read-only viewer over the Postgres history tables
 - Per-ticker history line chart (composite + all 4 components over time), plus a component breakdown area chart
 - **Top Buys** tab: the selected day's multi-factor screen — summary metrics, score bar chart, ranked table (pillar scores, upside, coverage, risk penalty), expandable score drivers/risk flags, and the AI investment case. Falls back to the latest saved screen when the selected date has none.
 - **Stock Status** tab: the selected day's market-leaders snapshot — summary metrics (names, average distance from ATH/upside, Strong Buy count), group filter, distance-from-ATH bar chart, ranked table (market cap, P/E, 52-week range, ATH, consensus, upside), and expandable analyst breakdowns. Falls back to the latest saved snapshot when the selected date has none.
+- **Transactions** tab: mirrored ledger rows up to the selected day, filterable by account/ticker, with quantity, price, fee, cash delta, currency and FX rate.
+- **Tax Lots** tab: open lots by default (toggle to include closed), filterable by account/ticker, showing acquired date, remaining quantity, cost per share, account-currency and CAD cost basis, source and whether the lot is an estimate.
 - Expandable per-ticker details panel: top headline, analyst breakdown, signal agreement, anomaly detail, action suggestion, and full reasoning
 
 ## Key Subsystems
 
 ### Data Layer
 
-SQLite database (`data/portfolio.db`) stores holdings, settings, and a generic cache with TTLs (prices: 5min, news: 1h, fundamentals: 24h, ticker maps: 30d). Parallel fetching via `ThreadPoolExecutor`. FX conversion uses a free exchange-rate API.
+SQLite (`data/portfolio.db`) stores an **append-only transaction ledger**, FIFO tax lots, settings, and a generic cache with TTLs (prices: 5min, news: 1h, fundamentals: 24h, ticker maps: 30d). Parallel fetching via `ThreadPoolExecutor`. FX conversion uses a free exchange-rate API.
 
-> **Planned schema evolution:** [`DB_SCHEMA_MIGRATION.md`](DB_SCHEMA_MIGRATION.md) specifies a lot-level, append-only ledger so every individual purchase, sale, dividend and cash movement is recorded with its date and FX rate. It is a design document for implementation, not the current schema.
+All money, share quantities and FX rates are stored as exact integers:
+
+| Value | Storage | Example |
+|---|---|---|
+| Money | integer cents | `$123.45` → `12345` |
+| Shares | integer micro-shares | `1.234567` → `1234567` |
+| FX | integer e-8 | `1.3652` → `136520000` |
+
+Every buy, sell, deposit, withdrawal, dividend, split and adjustment is a row in `txn`. Lots are created on buys and consumed FIFO (LIFO/average also supported); each consumption writes a `lot_disposal` with realized P&L. `portfolio.load()` and `portfolio.snapshot()` keep their previous dict shapes, so existing callers (CLI, brief, newsletter) work unchanged. `portfolio.save()` is a deprecated no-op — writes go through the ledger.
+
+Schema changes are applied by a versioned runner (`src/migrations/runner.py`): it records versions in `schema_version`, backs up the database before applying, and is idempotent. The v1→v2 migration renames the old `account`/`holding` tables to `legacy_*`, creates the ledger tables, backfills estimated lots from `avg_price`, then reconciles cash and positions. Legacy tables are kept for one release; `python main.py migrate-db --drop-legacy` removes them after reconciliation passes. Run `python main.py reconcile` any time to verify cash, positions and lots against the ledger.
+
+> `DB_SCHEMA_MIGRATION.md` documents the design and acceptance criteria behind this schema.
 
 ### Canadian Ticker Handling
 
@@ -427,6 +457,6 @@ Fetches S&P 500 / TSX 60 constituents from Wikipedia (cached 7d), narrows the un
 .venv/bin/python -m pytest tests/ -v
 ```
 
-280 tests across 17 files: cache, database, portfolio, indicators, risk, optimizer, sentiment, features, ML model, anomaly detection, screener (pillar scores, risk flags, revisions, multi-factor ranking), brief (scores, market overview, enrichment + recommendations), newsletter (render, exec summary, fundamentals, recipients, SMTP, preview), Canadian-to-US ticker mapping, and CLI helpers.
+370 tests across 24 files: cache, database, migrations (v1→v2 backfill + reconciliation), ledger (FIFO/LIFO/average, FX, splits, dividends, transfers), money rounding, portfolio facade, CLI ledger commands, setup, indicators, risk, optimizer, sentiment, features, ML model, anomaly detection, screener (pillar scores, risk flags, revisions, multi-factor ranking), brief (scores, market overview, enrichment + recommendations, Supabase ledger mirror), newsletter (render, exec summary, fundamentals, recipients, SMTP, preview), Canadian-to-US ticker mapping, and CLI helpers.
 
 CI: ruff lint + pytest with coverage (Python 3.12). `run_brief()` is headless-safe under CI/non-TTY (default risk allocation instead of the interactive setup prompt).

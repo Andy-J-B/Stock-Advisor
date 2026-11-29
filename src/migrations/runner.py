@@ -91,35 +91,55 @@ def apply_pending(db, *, backup: bool = True) -> int:
     """Apply every migration newer than ``schema_version`` and return the version.
 
     Each migration runs inside its own transaction.  A file-backed database is
-    backed up first so a failed migration can be restored by the caller.
+    backed up first; if a migration raises, the backup is restored and the
+    original database is left usable at its previous version.
     """
     ensure_version_table(db)
     pending = pending_migrations(db)
     if not pending:
         return current_version(db)
 
-    if backup:
-        backup_db(db)
+    database = getattr(db, "database", None)
+    source = None if database is None or _is_memory(database) else Path(str(database))
+    backup_path = backup_db(db) if backup else None
 
     # SQLite cannot toggle foreign_keys inside a transaction; migrations that
     # rebuild legacy tables do it themselves before entering db.atomic().
-    for migration in pending:
-        version = migration.VERSION
-        description = migration.DESCRIPTION
-        log.info("Applying migration %s: %s", version, description)
-        with db.atomic():
-            migration.up(db)
-            checksum = _checksum(migration)
-            db.execute_sql(
-                "INSERT OR REPLACE INTO schema_version (version, applied_at, description, checksum)"
-                " VALUES (?, ?, ?, ?)",
-                (version, _utc_now(), description, checksum),
-            )
-            db.execute_sql(
-                "INSERT INTO migration_run (version, applied_at, description, checksum, status)"
-                " VALUES (?, ?, ?, ?, 'applied')",
-                (version, _utc_now(), description, checksum),
-            )
-        log.info("Applied migration %s", version)
+    try:
+        for migration in pending:
+            version = migration.VERSION
+            description = migration.DESCRIPTION
+            log.info("Applying migration %s: %s", version, description)
+            with db.atomic():
+                migration.up(db)
+                checksum = _checksum(migration)
+                db.execute_sql(
+                    "INSERT OR REPLACE INTO schema_version (version, applied_at, description, checksum)"
+                    " VALUES (?, ?, ?, ?)",
+                    (version, _utc_now(), description, checksum),
+                )
+                db.execute_sql(
+                    "INSERT INTO migration_run (version, applied_at, description, checksum, status)"
+                    " VALUES (?, ?, ?, ?, 'applied')",
+                    (version, _utc_now(), description, checksum),
+                )
+            log.info("Applied migration %s", version)
+    except Exception:
+        if backup_path and source and source.exists():
+            log.error("Migration failed; restoring backup %s", backup_path)
+            _restore_backup(db, backup_path, source)
+        raise
 
     return current_version(db)
+
+
+def _restore_backup(db, backup_path: Path, source: Path) -> None:
+    """Replace a file-backed database with a pre-migration backup."""
+    if not db.is_closed():
+        db.close()
+    for suffix in ("-wal", "-shm"):
+        sidecar = Path(f"{source}{suffix}")
+        if sidecar.exists():
+            sidecar.unlink()
+    shutil.copy2(backup_path, source)
+    db.connect()

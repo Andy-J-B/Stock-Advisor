@@ -349,6 +349,14 @@ def remove_position(
 ):
     init_db()
     if price is not None:
+        if shares is None:
+            holdings = get_account_holdings(account)
+            position = holdings.get(ticker.upper())
+            if position is None:
+                raise ValueError(
+                    f"Position {ticker.upper()} not found in {account.upper()} account."
+                )
+            shares = position["shares"]
         result = _ledger().record_sell(
             account, ticker, shares, price, trade_date=trade_date, note="Position removal"
         )

@@ -202,6 +202,13 @@ def test_remove_position_with_price_records_sale():
     assert p["accounts"]["CAD"]["holdings"]["VFV.TO"]["shares"] == 6
 
 
+def test_remove_position_with_price_sells_entire_position_when_shares_omitted():
+    portfolio.add_position("CAD", "VFV.TO", 10, 50.0)
+    result = portfolio.remove_position("CAD", "VFV.TO", price=55.0)
+    assert result["proceeds"] > 0
+    assert "VFV.TO" not in portfolio.load()["accounts"]["CAD"]["holdings"]
+
+
 def test_remove_position_not_found():
     with pytest.raises(ValueError, match="not found"):
         portfolio.remove_position("USD", "NONEXIST")

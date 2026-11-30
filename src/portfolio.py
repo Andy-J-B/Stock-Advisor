@@ -6,6 +6,7 @@ and advisor, but all state is now derived from :mod:`src.ledger`.
 
 from __future__ import annotations
 
+import os
 import warnings
 from datetime import date
 from decimal import Decimal
@@ -304,6 +305,8 @@ def get_cash(account: str) -> float:
 
 
 def _auto_sync_portfolio():
+    if os.getenv("STOCK_ADVISOR_NO_SYNC"):
+        return
     try:
         from src import brief
 

@@ -41,6 +41,8 @@ Optional interactive menu:
 | `EMAIL_FROM`           | Sender address (defaults to `SMTP_USER`)                                                  |
 | `EMAIL_FROM_NAME`      | Sender display name (default `Stock Advisor`)                                             |
 | `EMAIL_TO`             | Recipient address(es), comma-separated (default `080.abae@gmail.com`)                     |
+| `STOCK_ADVISOR_DB`     | Override the SQLite path (default `data/portfolio.db`); handy for testing migrations      |
+| `STOCK_ADVISOR_NO_SYNC`| Set to any value to skip the Supabase auto-sync after local ledger writes                 |
 
 Without `GEMINI_API_KEY`, commands fall back to locally-computed analysis.
 

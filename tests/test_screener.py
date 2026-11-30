@@ -504,6 +504,7 @@ class TestRevisionSnapshot:
                 "strongSell": [0, 0, 0, 0],
             }
         )
+        now = pd.Timestamp.now("UTC").tz_localize(None)
         actions = pd.DataFrame(
             {
                 "Action": ["up", "down", "main", "init"],
@@ -511,10 +512,10 @@ class TestRevisionSnapshot:
             },
             index=pd.to_datetime(
                 [
-                    "2026-11-01",
-                    "2026-10-15",
-                    "2026-09-01",
-                    "2026-08-01",
+                    now - pd.Timedelta(days=10),
+                    now - pd.Timedelta(days=30),
+                    now - pd.Timedelta(days=60),
+                    now - pd.Timedelta(days=120),
                 ]
             ),
         )

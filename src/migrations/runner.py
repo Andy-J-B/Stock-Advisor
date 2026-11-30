@@ -143,3 +143,35 @@ def _restore_backup(db, backup_path: Path, source: Path) -> None:
             sidecar.unlink()
     shutil.copy2(backup_path, source)
     db.connect()
+
+
+def legacy_tables(db) -> list[str]:
+    """Return the names of archived v1 tables (``legacy_*``)."""
+    return [
+        row[0]
+        for row in db.execute_sql(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'legacy_%'"
+            " ORDER BY name"
+        )
+    ]
+
+
+def drop_legacy_tables(db) -> list[str]:
+    """Drop every ``legacy_*`` table, tolerating the FKs between them.
+
+    The v1 tables reference each other (holding → account, etc.), so SQLite
+    rejects an arbitrary drop order while foreign keys are enforced.  Disable
+    enforcement for the duration of the drop and restore it afterwards; the v2
+    schema does not reference any legacy table, so this is safe.
+    """
+    tables = legacy_tables(db)
+    if not tables:
+        return []
+    db.execute_sql("PRAGMA foreign_keys = OFF")
+    try:
+        with db.atomic():
+            for name in tables:
+                db.execute_sql(f'DROP TABLE IF EXISTS "{name}"')
+    finally:
+        db.execute_sql("PRAGMA foreign_keys = ON")
+    return tables

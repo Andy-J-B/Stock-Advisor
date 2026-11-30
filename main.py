@@ -23,6 +23,7 @@ from src.database import (
     backup_db,
 )
 from src.ledger import Ledger
+from src.migrations.runner import drop_legacy_tables
 from src.money import from_cents, from_micros
 
 load_dotenv()
@@ -1439,15 +1440,11 @@ def migrate_db(
     backup = backup_db()
     if backup:
         console.print(f"[dim]Backup written to {backup}[/dim]")
-    tables = [
-        row[0]
-        for row in db.execute_sql(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'legacy_%'"
-        )
-    ]
-    for name in tables:
-        db.execute_sql(f'DROP TABLE IF EXISTS "{name}"')
-    console.print(f"[green]Dropped {len(tables)} legacy table(s).[/green]")
+    dropped = drop_legacy_tables(db)
+    if dropped:
+        console.print(f"[green]Dropped {len(dropped)} legacy table(s).[/green]")
+    else:
+        console.print("[yellow]No legacy tables found.[/yellow]")
 
 
 @app.command("import-csv")

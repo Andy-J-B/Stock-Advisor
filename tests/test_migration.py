@@ -196,6 +196,24 @@ def test_v1_backfill_creates_backup(file_db):
     assert len(backups) == 1
 
 
+def test_drop_legacy_tables_handles_foreign_keys(file_db):
+    init_db(skip_migration=True)
+    db.execute_sql("PRAGMA foreign_keys = ON")
+    db.execute_sql("CREATE TABLE legacy_account (id INTEGER PRIMARY KEY)")
+    db.execute_sql(
+        "CREATE TABLE legacy_holding ("
+        "id INTEGER PRIMARY KEY, account_id INTEGER REFERENCES legacy_account(id))"
+    )
+    db.execute_sql("INSERT INTO legacy_account (id) VALUES (1)")
+    db.execute_sql("INSERT INTO legacy_holding (id, account_id) VALUES (1, 1)")
+
+    dropped = runner.drop_legacy_tables(db)
+
+    assert set(dropped) == {"legacy_account", "legacy_holding"}
+    assert runner.legacy_tables(db) == []
+    assert db.execute_sql("PRAGMA foreign_keys").fetchone()[0] == 1
+
+
 def test_failed_migration_restores_backup(file_db, monkeypatch):
     if not db.is_closed():
         db.close()

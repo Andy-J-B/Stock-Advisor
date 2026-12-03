@@ -1116,6 +1116,25 @@ def _remote_derived_snapshot(client, rest_url, headers) -> dict | None:
     if not accounts and not holdings:
         return None
 
+    # A mirror wiped by an older CI run can still have account rows, but with
+    # cash and initial_cash both zeroed, while every holding was pruned. That
+    # is not a genuine cash-only portfolio: returning a cash-only snapshot
+    # would persist ``invested == 0`` forever. Signal "unknown" so the caller
+    # can rebuild the holdings from the last snapshot that still had them.
+    if (
+        not holdings
+        and accounts
+        and all(
+            float(a.get("cash") or 0.0) <= 0 and float(a.get("initial_cash") or 0.0) <= 0
+            for a in accounts
+        )
+    ):
+        log.warning(
+            "portfolio_accounts/holdings mirror is empty and zeroed — "
+            "falling back to snapshot history for holdings."
+        )
+        return None
+
     fx = data_client.get_usd_to_cad()
     prices = data_client.get_current_prices_batch([h["ticker"] for h in holdings])
 
@@ -1427,44 +1446,30 @@ def _upsert_portfolio_snapshot_row(client, rest_url, headers, run_id, run, snap:
 def _upsert_portfolio_holdings(client, rest_url, headers, snap: dict) -> None:
     """Mirror current accounts + positions (portfolio of record) and prune stale.
 
-    Skips sync entirely when the local DB has no accounts/holdings (e.g. a
-    fresh CI runner) so the nightly brief cannot wipe the remote portfolio
-    mirror that was populated from a previous local --persist.
+    Skips sync entirely when the local DB has no real accounts (e.g. a fresh
+    CI runner) so the nightly brief cannot wipe the remote portfolio mirror
+    that was populated from a previous local ``--persist``.
+
+    ``portfolio.load()`` fabricates placeholder ``USD``/``CAD`` accounts when
+    the local DB is empty. Those placeholders are not a portfolio of record:
+    mirroring them zeroed the remote cash/initial baseline and the pruning
+    pass deleted every mirrored holding, so the next CI run rebuilt a
+    cash-only (``invested == 0``) snapshot. Check the real ``account`` table
+    instead of trusting ``load()``'s defaults.
     """
     from src import portfolio
+    from src.database import Account
 
     init_db()
-    fx = float(snap.get("fx_usd_cad") or 1.0)
-    local = [
-        {
-            "account": acc_name,
-            "ticker": ticker,
-            "shares": h["shares"],
-            "avg_price": h["avg_price"],
-            "currency": h.get("currency"),
-            "cost_basis_cad": h.get("cost_basis", 0.0)
-            * (fx if acc_data.get("currency") == "USD" else 1.0),
-        }
-        for acc_name, acc_data in portfolio.load()["accounts"].items()
-        for ticker, h in acc_data.get("holdings", {}).items()
-    ]
-    accounts = [
-        {
-            "account": acc_name,
-            "cash": acc_data.get("cash", 0.0),
-            "initial_cash": acc_data.get("initial_cash", 0.0),
-        }
-        for acc_name, acc_data in portfolio.load()["accounts"].items()
-    ]
 
-    # Fresh CI runner has no local portfolio — don't wipe the remote mirror.
-    # If we rebuilt the snapshot from history (snap has rows but local is empty),
-    # re-seed the remote holdings/accounts from that snapshot so the next run
-    # doesn't need the fallback.
-    if not local and not accounts:
+    if Account.select().count() == 0:
+        # Fresh CI runner: never write placeholder zero accounts and never
+        # prune the remote holdings. If a snapshot was rebuilt from history,
+        # re-seed holdings only (no deletes, no account writes) so the mirror
+        # can recover.
         if snap.get("rows"):
             log.info(
-                "Local DB empty but snapshot has %d holdings — seeding remote holdings from snapshot.",
+                "No local accounts but snapshot has %d holdings — seeding remote holdings from snapshot.",
                 len(snap["rows"]),
             )
             holdings_payload = [
@@ -1487,9 +1492,34 @@ def _upsert_portfolio_holdings(client, rest_url, headers, snap: dict) -> None:
                     headers=headers,
                 )
                 resp.raise_for_status()
-            return
-        log.info("No local holdings/accounts to sync — skipping portfolio holdings mirror (CI).")
+        else:
+            log.info(
+                "No local accounts/holdings to sync — skipping portfolio holdings mirror (CI)."
+            )
         return
+
+    fx = float(snap.get("fx_usd_cad") or 1.0)
+    local = [
+        {
+            "account": acc_name,
+            "ticker": ticker,
+            "shares": h["shares"],
+            "avg_price": h["avg_price"],
+            "currency": h.get("currency"),
+            "cost_basis_cad": h.get("cost_basis", 0.0)
+            * (fx if acc_data.get("currency") == "USD" else 1.0),
+        }
+        for acc_name, acc_data in portfolio.load()["accounts"].items()
+        for ticker, h in acc_data.get("holdings", {}).items()
+    ]
+    accounts = [
+        {
+            "account": acc_name,
+            "cash": acc_data.get("cash", 0.0),
+            "initial_cash": acc_data.get("initial_cash", 0.0),
+        }
+        for acc_name, acc_data in portfolio.load()["accounts"].items()
+    ]
 
     for i in range(0, len(local), 50):
         batch = local[i : i + 50]

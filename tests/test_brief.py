@@ -518,6 +518,36 @@ def test_upsert_holdings_prunes_sold(monkeypatch, memory_db):
     assert any("account=eq.USD" in u and "not.in" not in u for u in deleted_urls)
 
 
+def test_upsert_holdings_fresh_ci_does_not_wipe_remote_mirror():
+    """A fresh CI runner has no real accounts; portfolio.load() fabricates
+    USD/CAD placeholders. Those must never be mirrored (they would zero the
+    remote cash baseline) and the pruning pass must never run."""
+    client = _CapClient()
+    brief._upsert_portfolio_holdings(
+        client,
+        "https://db.example/rest/v1",
+        {"apikey": "k"},
+        {"rows": [], "fx_usd_cad": 1.35},
+    )
+    assert client.calls == []
+
+
+def test_upsert_holdings_fresh_ci_seeds_holdings_without_deleting():
+    client = _CapClient()
+    brief._upsert_portfolio_holdings(
+        client, "https://db.example/rest/v1", {"apikey": "k"}, _fake_snap()
+    )
+    posts = [c for c in client.calls if c[0] == "post"]
+    deletes = [c for c in client.calls if c[0] == "delete"]
+    assert deletes == []
+    # Holdings are re-seeded from the rebuilt snapshot; accounts are not
+    # overwritten with zero placeholders.
+    assert len(posts) == 1
+    assert posts[0][1].endswith("/portfolio_holdings?on_conflict=account,ticker")
+    assert {p["ticker"] for p in posts[0][2]} == {"MU.NE", "MSFT.NE"}
+    assert not any("portfolio_accounts" in url for _, url, _ in posts)
+
+
 def test_upsert_ledger_mirrors_transactions_lots_and_dividends():
     from src.ledger import Ledger
 
@@ -772,6 +802,50 @@ def test_remote_derived_snapshot_all_time_zero_without_baseline(monkeypatch):
     snap = b._remote_derived_snapshot(FakeClient(), "https://db.example/rest/v1", {})
     assert snap["all_time_cad"] == 0.0
     assert snap["all_time_pct"] == 0.0
+
+
+def test_remote_derived_snapshot_returns_none_for_wiped_mirror():
+    """A wiped mirror (account rows zeroed, holdings pruned) is 'unknown', not
+    a genuine cash-only portfolio, so the history fallback can rebuild it."""
+    from src import brief as b
+
+    def fake_get(url, headers=None):
+        if "/portfolio_accounts?select=" in url:
+            return _rec(
+                [
+                    {"account": "CAD", "cash": 0.0, "initial_cash": 0.0},
+                    {"account": "USD", "cash": 0.0, "initial_cash": 0.0},
+                ]
+            )
+        return _rec([])
+
+    class FakeClient:
+        def get(self, url, headers=None):
+            return fake_get(url, headers)
+
+    assert b._remote_derived_snapshot(FakeClient(), "https://db.example/rest/v1", {}) is None
+
+
+def test_remote_derived_snapshot_allows_genuine_cash_only_portfolio(monkeypatch):
+    """No holdings but real cash is a valid cash-only portfolio, not a wipe."""
+    from src import brief as b
+
+    def fake_get(url, headers=None):
+        if "/portfolio_accounts?select=" in url:
+            return _rec([{"account": "CAD", "cash": 5000.0, "initial_cash": 10000.0}])
+        return _rec([])
+
+    class FakeClient:
+        def get(self, url, headers=None):
+            return fake_get(url, headers)
+
+    monkeypatch.setattr(b.data_client, "get_usd_to_cad", lambda: 1.0)
+    monkeypatch.setattr(b.data_client, "get_current_prices_batch", lambda tks: {})
+    snap = b._remote_derived_snapshot(FakeClient(), "https://db.example/rest/v1", {})
+    assert snap is not None
+    assert snap["rows"] == []
+    assert snap["cash"] == 5000.0
+    assert snap["net_worth"] == 5000.0
 
 
 def test_fetch_remote_portfolio_snapshot_skips_baselineless_row(monkeypatch):

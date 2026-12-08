@@ -21,12 +21,12 @@ import json
 import os
 import smtplib
 import ssl
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from email.utils import formataddr, formatdate
 
-from src import brief, data_client, portfolio, screener, market_leaders
+from src import brief, data_client, portfolio, screener, market_leaders, track_record
 
 DEFAULT_RECIPIENT = "080.abae@gmail.com"
 
@@ -331,6 +331,7 @@ def render_email(
     company_news: dict | None = None,
     top_buys: dict | None = None,
     stock_status: dict | None = None,
+    track_record_summary: dict | None = None,
 ) -> str:
     """Build the full HTML newsletter body (table layout, email-client safe)."""
     mkt = run.market or {}
@@ -603,6 +604,10 @@ def render_email(
     if stock_status and stock_status.get("rows"):
         h.append(_stock_status_section(stock_status))
 
+    # ---- Track record (rolling hit rate / excess return) ----
+    if track_record_summary:
+        h.append(_track_record_section(track_record_summary))
+
     # ---- Footer ----
     ts = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M (%Z)").replace(" ()", "")
     prefs = html_escape.escape(_env("EMAIL_TO", DEFAULT_RECIPIENT))
@@ -703,6 +708,68 @@ def _clean_md(text: str) -> str:
     text = re.sub(r"^\s*[-*]\s+", "• ", text, flags=re.MULTILINE)
     text = text.replace("**", "").replace("__", "")
     return text.strip()
+
+
+def _track_record_section(summary: dict) -> str:
+    """Render the rolling hit rate / excess return in a few honest lines."""
+    n = int(summary.get("observations") or 0)
+    if n == 0:
+        return ""
+    horizon = int(summary.get("horizon_days") or 30)
+    hit = summary.get("hit_rate")
+    excess = summary.get("mean_excess_pct")
+    ic = summary.get("ic")
+    sample_warning = bool(summary.get("sample_warning"))
+
+    out = [
+        '<tr><td class="sec" style="padding:24px 34px 26px;'
+        'border-top:1px solid #EEF0F3;">'
+        '<div class="sec-t" style="font-size:11px;font-weight:700;'
+        'letter-spacing:1.5px;text-transform:uppercase;color:#0052FF;">'
+        "Track Record — Rolling Signal Quality</div>"
+        f'<div class="ds" style="font-size:13px;margin-top:6px;">'
+        f"Forward {horizon}-day outcomes vs the benchmark. "
+        "Entry is the first close after each signal (no lookahead).</div>"
+    ]
+
+    stats = [
+        ("Observations", str(n)),
+        ("Hit Rate", f"{hit:.1f}%" if hit is not None else "—"),
+        (
+            "Mean Excess",
+            _chg(float(excess), pct=True) if excess is not None else "—",
+        ),
+        ("IC", f"{ic:+.3f}" if ic is not None else "—"),
+    ]
+    out.append(
+        '<table role="presentation" cellspacing="0" cellpadding="0" border="0" '
+        'width="100%" style="margin-top:12px;"><tr>'
+    )
+    for i, (label, value) in enumerate(stats):
+        style = "padding:2px 0 2px 18px;border-left:1px solid #EEF0F3;"
+        if i == 0:
+            style = "padding:2px 0;"
+        out.append(
+            f'<td style="{style}">'
+            f'<div class="ds" style="font-size:10px;font-weight:600;'
+            f'text-transform:uppercase;letter-spacing:.3px;">{label}</div>'
+            f'<div class="di" style="font-size:16px;font-weight:700;'
+            f'margin-top:3px;">{value}</div></td>'
+        )
+    out.append("</tr></table>")
+
+    caveat = (
+        "⚠️ Small sample — fewer than 30 observations. Treat this as "
+        "anecdotal until the track record grows."
+        if sample_warning
+        else "Sample size is meaningful enough to monitor, not to over-fit."
+    )
+    out.append(
+        '<div class="ds" style="font-size:11px;margin-top:12px;color:#9AA0A6;">'
+        f"{html_escape.escape(caveat)}</div>"
+    )
+    out.append("</td></tr>")
+    return "".join(out)
 
 
 def _top_buys_section(screen: dict) -> str:
@@ -1024,6 +1091,17 @@ def run_newsletter(send: bool = True, preview: bool = False) -> bool:
     top_buys = screener.fetch_screen(run_date=run.run_date)
     stock_status = market_leaders.fetch_snapshot(run_date=run.run_date)
 
+    track_summary = None
+    try:
+        outcomes = track_record.fetch_outcomes(
+            since=date.today() - timedelta(days=180)
+        )
+        track_summary = track_record.compact_summary(outcomes, horizon=30)
+        if track_summary is None:
+            track_summary = track_record.compact_summary(outcomes, horizon=7)
+    except Exception as exc:
+        print(f"[yellow]Track record unavailable: {exc}[/yellow]")
+
     body = render_email(
         run,
         snap,
@@ -1031,6 +1109,7 @@ def run_newsletter(send: bool = True, preview: bool = False) -> bool:
         company_news,
         top_buys=top_buys,
         stock_status=stock_status,
+        track_record_summary=track_summary,
     )
 
     if not send or not is_smtp_configured():

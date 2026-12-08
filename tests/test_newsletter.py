@@ -255,6 +255,31 @@ def test_render_email_omits_stock_status_when_empty():
     assert "Market Leaders — Stock Status" not in html
 
 
+def test_render_email_includes_track_record_section():
+    html = newsletter.render_email(
+        _fake_run(),
+        _fake_snapshot(),
+        _fake_funds(),
+        track_record_summary={
+            "horizon_days": 30,
+            "observations": 42,
+            "hit_rate": 55.5,
+            "mean_excess_pct": 1.25,
+            "ic": 0.08,
+            "sample_warning": False,
+        },
+    )
+    assert "Track Record — Rolling Signal Quality" in html
+    assert "42" in html
+    assert "55.5%" in html
+    assert "not to over-fit" in html
+
+
+def test_render_email_omits_track_record_when_empty():
+    html = newsletter.render_email(_fake_run(), _fake_snapshot(), _fake_funds())
+    assert "Track Record — Rolling Signal Quality" not in html
+
+
 def test_exec_summary_rules_fallback(monkeypatch):
     monkeypatch.setenv("GEMINI_API_KEY", "")
     text = newsletter._exec_summary(_fake_run(), {"indices": {}, "news": []}, _fake_snapshot())

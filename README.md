@@ -87,7 +87,8 @@ Without `GEMINI_API_KEY`, commands fall back to locally-computed analysis.
 
 | Command | Description |
 |---|---|
-| `brief [--tickers ...] [--persist] [--notify]` | Score every holding/watchlist ticker with a conviction score [-100, +100] |
+| `brief [--tickers ...] [--persist] [--notify] [--evaluate]` | Score every holding/watchlist ticker with a conviction score [-100, +100] |
+| `track-record [--since D] [--horizon 1,7,30] [--group action] [--ticker X]` | Measure hit rate, excess return vs benchmark, IC and decile spread |
 | `brief-weights --sentiment 0.25 --ml 0.30` | View/update conviction scoring weights |
 | `watchlist show / add --ticker X / remove --ticker X` | Manage watchlist tickers (scored by `brief`) |
 | `newsletter` | Build + email today's daily HTML newsletter |
@@ -264,6 +265,13 @@ python main.py brief                          # score holdings + watchlist + mar
 python main.py brief --tickers MSFT,NVDA      # override ticker list
 python main.py brief --persist                # write scores + market snapshot to Supabase Postgres
 python main.py brief --persist --notify       # + post summary to Discord/Slack webhook
+python main.py brief --persist --notify --evaluate  # + score prior signals against stored prices
+
+# outcome tracking / track record
+python main.py track-record --since 2026-01-01 --horizon 5,20,60
+python main.py track-record --group action
+python main.py track-record --ticker NVDA
+python main.py track-record --benchmark XIU.TO --json
 
 # manage the tickers the brief scores
 python main.py watchlist add --ticker NVDA
@@ -274,6 +282,26 @@ python main.py watchlist show
 # tune weights (normalized to sum 1.0)
 python main.py brief-weights --sentiment 0.30 --ml 0.30
 ```
+
+### Track record (did the advice work?)
+
+`track-record` closes the feedback loop. For every historical signal it:
+
+- enters at the **first close after** the signal date (never the signal-day close, so there is no lookahead);
+- exits 1/7/30 trading days later (configurable with `--horizon`);
+- compares the return with a same-currency benchmark (`SPY` for US, `XIU.TO`
+  for `.TO` tickers; override with `--benchmark`);
+- reports hit rate by action, mean/median excess return, maximum adverse
+  excursion, the information coefficient (Spearman score vs forward return)
+  and the top-minus-bottom score decile spread.
+
+The report always shows the observation count and refuses to over-claim below
+30 observations. Signals with missing prices are skipped and logged, never
+treated as zero. Outcomes are stored in `signal_outcomes` (Supabase) and the
+local `signal_outcome` table, and mirrored into
+`recommendations.outcome_1d/7d/30d` when a matching recommendation exists.
+
+The nightly workflow runs the evaluator automatically via `brief --evaluate`.
 
 ### Persisting to Supabase
 
@@ -286,6 +314,9 @@ python main.py brief-weights --sentiment 0.30 --ml 0.30
    - `brief_runs` — one row per `run_date` (weights used + ticker list)
    - `ticker_scores` — one row per (run, ticker) with composite + raw components + enrichment (`price`, `day_change_pct`, `top_headline`, `analyst_breakdown`, `signal_agreement`, `anomaly_detail`, `portfolio_weight`, `recommendation`)
    - `market_overview` — one row per `run_date` (indices + top news snapshot)
+   - `price_bars_daily` — daily OHLCV for the scored universe plus the track-record benchmarks (`SPY`, `XIU.TO`), so outcome evaluation and the dashboard share one stored history
+   - `signal_outcomes` — one row per (signal date, ticker, horizon, benchmark): forward return, benchmark return, excess return, MAE, hit/miss and component scores
+   - `recommendations` — one row per (run, ticker) with the action and score; the track record fills `outcome_1d/7d/30d` on these rows
    - `watchlist` — the current watchlist, synced after any change and after a `--persist`
    - Portfolio (normalized, mirroring the local SQLite DB):
      - `portfolio_snapshots` — one aggregate row per `run_date` (all metrics in CAD); re-running the same day overwrites it in place instead of adding a second entry
@@ -311,17 +342,19 @@ python main.py brief-weights --sentiment 0.30 --ml 0.30
 
 ### Automated nightly runs
 
-`.github/workflows/nightly-brief.yml` runs `brief --persist --notify` on a cron
-(weekdays 21:53 UTC = 14:53 PDT, after US close) and posts a failure alert to
-your webhook. A follow-up `top-buys` job runs `python main.py top-buys --limit
-10 --persist`, a `stock-status` job runs `python main.py stock-status --us 15
---ca 5 --persist`, and the `newsletter` job runs after all of them (it still
-sends if either enrichment job fails). (`.gitlab-ci.yml` provides the same jobs
-for running it on GitLab schedules instead.) Add the API keys +
-`DATABASE_URL`/`DATABASE_REST_URL`/`SUPABASE_PUBLISHABLE_KEY`/
+`.github/workflows/nightly-brief.yml` runs `brief --persist --notify --evaluate`
+on a cron (weekdays 21:53 UTC = 14:53 PDT, after US close) and posts a failure
+alert to your webhook. The `--evaluate` step stores price bars and forward
+outcomes for the track record. A follow-up `top-buys` job runs `python main.py
+top-buys --limit 10 --persist`, a `stock-status` job runs `python main.py
+stock-status --us 15 --ca 5 --persist`, and the `newsletter` job runs after all
+of them (it still sends if either enrichment job fails). (`.gitlab-ci.yml`
+provides the same jobs for running it on GitLab schedules instead.) Add the API
+keys + `DATABASE_URL`/`DATABASE_REST_URL`/`SUPABASE_PUBLISHABLE_KEY`/
 `NOTIFY_WEBHOOK_URL` as repo Actions secrets (or GitLab project CI/CD variables).
 Run `sql/supabase_brief.sql` once before the first nightly run so the enrichment
-jobs can persist to the `top_buys_*` and `stock_status_*` tables.
+jobs can persist to the `top_buys_*`, `stock_status_*`, `price_bars_daily` and
+`signal_outcomes` tables.
 
 ### Daily newsletter (email)
 

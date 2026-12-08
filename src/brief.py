@@ -10,6 +10,7 @@ already make.
 
 from __future__ import annotations
 
+import json
 import logging
 import statistics
 import threading
@@ -434,7 +435,7 @@ def run_brief(
     )
     _enrich_run(run)
     try:
-        persist_price_bars(tickers)
+        persist_price_bars(list(tickers) + list(TRACK_RECORD_BENCHMARKS), period="2y")
     except Exception:
         pass
     try:
@@ -553,6 +554,19 @@ def _recommendation(s: TickerScore) -> tuple[str, bool]:
     if overexposed:
         return "Watch — large position, neutral conviction", True
     return "Hold / watch", False
+
+
+def _score_action(s: TickerScore) -> str:
+    """Canonical action for a score, matching the stored recommendation."""
+    if s.composite >= 25 and not s.overexposed:
+        return "add"
+    if s.composite >= 25 and s.overexposed:
+        return "hold"
+    if s.composite <= -25 and s.portfolio_weight and s.portfolio_weight > 0:
+        return "trim"
+    if s.composite <= -25:
+        return "sell"
+    return "hold"
 
 
 def _enrich_run(run: BriefRun) -> None:
@@ -948,6 +962,43 @@ def persist_to_supabase(run: BriefRun) -> bool:
                 )
                 resp.raise_for_status()
 
+            # Mirror the day's recommendations too.  The track record writes
+            # outcome_1d/7d/30d back onto these rows; without them the JSON
+            # outcome fields would have nothing to attach to.
+            recommendation_payloads = [
+                {
+                    "run_id": run_id,
+                    "ticker": s.ticker,
+                    "action": _score_action(s),
+                    "score": s.composite,
+                    "rationale": {
+                        "reasoning": s.reasoning,
+                        "components": {
+                            "sentiment": s.sentiment,
+                            "technical": s.technical,
+                            "ml": s.ml_pred,
+                            "analyst": s.analyst,
+                        },
+                    },
+                    "constraints": {
+                        "overexposed": s.overexposed,
+                        "portfolio_weight": s.portfolio_weight,
+                    },
+                }
+                for s in run.scores
+            ]
+            try:
+                for i in range(0, len(recommendation_payloads), 50):
+                    batch = recommendation_payloads[i : i + 50]
+                    resp = client.post(
+                        f"{rest_url}/recommendations?on_conflict=run_id,ticker",
+                        json=batch,
+                        headers=headers,
+                    )
+                    resp.raise_for_status()
+            except Exception as exc:
+                log.warning("Could not mirror recommendations: %s", exc)
+
             # Upsert the market overview (indices + top news) for this date.
             if run.market:
                 market_payload = {
@@ -987,6 +1038,14 @@ def persist_to_supabase(run: BriefRun) -> bool:
                     _persist_portfolio_snapshot(client, rest_url, headers, run_id, run, snap)
             except Exception as exc:
                 log.warning("Could not persist portfolio snapshot: %s", exc)
+
+            # Mirror daily price bars so outcome evaluation and the dashboard
+            # share one stored history (previously price_bars_daily was never
+            # written by the Python app).
+            try:
+                persist_price_bars_to_supabase(run.tickers or [s.ticker for s in run.scores])
+            except Exception as exc:
+                log.warning("Could not mirror price bars to Supabase: %s", exc)
 
         log.info(
             "Persisted brief run (id=%s) for %s with %d tickers.",
@@ -1898,6 +1957,96 @@ def persist_price_bars(tickers: list[str], period: str = "1y") -> int:
         return 0
 
 
+# Benchmarks the track record needs in Supabase even when they are not part of
+# the user's holdings/watchlist.  Keeping their bars current means outcome
+# evaluation never has to hit a live provider.
+TRACK_RECORD_BENCHMARKS = ("SPY", "XIU.TO")
+
+
+def persist_price_bars_to_supabase(
+    tickers: list[str] | None = None,
+    period: str = "2y",
+) -> int:
+    """Mirror local ``price_bar`` rows into Supabase ``price_bars_daily``.
+
+    The dashboard already reads ``price_bars_daily`` but nothing wrote to it.
+    This closes that gap so outcome evaluation, charts and the dashboard all
+    share one stored price history.  Best-effort: returns 0 when Supabase REST
+    is not configured or the upload fails.
+    """
+    import httpx
+
+    rest_url, api_key = _supabase_rest_config()
+    if not rest_url or not api_key:
+        return 0
+
+    wanted = sorted(
+        {
+            t.upper()
+            for t in list(tickers or []) + list(TRACK_RECORD_BENCHMARKS)
+            if t and t.strip()
+        }
+    )
+    if not wanted:
+        return 0
+
+    # Make sure benchmark bars are present locally before mirroring.
+    persist_price_bars(list(TRACK_RECORD_BENCHMARKS), period=period)
+
+    from src.database import Instrument, PriceBar, init_db
+
+    init_db()
+    instruments = {
+        i.id: i.symbol for i in Instrument.select().where(Instrument.symbol.in_(wanted))
+    }
+    if not instruments:
+        return 0
+
+    rows: list[dict] = []
+    query = PriceBar.select().where(PriceBar.instrument.in_(list(instruments)))
+    for bar in query:
+        symbol = instruments.get(bar.instrument_id)
+        if not symbol:
+            continue
+        rows.append(
+            {
+                "ticker": symbol,
+                "date": str(bar.date)[:10],
+                "open": bar.open,
+                "high": bar.high,
+                "low": bar.low,
+                "close": bar.close,
+                "adj_close": bar.adj_close,
+                "volume": int(bar.volume) if bar.volume is not None else None,
+                "source": bar.source or "yfinance",
+            }
+        )
+    if not rows:
+        return 0
+
+    headers = {
+        "apikey": api_key,
+        "Content-Type": "application/json",
+        "Prefer": "resolution=merge-duplicates",
+    }
+    written = 0
+    try:
+        with httpx.Client(timeout=60) as client:
+            for i in range(0, len(rows), 500):
+                batch = rows[i : i + 500]
+                resp = client.post(
+                    f"{rest_url}/price_bars_daily?on_conflict=ticker,date",
+                    json=batch,
+                    headers=headers,
+                )
+                resp.raise_for_status()
+                written += len(batch)
+        log.info("Persisted %d price bars to Supabase.", written)
+    except Exception as exc:
+        log.warning("Could not persist price bars to Supabase: %s", exc)
+    return written
+
+
 def compute_and_store_recommendations(run: BriefRun) -> None:
     """Store recommendations from brief into DB."""
     try:
@@ -1905,15 +2054,7 @@ def compute_and_store_recommendations(run: BriefRun) -> None:
 
         init_db()
         for s in run.scores:
-            action = "hold"
-            if s.composite >= 25 and not s.overexposed:
-                action = "add"
-            elif s.composite >= 25 and s.overexposed:
-                action = "hold"
-            elif s.composite <= -25 and s.portfolio_weight and s.portfolio_weight > 0:
-                action = "trim"
-            elif s.composite <= -25:
-                action = "sell"
+            action = _score_action(s)
             rationale = {
                 "reasoning": s.reasoning,
                 "components": {
@@ -1930,8 +2071,8 @@ def compute_and_store_recommendations(run: BriefRun) -> None:
                 defaults={
                     "action": action,
                     "score": s.composite,
-                    "rationale": str(rationale),
-                    "constraints": str(constraints),
+                    "rationale": json.dumps(rationale),
+                    "constraints": json.dumps(constraints),
                 },
             )
     except Exception as exc:

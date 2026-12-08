@@ -401,6 +401,10 @@ create table if not exists recommendations (
 );
 create index if not exists idx_recommendations_run_id on recommendations (run_id);
 create index if not exists idx_recommendations_ticker on recommendations (ticker);
+-- One recommendation per run/ticker so `brief --persist` can upsert and the
+-- track record can attach outcome_1d/7d/30d to a stable row.
+create unique index if not exists idx_recommendations_run_ticker
+    on recommendations (run_id, ticker);
 
 -- RLS for new tables
 alter table price_bars_daily              enable row level security;
@@ -566,4 +570,50 @@ create policy "allow write" on stock_status_rows
 create policy "allow update" on stock_status_rows
     for update using (true) with check (true);
 create policy "allow delete" on stock_status_rows
+    for delete using (true);
+
+-- ---------------------------------------------------------------------------
+-- Track record / outcome evaluation (written by `main.py brief --evaluate`
+-- and `main.py track-record`)
+-- ---------------------------------------------------------------------------
+
+create table if not exists signal_outcomes (
+    id                          bigserial primary key,
+    run_date                    date not null,
+    ticker                      text not null,
+    action                      text,
+    composite                   numeric,
+    horizon_days                int not null,
+    entry_date                  date,
+    exit_date                   date,
+    entry_price                 numeric,
+    exit_price                  numeric,
+    return_pct                  numeric,
+    benchmark_return_pct        numeric,
+    excess_return_pct           numeric,
+    max_adverse_excursion_pct   numeric,
+    hit                         boolean,
+    benchmark                   text default 'SPY',
+    sentiment                   numeric,
+    technical                   numeric,
+    ml_pred                     numeric,
+    analyst                     numeric,
+    created_at                  timestamptz default now(),
+    unique (run_date, ticker, horizon_days, benchmark)
+);
+create index if not exists idx_signal_outcomes_ticker_date
+    on signal_outcomes (ticker, run_date);
+create index if not exists idx_signal_outcomes_run_date
+    on signal_outcomes (run_date);
+create index if not exists idx_signal_outcomes_horizon
+    on signal_outcomes (horizon_days);
+
+alter table signal_outcomes enable row level security;
+
+create policy "allow read" on signal_outcomes for select using (true);
+create policy "allow write" on signal_outcomes
+    for insert with check (true);
+create policy "allow update" on signal_outcomes
+    for update using (true) with check (true);
+create policy "allow delete" on signal_outcomes
     for delete using (true);

@@ -1,7 +1,9 @@
 import csv
 import hashlib
 import io
+import json
 import time
+from datetime import date, timedelta
 import typer
 from pathlib import Path
 from typing import Optional
@@ -13,7 +15,7 @@ from rich.markdown import Markdown
 from rich.prompt import Confirm
 from src import setup, portfolio, advisor, config, data_client, __version__
 from src import risk, indicators, optimizer, features, ml_model, anomaly, ticker_map
-from src import screener, brief, newsletter, market_leaders
+from src import screener, brief, newsletter, market_leaders, track_record
 from src.database import (
     get_watchlist,
     add_to_watchlist,
@@ -2028,6 +2030,12 @@ def brief_cmd(
         "-n",
         help="Post summary to webhook (requires NOTIFY_WEBHOOK_URL).",
     ),
+    evaluate: bool = typer.Option(
+        False,
+        "--evaluate",
+        "-e",
+        help="Evaluate prior signals against stored prices and persist outcomes.",
+    ),
     workers: int = typer.Option(
         5,
         "--workers",
@@ -2198,6 +2206,20 @@ def brief_cmd(
                 "[yellow]Webhook notification failed or NOTIFY_WEBHOOK_URL not set.[/yellow]"
             )
 
+    # Outcome evaluation (track record). Runs after the new signals are stored
+    # so prior recommendations get scored against the prices now available.
+    if evaluate:
+        with console.status("[bold cyan]Evaluating prior signals...[/bold cyan]"):
+            outcomes = track_record.evaluate_and_store(
+                since=date.today() - timedelta(days=365)
+            )
+        if outcomes:
+            console.print(
+                f"[green]Track record: {len(outcomes)} outcomes evaluated and stored.[/green]"
+            )
+        else:
+            console.print("[dim]Track record: no signals with enough price history yet.[/dim]")
+
 
 # ---------------------------------------------------------------------------
 # Commands – Brief Weights
@@ -2240,6 +2262,217 @@ def brief_weights(
     for k, v in current.items():
         table.add_row(k, f"{v:.2f}")
     console.print(table)
+
+
+# ---------------------------------------------------------------------------
+# Commands – Track record / outcome evaluation
+# ---------------------------------------------------------------------------
+
+
+def _fmt_pct(value: float | None, digits: int = 2) -> str:
+    if value is None:
+        return "[dim]—[/dim]"
+    return f"{value:+.{digits}f}%"
+
+
+@app.command("track-record")
+def track_record_cmd(
+    since: str = typer.Option(
+        None,
+        "--since",
+        help="ISO start date for signals (default: 365 days ago).",
+    ),
+    horizon: str = typer.Option(
+        "1,7,30",
+        "--horizon",
+        "-h",
+        help="Comma-separated forward horizons in trading days.",
+    ),
+    group: str = typer.Option(
+        None,
+        "--group",
+        "-g",
+        help="Group results by: action, horizon, ticker or benchmark.",
+    ),
+    ticker: str = typer.Option(
+        None,
+        "--ticker",
+        "-t",
+        help="Limit evaluation/report to one ticker.",
+    ),
+    benchmark: str = typer.Option(
+        None,
+        "--benchmark",
+        "-b",
+        help="Override benchmark (e.g. SPY, QQQ, XIU.TO, VFV.TO).",
+    ),
+    source: str = typer.Option(
+        "auto",
+        "--source",
+        help="Signal/price source: auto, supabase or local.",
+    ),
+    persist: bool = typer.Option(
+        True,
+        "--persist/--no-persist",
+        help="Store evaluated outcomes (SQLite + Supabase when configured).",
+    ),
+    evaluate: bool = typer.Option(
+        True,
+        "--evaluate/--no-evaluate",
+        help="Evaluate signals from stored prices before reporting.",
+    ),
+    allow_live: bool = typer.Option(
+        True,
+        "--live/--no-live",
+        help="Allow a live price fallback when stored bars are missing.",
+    ),
+    as_json: bool = typer.Option(False, "--json", help="Emit machine-readable JSON."),
+):
+    """Measure whether the advice was right: hit rate, excess return and IC.
+
+    Evaluates every stored conviction signal against a benchmark over 1, 7 and
+    30 trading days.  Entry is the first close *after* the signal date, so the
+    report cannot use lookahead.  Missing prices are skipped and logged.
+    """
+    if since:
+        try:
+            since_date = date.fromisoformat(since)
+        except ValueError:
+            console.print(f"[red]Invalid --since date: {since}[/red]")
+            raise typer.Exit(code=1)
+    else:
+        since_date = date.today() - timedelta(days=365)
+
+    try:
+        horizons = [int(x.strip()) for x in horizon.split(",") if x.strip()]
+    except ValueError:
+        console.print("[red]--horizon must be comma-separated integers.[/red]")
+        raise typer.Exit(code=1)
+    if not horizons or any(h <= 0 for h in horizons):
+        console.print("[red]Horizons must be positive trading-day counts.[/red]")
+        raise typer.Exit(code=1)
+
+    source = source.lower()
+    if source not in ("auto", "supabase", "local"):
+        console.print("[red]--source must be auto, supabase or local.[/red]")
+        raise typer.Exit(code=1)
+
+    if evaluate:
+        with console.status("[bold cyan]Evaluating signals...[/bold cyan]"):
+            outcomes = track_record.evaluate_and_store(
+                since=since_date,
+                ticker=ticker,
+                horizons=horizons,
+                benchmark=benchmark,
+                source=source,
+                allow_live=allow_live,
+                persist=persist,
+            )
+    else:
+        outcomes = track_record.fetch_outcomes(
+            since=since_date, ticker=ticker, source=source
+        )
+
+    if not outcomes:
+        console.print(
+            "[yellow]No evaluated signals yet. Run the nightly brief with "
+            "--evaluate, or `track-record --since <date>` after price bars "
+            "have been stored.[/yellow]"
+        )
+        return
+
+    summaries = track_record.summarize(outcomes, group_by=group)
+    ic_rows = []
+    if group is None:
+        for h in sorted({o.horizon_days for o in outcomes}):
+            for row in track_record.model_ic(outcomes, horizon=h):
+                ic_rows.append({"horizon": h, **row})
+
+    if as_json:
+        payload = {
+            "since": since_date.isoformat(),
+            "horizons": horizons,
+            "group": group,
+            "observations": len(outcomes),
+            "summaries": [
+                {
+                    k: v
+                    for k, v in s.items()
+                    if k not in ("best", "worst")
+                }
+                for s in summaries
+            ],
+            "model_ic": ic_rows,
+        }
+        typer.echo(json.dumps(payload, indent=2, default=str))
+        return
+
+    title = f"Track Record — since {since_date.isoformat()}"
+    if ticker:
+        title += f" · {ticker.upper()}"
+    table = Table(title=title, border_style="bright_blue")
+    table.add_column("Group", style="bold cyan")
+    table.add_column("Obs", justify="right")
+    table.add_column("Hit%", justify="right")
+    table.add_column("Avg Ret", justify="right")
+    table.add_column("Med Ret", justify="right")
+    table.add_column("Avg Exc", justify="right")
+    table.add_column("Med Exc", justify="right")
+    table.add_column("MAE", justify="right")
+    table.add_column("IC", justify="right")
+    table.add_column("D1-D10", justify="right")
+    table.add_column("N?", justify="center")
+
+    for s in summaries:
+        hit = "—" if s["hit_rate"] is None else f"{s['hit_rate']:.1f}%"
+        ic = "—" if s["ic"] is None else f"{s['ic']:+.3f}"
+        decile = _fmt_pct(s["decile_spread_pct"])
+        sample = "[yellow]LOW[/yellow]" if s["sample_warning"] else "[green]OK[/green]"
+        table.add_row(
+            s["group"],
+            str(s["observations"]),
+            hit,
+            _fmt_pct(s["mean_return_pct"]),
+            _fmt_pct(s["median_return_pct"]),
+            _fmt_pct(s["mean_excess_pct"]),
+            _fmt_pct(s["median_excess_pct"]),
+            _fmt_pct(s["mean_mae_pct"]),
+            ic,
+            decile,
+            sample,
+        )
+    console.print(table)
+
+    if any(s["sample_warning"] for s in summaries):
+        console.print(
+            f"[yellow]Warning: fewer than {track_record.MIN_OBSERVATIONS} "
+            "observations in at least one group. Treat these numbers as "
+            "anecdotal, not statistically meaningful.[/yellow]"
+        )
+
+    if ic_rows:
+        ic_table = Table(title="Model information coefficient (score vs forward return)")
+        ic_table.add_column("Horizon", justify="right", style="cyan")
+        ic_table.add_column("Model", style="bold")
+        ic_table.add_column("Obs", justify="right")
+        ic_table.add_column("IC", justify="right")
+        for row in ic_rows:
+            ic = "—" if row["ic"] is None else f"{row['ic']:+.3f}"
+            ic_table.add_row(f"{row['horizon']}d", row["model"], str(row["observations"]), ic)
+        console.print(ic_table)
+
+    best = max(outcomes, key=lambda o: o.excess_return_pct)
+    worst = min(outcomes, key=lambda o: o.excess_return_pct)
+    console.print(
+        Panel(
+            f"[green]Best[/green]  {best.ticker} {best.horizon_days}d "
+            f"({best.run_date}): {_fmt_pct(best.excess_return_pct)} excess\n"
+            f"[red]Worst[/red] {worst.ticker} {worst.horizon_days}d "
+            f"({worst.run_date}): {_fmt_pct(worst.excess_return_pct)} excess",
+            title="Best & Worst Calls",
+            border_style="bright_blue",
+        )
+    )
 
 
 # ---------------------------------------------------------------------------

@@ -316,6 +316,39 @@ class Recommendation(BaseModel):
         table_name = "recommendation"
 
 
+class SignalOutcome(BaseModel):
+    """Forward outcome of one conviction signal at one horizon.
+
+    Mirrors the Supabase ``signal_outcomes`` table so the track record can be
+    evaluated locally (and reconciled) without a network round-trip.
+    """
+
+    run_date = TextField()
+    ticker = CharField(max_length=32)
+    action = CharField(max_length=20, null=True)
+    composite = FloatField(default=0.0)
+    horizon_days = IntegerField()
+    entry_date = TextField(null=True)
+    exit_date = TextField(null=True)
+    entry_price = FloatField(null=True)
+    exit_price = FloatField(null=True)
+    return_pct = FloatField(null=True)
+    benchmark_return_pct = FloatField(null=True)
+    excess_return_pct = FloatField(null=True)
+    max_adverse_excursion_pct = FloatField(null=True)
+    hit = BooleanField(null=True)
+    benchmark = CharField(max_length=20, default="SPY")
+    sentiment = FloatField(null=True)
+    technical = FloatField(null=True)
+    ml_pred = FloatField(null=True)
+    analyst = FloatField(null=True)
+    created_at = TextField(default=utc_now_iso)
+
+    class Meta:
+        table_name = "signal_outcome"
+        indexes = ((("run_date", "ticker", "horizon_days", "benchmark"), True),)
+
+
 ALL_MODELS = [
     Account,
     Instrument,
@@ -332,6 +365,7 @@ ALL_MODELS = [
     PortfolioSnapshot,
     PositionSnapshot,
     Recommendation,
+    SignalOutcome,
 ]
 
 

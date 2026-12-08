@@ -23,7 +23,7 @@ jobs:
         run: pip install -r requirements.txt
 
       - name: Run nightly brief
-        run: python main.py brief --persist --notify
+        run: python main.py brief --persist --notify --evaluate
         env:
           DATABASE_URL: ${{ secrets.SUPABASE_DB_URL }}
           DATABASE_REST_URL: ${{ secrets.SUPABASE_REST_URL }}

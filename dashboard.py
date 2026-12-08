@@ -84,6 +84,7 @@ tabs = st.tabs(
         "Ticker Deep Dive",
         "Transactions",
         "Lots",
+        "Track Record",
     ]
 )
 
@@ -884,4 +885,149 @@ with tabs[9]:
         st.info(
             f"Tax lots unavailable: {e}. Run `sql/supabase_brief.sql` to "
             "create the `ledger_lots` table."
+        )
+
+with tabs[10]:
+    st.header("Track Record — Did the advice work?")
+    try:
+        tr_filters = st.columns([1, 1, 1])
+        tr_since = tr_filters[0].date_input(
+            "Signals since",
+            value=(pd.Timestamp.today() - pd.Timedelta(days=180)).date(),
+            key="tr_since",
+        )
+        outcomes_df = pd.read_sql(
+            text(
+                "SELECT run_date, ticker, action, composite, horizon_days, "
+                "entry_date, exit_date, entry_price, exit_price, return_pct, "
+                "benchmark_return_pct, excess_return_pct, "
+                "max_adverse_excursion_pct, hit, benchmark "
+                "FROM signal_outcomes WHERE run_date >= :d ORDER BY run_date"
+            ),
+            engine,
+            params={"d": str(tr_since)},
+        )
+        if outcomes_df.empty:
+            st.info(
+                "No outcomes stored yet. Run `python main.py track-record --persist` "
+                "or the nightly brief with `--evaluate`."
+            )
+        else:
+            horizons = sorted(
+                int(h) for h in outcomes_df["horizon_days"].dropna().unique()
+            )
+            selected_h = tr_filters[1].multiselect(
+                "Horizons (trading days)", horizons, default=horizons, key="tr_h"
+            )
+            actions = sorted(
+                str(a) for a in outcomes_df["action"].dropna().unique()
+            )
+            selected_a = tr_filters[2].multiselect(
+                "Actions", actions, default=actions, key="tr_a"
+            )
+            view = outcomes_df[
+                outcomes_df["horizon_days"].isin(selected_h)
+                & outcomes_df["action"].astype(str).isin(selected_a)
+            ].copy()
+
+            if view.empty:
+                st.info("No outcomes match the selected filters.")
+            else:
+                summary_rows = []
+                for h, group in view.groupby("horizon_days"):
+                    group = group.dropna(subset=["return_pct", "excess_return_pct"])
+                    if group.empty:
+                        continue
+                    pair = group[["composite", "return_pct"]].dropna()
+                    ic = (
+                        pair["composite"].rank().corr(pair["return_pct"].rank())
+                        if len(pair) >= 3
+                        else None
+                    )
+                    ordered = group.sort_values("composite")
+                    bucket = max(1, len(ordered) // 10)
+                    decile_spread = (
+                        ordered["return_pct"].tail(bucket).mean()
+                        - ordered["return_pct"].head(bucket).mean()
+                    )
+                    summary_rows.append(
+                        {
+                            "Horizon": f"{int(h)}d",
+                            "Obs": len(group),
+                            "Hit Rate": f"{group['hit'].mean() * 100:.1f}%",
+                            "Mean Ret": f"{group['return_pct'].mean():+.2f}%",
+                            "Median Ret": f"{group['return_pct'].median():+.2f}%",
+                            "Mean Excess": f"{group['excess_return_pct'].mean():+.2f}%",
+                            "Median Excess": f"{group['excess_return_pct'].median():+.2f}%",
+                            "Mean MAE": f"{group['max_adverse_excursion_pct'].mean():+.2f}%",
+                            "IC": "—" if ic is None or pd.isna(ic) else f"{ic:+.3f}",
+                            "Decile Spread": f"{decile_spread:+.2f}%",
+                        }
+                    )
+                summary_df = pd.DataFrame(summary_rows)
+                st.dataframe(summary_df, use_container_width=True, hide_index=True)
+                if (view.groupby("horizon_days").size() < 30).any():
+                    st.caption(
+                        "⚠️ At least one horizon has fewer than 30 observations. "
+                        "Treat these numbers as anecdotal until the sample grows."
+                    )
+
+                decile_df = view.dropna(subset=["composite", "return_pct"]).copy()
+                if len(decile_df) >= 10:
+                    decile_df["Score decile"] = (
+                        pd.qcut(
+                            decile_df["composite"].rank(method="first"),
+                            10,
+                            labels=False,
+                        )
+                        + 1
+                    )
+                    dec_means = (
+                        decile_df.groupby("Score decile")["return_pct"]
+                        .mean()
+                        .reset_index()
+                    )
+                    fig = px.bar(
+                        dec_means,
+                        x="Score decile",
+                        y="return_pct",
+                        color="return_pct",
+                        color_continuous_scale=["red", "yellow", "green"],
+                        title="Forward return by conviction decile (1 = lowest score)",
+                    )
+                    st.plotly_chart(fig, use_container_width=True)
+
+                best = view.nlargest(5, "excess_return_pct")[
+                    [
+                        "run_date",
+                        "ticker",
+                        "action",
+                        "horizon_days",
+                        "return_pct",
+                        "benchmark_return_pct",
+                        "excess_return_pct",
+                        "hit",
+                    ]
+                ]
+                worst = view.nsmallest(5, "excess_return_pct")[
+                    [
+                        "run_date",
+                        "ticker",
+                        "action",
+                        "horizon_days",
+                        "return_pct",
+                        "benchmark_return_pct",
+                        "excess_return_pct",
+                        "hit",
+                    ]
+                ]
+                st.subheader("Best calls")
+                st.dataframe(best, use_container_width=True, hide_index=True)
+                st.subheader("Worst calls")
+                st.dataframe(worst, use_container_width=True, hide_index=True)
+    except Exception as e:
+        st.info(
+            f"Track record unavailable: {e}. Run `sql/supabase_brief.sql` to "
+            "create the `signal_outcomes` table, then run `python main.py "
+            "track-record --persist`."
         )

@@ -247,6 +247,221 @@ def test_load_signals_local_reads_component_breakdown():
     assert signals[0].ml_pred == 7.0
 
 
+def test_pending_outcome_reports_progress_until_horizon_elapses():
+    start = date(2026, 1, 2)
+    signal = _signal(start)
+    # Signal day + entry day + two bars after entry; a 7d horizon is still open.
+    prices = {"AAA": _bars(start, [100.0, 110.0, 112.0, 113.0])}
+    bench = {"SPY": _bars(start, [100.0, 105.0, 106.0, 107.0])}
+
+    outcomes = evaluate_signals(
+        [signal], prices, bench, horizons=[7], include_pending=True
+    )
+
+    assert len(outcomes) == 1
+    outcome = outcomes[0]
+    assert outcome.status == "pending"
+    assert outcome.is_complete is False
+    assert outcome.bars_elapsed == 2
+    assert outcome.entry_price == 110.0
+    assert outcome.exit_price is None
+    assert outcome.return_pct is None
+    assert outcome.hit is None
+
+
+def test_pending_without_entry_bar_has_no_entry_price():
+    start = date(2026, 1, 2)
+    signal = _signal(start)
+    prices = {"AAA": _bars(start, [100.0])}  # signal day only; entry not stored yet
+    bench = {"SPY": _bars(start, [100.0])}
+
+    outcome = evaluate_signals(
+        [signal], prices, bench, horizons=[1], include_pending=True
+    )[0]
+
+    assert outcome.status == "pending"
+    assert outcome.bars_elapsed == 0
+    assert outcome.entry_date is None
+    assert outcome.entry_price is None
+
+
+def test_pending_rows_are_ignored_by_summary_and_ic():
+    complete = [_outcome(i, composite=i, ret=i - 5) for i in range(5)]
+    pending = Outcome(
+        run_date=date(2026, 1, 1),
+        ticker="PEND",
+        horizon_days=7,
+        entry_date=date(2026, 1, 2),
+        exit_date=None,
+        entry_price=100.0,
+        exit_price=None,
+        return_pct=None,
+        benchmark_return_pct=None,
+        excess_return_pct=None,
+        max_adverse_excursion_pct=None,
+        hit=None,
+        benchmark="SPY",
+        status="pending",
+        bars_elapsed=2,
+    )
+
+    stats = summarize([*complete, pending])[0]
+    assert stats["observations"] == 5
+
+    ic = track_record.model_ic([*complete, pending], horizon=7)
+    assert ic[0]["observations"] == 5
+
+
+def _seed_prices(closes_by_symbol: dict[str, list[float]], start_index: int = 0) -> None:
+    from src.database import Instrument, PriceBar
+
+    base = date(2026, 1, 2)
+    for symbol, closes in closes_by_symbol.items():
+        instrument, _ = Instrument.get_or_create(
+            symbol=symbol,
+            exchange="",
+            defaults={"currency": "USD"},
+        )
+        for offset, close in enumerate(closes, start=start_index):
+            PriceBar.create(
+                instrument=instrument,
+                date=(base + timedelta(days=offset)).isoformat(),
+                close=close,
+                low=close,
+            )
+
+
+def test_evaluate_and_store_writes_pending_then_completes_once():
+    from src.database import Recommendation, SignalOutcome
+
+    Recommendation.create(
+        ticker="AAA",
+        run_date="2026-01-02",
+        action="add",
+        score=50.0,
+        rationale="{}",
+    )
+    # Signal day + entry day only, so the 7d exit is not available yet.
+    _seed_prices({"AAA": [100.0, 100.0], "SPY": [100.0, 100.0]})
+
+    first = track_record.evaluate_and_store(
+        since=date(2026, 1, 1),
+        horizons=[7],
+        source="local",
+        allow_live=False,
+        persist=True,
+    )
+    assert first == []  # nothing has matured
+    row = SignalOutcome.get(SignalOutcome.ticker == "AAA")
+    assert row.status == "pending"
+    assert row.bars_elapsed == 0
+
+    # Add the remaining bars through the 7d exit.
+    _seed_prices(
+        {"AAA": [102.0, 103.0, 104.0, 105.0, 106.0, 107.0, 108.0],
+         "SPY": [100.5, 101.0, 101.5, 102.0, 102.5, 103.0, 103.5]},
+        start_index=2,
+    )
+
+    second = track_record.evaluate_and_store(
+        since=date(2026, 1, 1),
+        horizons=[7],
+        source="local",
+        allow_live=False,
+        persist=True,
+    )
+    assert len(second) == 1
+    assert second[0].is_complete
+    row = SignalOutcome.get(SignalOutcome.ticker == "AAA")
+    assert row.status == "complete"
+    assert row.bars_elapsed == 7
+    assert row.return_pct == pytest.approx((108.0 / 100.0 - 1.0) * 100.0)
+
+
+def test_evaluate_and_store_skips_unchanged_complete(monkeypatch):
+    from src.database import Recommendation, SignalOutcome
+
+    Recommendation.create(
+        ticker="AAA",
+        run_date="2026-01-02",
+        action="add",
+        score=50.0,
+        rationale="{}",
+    )
+    _seed_prices(
+        {
+            "AAA": [100.0, 100.0, 102.0, 103.0, 104.0, 105.0, 106.0, 107.0, 108.0],
+            "SPY": [100.0, 100.0, 100.5, 101.0, 101.5, 102.0, 102.5, 103.0, 103.5],
+        }
+    )
+
+    first = track_record.evaluate_and_store(
+        since=date(2026, 1, 1),
+        horizons=[7],
+        source="local",
+        allow_live=False,
+        persist=True,
+    )
+    assert len(first) == 1
+    assert first[0].is_complete
+
+    calls = []
+
+    def _spy(rows):
+        calls.append(list(rows))
+        return 0
+
+    monkeypatch.setattr(track_record, "persist_outcomes", _spy)
+    second = track_record.evaluate_and_store(
+        since=date(2026, 1, 1),
+        horizons=[7],
+        source="local",
+        allow_live=False,
+        persist=True,
+    )
+
+    assert len(second) == 1
+    assert second[0].is_complete
+    assert calls == []  # unchanged complete outcome was not recomputed or rewritten
+    assert SignalOutcome.select().count() == 1
+
+
+def test_evaluate_and_store_returns_only_requested_horizons():
+    from src.database import Recommendation
+
+    Recommendation.create(
+        ticker="AAA",
+        run_date="2026-01-02",
+        action="add",
+        score=50.0,
+        rationale="{}",
+    )
+    _seed_prices(
+        {
+            "AAA": [100.0, 100.0, 102.0, 103.0, 104.0, 105.0, 106.0, 107.0, 108.0],
+            "SPY": [100.0, 100.0, 100.5, 101.0, 101.5, 102.0, 102.5, 103.0, 103.5],
+        }
+    )
+
+    both = track_record.evaluate_and_store(
+        since=date(2026, 1, 1),
+        horizons=[1, 7],
+        source="local",
+        allow_live=False,
+        persist=True,
+    )
+    assert {o.horizon_days for o in both} == {1, 7}
+
+    only_one = track_record.evaluate_and_store(
+        since=date(2026, 1, 1),
+        horizons=[1],
+        source="local",
+        allow_live=False,
+        persist=False,
+    )
+    assert {o.horizon_days for o in only_one} == {1}
+
+
 def test_evaluate_and_store_local_end_to_end():
     from src.database import Instrument, PriceBar, Recommendation, SignalOutcome
 

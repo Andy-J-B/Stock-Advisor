@@ -598,11 +598,18 @@ create table if not exists signal_outcomes (
     technical                   numeric,
     ml_pred                     numeric,
     analyst                     numeric,
+    status                      text not null default 'complete',
+    bars_elapsed                int not null default 0,
     created_at                  timestamptz default now(),
     unique (run_date, ticker, horizon_days, benchmark)
 );
+-- Pending-state columns for existing deployments that ran the older schema.
+alter table signal_outcomes add column if not exists status text not null default 'complete';
+alter table signal_outcomes add column if not exists bars_elapsed int not null default 0;
 create index if not exists idx_signal_outcomes_ticker_date
     on signal_outcomes (ticker, run_date);
+create index if not exists idx_signal_outcomes_status
+    on signal_outcomes (status);
 create index if not exists idx_signal_outcomes_run_date
     on signal_outcomes (run_date);
 create index if not exists idx_signal_outcomes_horizon

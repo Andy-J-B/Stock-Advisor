@@ -901,7 +901,7 @@ with tabs[10]:
                 "SELECT run_date, ticker, action, composite, horizon_days, "
                 "entry_date, exit_date, entry_price, exit_price, return_pct, "
                 "benchmark_return_pct, excess_return_pct, "
-                "max_adverse_excursion_pct, hit, benchmark "
+                "max_adverse_excursion_pct, hit, benchmark, status, bars_elapsed "
                 "FROM signal_outcomes WHERE run_date >= :d ORDER BY run_date"
             ),
             engine,
@@ -913,6 +913,9 @@ with tabs[10]:
                 "or the nightly brief with `--evaluate`."
             )
         else:
+            if "status" not in outcomes_df.columns:
+                outcomes_df["status"] = "complete"
+            outcomes_df["status"] = outcomes_df["status"].fillna("complete")
             horizons = sorted(
                 int(h) for h in outcomes_df["horizon_days"].dropna().unique()
             )
@@ -925,13 +928,46 @@ with tabs[10]:
             selected_a = tr_filters[2].multiselect(
                 "Actions", actions, default=actions, key="tr_a"
             )
-            view = outcomes_df[
+            filtered = outcomes_df[
                 outcomes_df["horizon_days"].isin(selected_h)
                 & outcomes_df["action"].astype(str).isin(selected_a)
             ].copy()
+            view = filtered[filtered["status"] == "complete"].copy()
+            pending = filtered[filtered["status"] == "pending"].copy()
+
+            if not pending.empty:
+                pending["Progress"] = pending.apply(
+                    lambda r: f"{int(r.get('bars_elapsed') or 0)}/"
+                    f"{int(r['horizon_days'])}",
+                    axis=1,
+                )
+                st.subheader(f"In progress ({len(pending)})")
+                st.caption(
+                    "These horizons have not reached their exit bar yet. They are "
+                    "stored as pending and become complete automatically once the "
+                    "exit price is available."
+                )
+                st.dataframe(
+                    pending[
+                        [
+                            "run_date",
+                            "ticker",
+                            "action",
+                            "horizon_days",
+                            "entry_date",
+                            "entry_price",
+                            "Progress",
+                        ]
+                    ].sort_values(["run_date", "ticker"]),
+                    use_container_width=True,
+                    hide_index=True,
+                )
 
             if view.empty:
-                st.info("No outcomes match the selected filters.")
+                if pending.empty:
+                    st.info("No outcomes match the selected filters.")
+                else:
+                    st.info("No matured outcomes yet for these filters.")
             else:
                 summary_rows = []
                 for h, group in view.groupby("horizon_days"):

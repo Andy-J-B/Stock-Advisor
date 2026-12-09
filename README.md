@@ -300,6 +300,10 @@ The report always shows the observation count and refuses to over-claim below
 treated as zero. Outcomes are stored in `signal_outcomes` (Supabase) and the
 local `signal_outcome` table, and mirrored into
 `recommendations.outcome_1d/7d/30d` when a matching recommendation exists.
+Horizons that have not reached their exit bar yet are stored as `pending` rows
+with a `bars_elapsed` counter (shown in the dashboard), and once complete they
+are skipped on later runs unless their entry/exit bars change. See
+[`docs/track-record.md`](docs/track-record.md) for the full lifecycle.
 
 The nightly workflow runs the evaluator automatically via `brief --evaluate`.
 
@@ -315,7 +319,7 @@ The nightly workflow runs the evaluator automatically via `brief --evaluate`.
    - `ticker_scores` — one row per (run, ticker) with composite + raw components + enrichment (`price`, `day_change_pct`, `top_headline`, `analyst_breakdown`, `signal_agreement`, `anomaly_detail`, `portfolio_weight`, `recommendation`)
    - `market_overview` — one row per `run_date` (indices + top news snapshot)
    - `price_bars_daily` — daily OHLCV for the scored universe plus the track-record benchmarks (`SPY`, `XIU.TO`), so outcome evaluation and the dashboard share one stored history
-   - `signal_outcomes` — one row per (signal date, ticker, horizon, benchmark): forward return, benchmark return, excess return, MAE, hit/miss and component scores
+   - `signal_outcomes` — one row per (signal date, ticker, horizon, benchmark): forward return, benchmark return, excess return, MAE, hit/miss and component scores; rows are `pending` until the exit bar exists, with a `bars_elapsed` progress counter
    - `recommendations` — one row per (run, ticker) with the action and score; the track record fills `outcome_1d/7d/30d` on these rows
    - `watchlist` — the current watchlist, synced after any change and after a `--persist`
    - Portfolio (normalized, mirroring the local SQLite DB):

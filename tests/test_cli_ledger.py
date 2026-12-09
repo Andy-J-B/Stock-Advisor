@@ -170,4 +170,4 @@ def test_import_csv_reports_bad_rows(runner, tmp_path):
 def test_migrate_db_reports_version(runner):
     result = runner.invoke(app, ["migrate-db"])
     assert result.exit_code == 0
-    assert "schema version: 3" in result.output
+    assert "schema version: 4" in result.output

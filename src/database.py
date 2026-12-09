@@ -342,6 +342,10 @@ class SignalOutcome(BaseModel):
     technical = FloatField(null=True)
     ml_pred = FloatField(null=True)
     analyst = FloatField(null=True)
+    # ``pending`` rows have no exit yet; ``bars_elapsed`` powers the
+    # "7d in progress, day 3/7" view in the dashboard.
+    status = CharField(max_length=12, default="complete")
+    bars_elapsed = IntegerField(default=0)
     created_at = TextField(default=utc_now_iso)
 
     class Meta:

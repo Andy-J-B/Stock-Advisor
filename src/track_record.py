@@ -67,20 +67,28 @@ class Bar:
     low: float | None = None
 
 
+PENDING = "pending"
+COMPLETE = "complete"
+
+
+def _round(value: float | None, digits: int) -> float | None:
+    return None if value is None else round(value, digits)
+
+
 @dataclass
 class Outcome:
     run_date: date
     ticker: str
     horizon_days: int
-    entry_date: date
-    exit_date: date
-    entry_price: float
-    exit_price: float
-    return_pct: float
-    benchmark_return_pct: float
-    excess_return_pct: float
-    max_adverse_excursion_pct: float
-    hit: bool
+    entry_date: date | None
+    exit_date: date | None
+    entry_price: float | None
+    exit_price: float | None
+    return_pct: float | None
+    benchmark_return_pct: float | None
+    excess_return_pct: float | None
+    max_adverse_excursion_pct: float | None
+    hit: bool | None
     benchmark: str
     action: str | None = None
     composite: float = 0.0
@@ -90,6 +98,12 @@ class Outcome:
     analyst: float | None = None
     run_id: int | None = None
     fx_adjusted: bool = False
+    status: str = COMPLETE
+    bars_elapsed: int = 0
+
+    @property
+    def is_complete(self) -> bool:
+        return self.status == COMPLETE
 
     def to_payload(self) -> dict[str, Any]:
         """Serialisable row matching the Supabase ``signal_outcomes`` schema."""
@@ -99,20 +113,22 @@ class Outcome:
             "action": self.action,
             "composite": self.composite,
             "horizon_days": self.horizon_days,
-            "entry_date": self.entry_date.isoformat(),
-            "exit_date": self.exit_date.isoformat(),
-            "entry_price": round(self.entry_price, 6),
-            "exit_price": round(self.exit_price, 6),
-            "return_pct": round(self.return_pct, 4),
-            "benchmark_return_pct": round(self.benchmark_return_pct, 4),
-            "excess_return_pct": round(self.excess_return_pct, 4),
-            "max_adverse_excursion_pct": round(self.max_adverse_excursion_pct, 4),
-            "hit": bool(self.hit),
+            "entry_date": self.entry_date.isoformat() if self.entry_date else None,
+            "exit_date": self.exit_date.isoformat() if self.exit_date else None,
+            "entry_price": _round(self.entry_price, 6),
+            "exit_price": _round(self.exit_price, 6),
+            "return_pct": _round(self.return_pct, 4),
+            "benchmark_return_pct": _round(self.benchmark_return_pct, 4),
+            "excess_return_pct": _round(self.excess_return_pct, 4),
+            "max_adverse_excursion_pct": _round(self.max_adverse_excursion_pct, 4),
+            "hit": None if self.hit is None else bool(self.hit),
             "benchmark": self.benchmark,
             "sentiment": self.sentiment,
             "technical": self.technical,
             "ml_pred": self.ml_pred,
             "analyst": self.analyst,
+            "status": self.status,
+            "bars_elapsed": self.bars_elapsed,
         }
 
 
@@ -600,6 +616,64 @@ def _fx_adjust(
     return (growth - 1.0) * 100.0, True
 
 
+def _outcome_key(outcome: Outcome) -> tuple[str, str, int, str]:
+    return (
+        outcome.run_date.isoformat(),
+        outcome.ticker,
+        outcome.horizon_days,
+        outcome.benchmark,
+    )
+
+
+def _bar_matches(price: float | None, bar: Bar) -> bool:
+    return price is not None and abs(float(price) - bar.close) < 1e-9
+
+
+def _unchanged(prior: Outcome, entry: Bar, exit_bar: Bar) -> bool:
+    """True when a stored complete outcome still matches the current bars."""
+    return (
+        prior.status == COMPLETE
+        and prior.entry_date == entry.date
+        and prior.exit_date == exit_bar.date
+        and _bar_matches(prior.entry_price, entry)
+        and _bar_matches(prior.exit_price, exit_bar)
+    )
+
+
+def _pending_outcome(
+    signal: Signal,
+    horizon: int,
+    benchmark: str,
+    entry: Bar | None,
+    bars_elapsed: int,
+) -> Outcome:
+    """A row for a horizon that has not matured yet (no exit price)."""
+    return Outcome(
+        run_date=signal.run_date,
+        ticker=signal.ticker,
+        horizon_days=int(horizon),
+        entry_date=entry.date if entry else None,
+        exit_date=None,
+        entry_price=entry.close if entry else None,
+        exit_price=None,
+        return_pct=None,
+        benchmark_return_pct=None,
+        excess_return_pct=None,
+        max_adverse_excursion_pct=None,
+        hit=None,
+        benchmark=benchmark,
+        action=signal.action,
+        composite=signal.composite,
+        sentiment=signal.sentiment,
+        technical=signal.technical,
+        ml_pred=signal.ml_pred,
+        analyst=signal.analyst,
+        run_id=signal.run_id,
+        status=PENDING,
+        bars_elapsed=bars_elapsed,
+    )
+
+
 def evaluate_signals(
     signals: Sequence[Signal],
     prices: dict[str, list[Bar]],
@@ -607,8 +681,17 @@ def evaluate_signals(
     horizons: Sequence[int] = DEFAULT_HORIZONS,
     benchmark_override: str | None = None,
     fx_bars: Sequence[Bar] | None = None,
+    include_pending: bool = False,
+    known: dict[tuple[str, str, int, str], Outcome] | None = None,
 ) -> list[Outcome]:
-    """Measure forward outcomes for every signal/horizon with enough data."""
+    """Measure forward outcomes for every signal/horizon.
+
+    Only matured horizons are returned by default.  With ``include_pending`` the
+    still-in-progress horizons are also returned with ``status="pending"`` and
+    ``bars_elapsed`` set.  When ``known`` holds previously stored outcomes, a
+    complete row whose entry/exit bars are unchanged is skipped (not recomputed
+    or re-persisted), and a still-pending row with the same progress is skipped.
+    """
     outcomes: list[Outcome] = []
     missing_benchmarks: set[str] = set()
     for signal in signals:
@@ -627,23 +710,49 @@ def evaluate_signals(
             continue
 
         entry_idx = _first_after(bars, signal.run_date)
-        if entry_idx is None:
-            log.debug("No entry bar after %s for %s", signal.run_date, signal.ticker)
-            continue
-        entry = bars[entry_idx]
+        entry = bars[entry_idx] if entry_idx is not None else None
+        elapsed = len(bars) - 1 - entry_idx if entry_idx is not None else 0
 
         for horizon in horizons:
-            exit_idx = entry_idx + int(horizon)
-            if exit_idx >= len(bars):
-                log.debug(
-                    "Horizon %s not elapsed for %s (%s); skipped.",
-                    horizon,
-                    signal.ticker,
-                    signal.run_date,
+            horizon = int(horizon)
+            key = (signal.run_date.isoformat(), signal.ticker, horizon, benchmark)
+            prior = known.get(key) if known else None
+
+            if entry is None or elapsed < horizon:
+                if prior is not None and prior.status == COMPLETE:
+                    # A complete row must never be downgraded to pending.
+                    continue
+                if not include_pending:
+                    if entry is None:
+                        log.debug(
+                            "No entry bar after %s for %s", signal.run_date, signal.ticker
+                        )
+                    else:
+                        log.debug(
+                            "Horizon %s not elapsed for %s (%s); skipped.",
+                            horizon,
+                            signal.ticker,
+                            signal.run_date,
+                        )
+                    continue
+                if (
+                    prior is not None
+                    and prior.status == PENDING
+                    and prior.bars_elapsed == elapsed
+                ):
+                    # Progress has not changed since the last nightly run.
+                    continue
+                outcomes.append(
+                    _pending_outcome(signal, horizon, benchmark, entry, elapsed)
                 )
                 continue
-            exit_bar = bars[exit_idx]
+
+            exit_bar = bars[entry_idx + horizon]
             if entry.close <= 0 or exit_bar.close <= 0:
+                continue
+            if prior is not None and _unchanged(prior, entry, exit_bar):
+                # Already evaluated against these exact bars — skip the work
+                # and the write.
                 continue
 
             b_entry_idx = _on_or_after(bench_bars, entry.date)
@@ -672,7 +781,7 @@ def evaluate_signals(
                 fx_bars,
             )
 
-            window = bars[entry_idx : exit_idx + 1]
+            window = bars[entry_idx : entry_idx + horizon + 1]
             lows = [
                 b.low if b.low is not None else b.close
                 for b in window
@@ -687,7 +796,7 @@ def evaluate_signals(
                 Outcome(
                     run_date=signal.run_date,
                     ticker=signal.ticker,
-                    horizon_days=int(horizon),
+                    horizon_days=horizon,
                     entry_date=entry.date,
                     exit_date=exit_bar.date,
                     entry_price=entry.close,
@@ -706,6 +815,8 @@ def evaluate_signals(
                     analyst=signal.analyst,
                     run_id=signal.run_id,
                     fx_adjusted=fx_adjusted,
+                    status=COMPLETE,
+                    bars_elapsed=horizon,
                 )
             )
     return outcomes
@@ -749,9 +860,10 @@ def spearman(xs: Sequence[float], ys: Sequence[float]) -> float | None:
 
 def _decile_spread(outcomes: Sequence[Outcome]) -> float | None:
     """Mean forward return of the top score decile minus the bottom decile."""
-    if len(outcomes) < 2:
+    rows = [o for o in outcomes if o.is_complete and o.return_pct is not None]
+    if len(rows) < 2:
         return None
-    ordered = sorted(outcomes, key=lambda o: o.composite)
+    ordered = sorted(rows, key=lambda o: o.composite)
     bucket = max(1, len(ordered) // 10)
     bottom = ordered[:bucket]
     top = ordered[-bucket:]
@@ -765,6 +877,7 @@ def summarize(
     group_by: str | None = None,
 ) -> list[dict[str, Any]]:
     """Aggregate outcomes overall or by action/horizon/ticker/benchmark."""
+    outcomes = [o for o in outcomes if o.is_complete]
     if not outcomes:
         return []
 
@@ -794,7 +907,7 @@ def summarize(
 
 
 def _stats(label: str, outcomes: Sequence[Outcome]) -> dict[str, Any]:
-    rows = list(outcomes)
+    rows = [o for o in outcomes if o.is_complete and o.return_pct is not None]
     n = len(rows)
     if n == 0:
         return {
@@ -851,7 +964,13 @@ def model_ic(
     horizon: int | None = None,
 ) -> list[dict[str, Any]]:
     """Information coefficient for each model component at one horizon."""
-    rows = [o for o in outcomes if horizon is None or o.horizon_days == horizon]
+    rows = [
+        o
+        for o in outcomes
+        if o.is_complete
+        and o.return_pct is not None
+        and (horizon is None or o.horizon_days == horizon)
+    ]
     result: list[dict[str, Any]] = []
     for label, attr in MODEL_FIELDS:
         pairs = [
@@ -898,12 +1017,16 @@ def persist_outcomes_local(outcomes: Sequence[Outcome]) -> int:
                 technical=payload["technical"],
                 ml_pred=payload["ml_pred"],
                 analyst=payload["analyst"],
+                status=payload["status"],
+                bars_elapsed=payload["bars_elapsed"],
             ).execute()
             written += 1
         except Exception as exc:
             log.warning("Could not persist outcome for %s: %s", outcome.ticker, exc)
             continue
 
+        if not outcome.is_complete:
+            continue
         field = {1: "outcome_1d", 7: "outcome_7d", 30: "outcome_30d"}.get(
             outcome.horizon_days
         )
@@ -943,6 +1066,8 @@ def persist_outcomes_supabase(outcomes: Sequence[Outcome]) -> int:
     headers = {"apikey": api_key, "Content-Type": "application/json"}
     updates: dict[tuple[int, str], dict[str, Any]] = {}
     for outcome in outcomes:
+        if not outcome.is_complete:
+            continue
         field = field_for.get(outcome.horizon_days)
         if field is None or outcome.run_id is None:
             continue
@@ -991,6 +1116,42 @@ def _load_fx_bars(start: date, end: date, source: str, allow_live: bool) -> list
     return bars
 
 
+def _remember(known: dict[tuple[str, str, int, str], Outcome], outcome: Outcome) -> None:
+    key = _outcome_key(outcome)
+    prior = known.get(key)
+    # A complete row always wins over a pending one for the same key.
+    if prior is not None and prior.is_complete and not outcome.is_complete:
+        return
+    known[key] = outcome
+
+
+def _load_known_outcomes(
+    since: date,
+    ticker: str | None,
+    source: str,
+    horizons: Sequence[int] | None = None,
+    benchmark: str | None = None,
+) -> dict[tuple[str, str, int, str], Outcome]:
+    """Load previously stored outcomes so mature rows can be skipped."""
+    allowed = {int(h) for h in horizons} if horizons else None
+    known: dict[tuple[str, str, int, str], Outcome] = {}
+
+    def remember(outcome: Outcome) -> None:
+        if allowed is not None and outcome.horizon_days not in allowed:
+            return
+        if benchmark and outcome.benchmark != benchmark:
+            return
+        _remember(known, outcome)
+
+    if source in ("auto", "supabase"):
+        for outcome in fetch_outcomes_supabase(since=since, ticker=ticker):
+            remember(outcome)
+    if source in ("auto", "local"):
+        for outcome in fetch_outcomes_local(since=since, ticker=ticker):
+            remember(outcome)
+    return known
+
+
 def evaluate_and_store(
     since: date | None = None,
     ticker: str | None = None,
@@ -1000,7 +1161,14 @@ def evaluate_and_store(
     allow_live: bool = True,
     persist: bool = True,
 ) -> list[Outcome]:
-    """Load signals, evaluate them against stored prices, and persist."""
+    """Load signals, evaluate them against stored prices, and persist.
+
+    Already-matured outcomes whose entry/exit bars are unchanged are skipped:
+    they are neither recomputed nor re-written.  Horizons still waiting for
+    their exit bar are stored as ``pending`` rows with a ``bars_elapsed`` counter.
+    The return value contains the complete outcomes only, so callers can keep
+    summarising exactly as before.
+    """
     if since is None:
         since = date.today() - timedelta(days=365)
 
@@ -1030,24 +1198,49 @@ def evaluate_and_store(
     )
     fx_bars = _load_fx_bars(start, end, source, allow_live) if needs_fx else None
 
-    outcomes = evaluate_signals(
+    known = _load_known_outcomes(
+        since, ticker, source, horizons=horizons, benchmark=benchmark
+    )
+    fresh = evaluate_signals(
         signals,
         prices,
         bench_prices,
         horizons=horizons,
         benchmark_override=benchmark,
         fx_bars=fx_bars,
+        include_pending=True,
+        known=known,
     )
+
+    # Keep every already-complete outcome for reporting, then overlay the ones
+    # that were newly evaluated (or whose exit bar changed).  Restrict to the
+    # signals actually in this run so stored rows for other tickers cannot leak
+    # into a filtered report.
+    signal_keys = {(s.run_date.isoformat(), s.ticker) for s in signals}
+    complete = {
+        key: row
+        for key, row in known.items()
+        if row.is_complete and (key[0], key[1]) in signal_keys
+    }
+    pending = 0
+    for outcome in fresh:
+        if outcome.is_complete:
+            complete[_outcome_key(outcome)] = outcome
+        else:
+            pending += 1
+
+    if persist and fresh:
+        written = persist_outcomes(fresh)
+        log.info(
+            "Persisted %d new/updated outcome rows (%d pending).", written, pending
+        )
     log.info(
-        "Evaluated %d signals into %d outcomes (%d skipped for missing data).",
+        "Evaluated %d signals: %d complete, %d pending in progress.",
         len(signals),
-        len(outcomes),
-        max(0, len(signals) * len(horizons) - len(outcomes)),
+        len(complete),
+        pending,
     )
-    if persist and outcomes:
-        written = persist_outcomes(outcomes)
-        log.info("Persisted %d outcome rows.", written)
-    return outcomes
+    return list(complete.values())
 
 
 # ---------------------------------------------------------------------------
@@ -1057,26 +1250,27 @@ def evaluate_and_store(
 
 def _outcome_from_row(row: dict[str, Any]) -> Outcome | None:
     run_date = _as_date(row.get("run_date"))
-    entry_date = _as_date(row.get("entry_date"))
-    exit_date = _as_date(row.get("exit_date"))
-    if run_date is None or entry_date is None or exit_date is None:
+    if run_date is None:
         return None
+    status = str(row.get("status") or COMPLETE)
+    try:
+        bars_elapsed = int(row.get("bars_elapsed") or 0)
+    except (TypeError, ValueError):
+        bars_elapsed = 0
     try:
         return Outcome(
             run_date=run_date,
             ticker=str(row.get("ticker") or ""),
             horizon_days=int(row.get("horizon_days") or 0),
-            entry_date=entry_date,
-            exit_date=exit_date,
-            entry_price=float(row.get("entry_price") or 0.0),
-            exit_price=float(row.get("exit_price") or 0.0),
-            return_pct=float(row.get("return_pct") or 0.0),
-            benchmark_return_pct=float(row.get("benchmark_return_pct") or 0.0),
-            excess_return_pct=float(row.get("excess_return_pct") or 0.0),
-            max_adverse_excursion_pct=float(
-                row.get("max_adverse_excursion_pct") or 0.0
-            ),
-            hit=bool(row.get("hit")),
+            entry_date=_as_date(row.get("entry_date")),
+            exit_date=_as_date(row.get("exit_date")),
+            entry_price=_num(row.get("entry_price")),
+            exit_price=_num(row.get("exit_price")),
+            return_pct=_num(row.get("return_pct")),
+            benchmark_return_pct=_num(row.get("benchmark_return_pct")),
+            excess_return_pct=_num(row.get("excess_return_pct")),
+            max_adverse_excursion_pct=_num(row.get("max_adverse_excursion_pct")),
+            hit=None if row.get("hit") is None else bool(row.get("hit")),
             benchmark=str(row.get("benchmark") or BENCHMARK_US),
             action=row.get("action"),
             composite=float(row.get("composite") or 0.0),
@@ -1084,6 +1278,8 @@ def _outcome_from_row(row: dict[str, Any]) -> Outcome | None:
             technical=_num(row.get("technical")),
             ml_pred=_num(row.get("ml_pred")),
             analyst=_num(row.get("analyst")),
+            status=status,
+            bars_elapsed=bars_elapsed,
         )
     except (TypeError, ValueError):
         return None
@@ -1101,7 +1297,7 @@ def fetch_outcomes_supabase(
             "run_date,ticker,action,composite,horizon_days,entry_date,exit_date,"
             "entry_price,exit_price,return_pct,benchmark_return_pct,"
             "excess_return_pct,max_adverse_excursion_pct,hit,benchmark,"
-            "sentiment,technical,ml_pred,analyst"
+            "sentiment,technical,ml_pred,analyst,status,bars_elapsed"
         ),
         "run_date": f"gte.{since.isoformat()}",
         "order": "run_date.asc",
@@ -1152,6 +1348,8 @@ def fetch_outcomes_local(
                 "technical": row.technical,
                 "ml_pred": row.ml_pred,
                 "analyst": row.analyst,
+                "status": row.status,
+                "bars_elapsed": row.bars_elapsed,
             }
         )
         if outcome is not None:
@@ -1177,7 +1375,7 @@ def compact_summary(
     horizon: int = 30,
 ) -> dict[str, Any] | None:
     """One small, honest summary for the newsletter (or None when empty)."""
-    rows = [o for o in outcomes if o.horizon_days == horizon]
+    rows = [o for o in outcomes if o.is_complete and o.horizon_days == horizon]
     if not rows:
         return None
     stats = _stats(f"{horizon}d", rows)

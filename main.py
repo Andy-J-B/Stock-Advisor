@@ -2373,13 +2373,28 @@ def track_record_cmd(
             since=since_date, ticker=ticker, source=source
         )
 
+    pending = [o for o in outcomes if not o.is_complete]
+    outcomes = [o for o in outcomes if o.is_complete]
+
     if not outcomes:
-        console.print(
-            "[yellow]No evaluated signals yet. Run the nightly brief with "
-            "--evaluate, or `track-record --since <date>` after price bars "
-            "have been stored.[/yellow]"
-        )
+        if pending:
+            console.print(
+                f"[yellow]No horizons have matured yet; {len(pending)} are in "
+                "progress (see the dashboard Track Record tab).[/yellow]"
+            )
+        else:
+            console.print(
+                "[yellow]No evaluated signals yet. Run the nightly brief with "
+                "--evaluate, or `track-record --since <date>` after price bars "
+                "have been stored.[/yellow]"
+            )
         return
+
+    if pending:
+        console.print(
+            f"[dim]{len(pending)} horizon(s) still in progress (stored as "
+            "pending; see the dashboard for day X/Y).[/dim]"
+        )
 
     summaries = track_record.summarize(outcomes, group_by=group)
     ic_rows = []

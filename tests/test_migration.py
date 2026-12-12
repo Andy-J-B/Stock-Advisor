@@ -271,7 +271,7 @@ def test_m005_adds_predictor_dimension_and_prediction_table(file_db):
     columns = {
         row[1] for row in db.execute_sql("PRAGMA table_info('signal_outcome')").fetchall()
     }
-    assert {"predictor", "score", "probability_up", "tier", "model_id"} <= columns
+    assert {"predictor", "score", "probability_up", "tier", "model_id", "direction"} <= columns
     assert Prediction.table_exists()
 
     unique = [
@@ -311,7 +311,7 @@ def test_m005_upgrades_old_signal_outcome_key(file_db):
     columns = {
         row[1] for row in db.execute_sql("PRAGMA table_info('signal_outcome')").fetchall()
     }
-    assert {"predictor", "score", "probability_up", "tier", "model_id"} <= columns
+    assert {"predictor", "score", "probability_up", "tier", "model_id", "direction"} <= columns
     assert Prediction.table_exists()
 
     unique = [

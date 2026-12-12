@@ -358,6 +358,8 @@ class SignalOutcome(BaseModel):
     probability_up = FloatField(null=True)
     tier = CharField(max_length=16, default="composite")
     model_id = CharField(max_length=128, null=True)
+    # Explicit direction: -1/0/+1. ``0`` is a no-call, not a miss.
+    direction = IntegerField(null=True)
     created_at = TextField(default=utc_now_iso)
 
     class Meta:

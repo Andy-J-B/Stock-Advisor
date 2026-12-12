@@ -21,6 +21,7 @@ _NEW_OUTCOME_COLUMNS = {
     "probability_up": "REAL",
     "tier": "TEXT NOT NULL DEFAULT 'composite'",
     "model_id": "TEXT",
+    "direction": "INTEGER",
 }
 _NEW_KEY_COLUMNS = ["run_date", "ticker", "horizon_days", "predictor", "benchmark"]
 _OLD_KEY_COLUMNS = ["run_date", "ticker", "horizon_days", "benchmark"]

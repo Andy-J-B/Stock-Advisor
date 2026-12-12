@@ -605,6 +605,7 @@ create table if not exists signal_outcomes (
     probability_up              numeric,
     tier                        text not null default 'composite',
     model_id                    text,
+    direction                   int,
     created_at                  timestamptz default now(),
     unique (run_date, ticker, horizon_days, predictor, benchmark)
 );
@@ -617,6 +618,7 @@ alter table signal_outcomes add column if not exists score numeric;
 alter table signal_outcomes add column if not exists probability_up numeric;
 alter table signal_outcomes add column if not exists tier text not null default 'composite';
 alter table signal_outcomes add column if not exists model_id text;
+alter table signal_outcomes add column if not exists direction int;
 alter table signal_outcomes
     drop constraint if exists signal_outcomes_run_date_ticker_horizon_days_benchmark_key;
 create unique index if not exists idx_signal_outcomes_predictor_unique

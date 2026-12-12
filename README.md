@@ -87,7 +87,7 @@ Without `GEMINI_API_KEY`, commands fall back to locally-computed analysis.
 
 | Command | Description |
 |---|---|
-| `brief [--tickers ...] [--persist] [--notify] [--evaluate]` | Score every holding/watchlist ticker with a conviction score [-100, +100] |
+| `brief [--tickers ...] [--persist] [--notify] [--evaluate] [--ingest-predictions PATH]` | Score every holding/watchlist ticker with a conviction score [-100, +100] |
 | `track-record [--since D] [--horizon 1,7,30] [--group action] [--ticker X]` | Measure hit rate, excess return vs benchmark, IC and decile spread |
 | `track-record --predictor ID / --compare` | Evaluate imported quant-alg predictors instead of (or beside) the composite |
 | `import-predictions <snapshot-dir>` | Idempotently import a quant-alg prediction snapshot |
@@ -308,6 +308,36 @@ are skipped on later runs unless their entry/exit bars change. See
 [`docs/track-record.md`](docs/track-record.md) for the full lifecycle.
 
 The nightly workflow runs the evaluator automatically via `brief --evaluate`.
+
+### Imported predictions (quant-alg)
+
+quant-alg can emit immutable prediction snapshots (Parquet + JSONL +
+`manifest.json`). Stock-Advisor imports them into the local `prediction` table
+and evaluates them through the exact same no-lookahead path as the composite:
+
+```bash
+python main.py import-predictions ../GitHub/quant-alg/data/predictions/<snapshot>
+python main.py track-record --predictor quant_alg.tree_fixed_horizon \
+  --since 2023-01-01 --source local
+```
+
+For the nightly run, fold the import into the brief:
+
+```bash
+python main.py brief --ingest-predictions <snapshot> --evaluate --source local
+```
+
+Ingest and imported-prediction evaluation are isolated: a missing or corrupt
+snapshot prints a warning and never blocks the composite track record. Rows are
+keyed by `(run_date, ticker, horizon_days, predictor)`, so re-imports are
+idempotent. `direction=0` is a no-call: it counts toward coverage, never toward
+hit rate.
+
+The Track Record dashboard tab filters by predictor and tier, shows pending rows
+per predictor, renders a predictor × horizon head-to-head, and plots probability
+calibration for rows that carry `probability_up`. `tier="stale"` rows are
+imported and scored but hidden by default because they are not a current view
+of the market.
 
 ### Persisting to Supabase
 

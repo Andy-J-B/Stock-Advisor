@@ -89,6 +89,8 @@ Without `GEMINI_API_KEY`, commands fall back to locally-computed analysis.
 |---|---|
 | `brief [--tickers ...] [--persist] [--notify] [--evaluate]` | Score every holding/watchlist ticker with a conviction score [-100, +100] |
 | `track-record [--since D] [--horizon 1,7,30] [--group action] [--ticker X]` | Measure hit rate, excess return vs benchmark, IC and decile spread |
+| `track-record --predictor ID / --compare` | Evaluate imported quant-alg predictors instead of (or beside) the composite |
+| `import-predictions <snapshot-dir>` | Idempotently import a quant-alg prediction snapshot |
 | `brief-weights --sentiment 0.25 --ml 0.30` | View/update conviction scoring weights |
 | `watchlist show / add --ticker X / remove --ticker X` | Manage watchlist tickers (scored by `brief`) |
 | `newsletter` | Build + email today's daily HTML newsletter |

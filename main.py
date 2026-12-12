@@ -15,7 +15,7 @@ from rich.markdown import Markdown
 from rich.prompt import Confirm
 from src import setup, portfolio, advisor, config, data_client, __version__
 from src import risk, indicators, optimizer, features, ml_model, anomaly, ticker_map
-from src import screener, brief, newsletter, market_leaders, track_record
+from src import screener, brief, newsletter, market_leaders, track_record, predictions
 from src.database import (
     get_watchlist,
     add_to_watchlist,
@@ -2273,6 +2273,75 @@ def _fmt_pct(value: float | None, digits: int = 2) -> str:
     if value is None:
         return "[dim]—[/dim]"
     return f"{value:+.{digits}f}%"
+
+
+@app.command("import-predictions")
+def import_predictions_cmd(
+    path: str = typer.Argument(..., help="Snapshot directory from quant-alg."),
+    predictor: str = typer.Option(
+        None,
+        "--predictor",
+        "-p",
+        help="Import only these predictor IDs (comma-separated).",
+    ),
+    horizon: str = typer.Option(
+        None,
+        "--horizon",
+        "-h",
+        help="Import only these horizons (comma-separated trading days).",
+    ),
+    since: str = typer.Option(None, "--since", help="Earliest run_date to import."),
+    until: str = typer.Option(None, "--until", help="Latest run_date to import."),
+    verify: bool = typer.Option(
+        False,
+        "--verify",
+        help="Recompute the JSONL content hash and fail on mismatch.",
+    ),
+    as_json: bool = typer.Option(False, "--json", help="Emit machine-readable JSON."),
+):
+    """Import a quant-alg prediction snapshot into the local prediction table.
+
+    The importer is idempotent: rows are upserted on
+    ``(run_date, ticker, horizon_days, predictor)``, so re-running a snapshot
+    never duplicates or clobbers previously evaluated outcomes.
+    """
+    try:
+        manifest = predictions.read_manifest(path)
+    except predictions.SnapshotError as exc:
+        console.print(f"[red]Invalid snapshot: {exc}[/red]")
+        raise typer.Exit(code=1)
+
+    pred_ids = [p.strip() for p in predictor.split(",") if p.strip()] if predictor else None
+    horizons = [int(h.strip()) for h in horizon.split(",") if h.strip()] if horizon else None
+    since_date = date.fromisoformat(since) if since else None
+    until_date = date.fromisoformat(until) if until else None
+
+    written = predictions.import_snapshot(
+        path,
+        predictors=pred_ids,
+        horizons=horizons,
+        since=since_date,
+        until=until_date,
+        verify_content=verify,
+    )
+    payload = {
+        "snapshot_id": manifest["snapshot_id"],
+        "predictors": manifest["predictors"],
+        "horizons": manifest["horizons"],
+        "rows_imported": written,
+        "as_of_bar": manifest["as_of_bar"],
+    }
+    if as_json:
+        typer.echo(json.dumps(payload, indent=2))
+        return
+    console.print(
+        f"[green]Imported {written} prediction rows[/green] from "
+        f"{payload['snapshot_id']} (as of {payload['as_of_bar']})."
+    )
+    console.print(
+        "Evaluate with: [bold]track-record --compare --since "
+        f"{manifest['source_window'].split('..')[0]}[/bold]"
+    )
 
 
 @app.command("track-record")

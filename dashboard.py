@@ -15,6 +15,13 @@ import plotly.graph_objects as go
 import streamlit as st
 from sqlalchemy import create_engine, text
 
+from src.track_record import (
+    calibration_bins,
+    outcomes_from_records,
+    probability_metrics,
+    summarize as summarize_outcomes,
+)
+
 
 def _get_engine():
     url = os.getenv("DATABASE_URL", "")
@@ -890,23 +897,44 @@ with tabs[9]:
 with tabs[10]:
     st.header("Track Record — Did the advice work?")
     try:
-        tr_filters = st.columns([1, 1, 1])
+        tr_filters = st.columns([1, 1, 1, 1.4, 1.1])
         tr_since = tr_filters[0].date_input(
             "Signals since",
             value=(pd.Timestamp.today() - pd.Timedelta(days=180)).date(),
             key="tr_since",
         )
-        outcomes_df = pd.read_sql(
-            text(
-                "SELECT run_date, ticker, action, composite, horizon_days, "
-                "entry_date, exit_date, entry_price, exit_price, return_pct, "
-                "benchmark_return_pct, excess_return_pct, "
-                "max_adverse_excursion_pct, hit, benchmark, status, bars_elapsed "
-                "FROM signal_outcomes WHERE run_date >= :d ORDER BY run_date"
-            ),
-            engine,
-            params={"d": str(tr_since)},
+        base_columns = (
+            "run_date, ticker, action, composite, horizon_days, "
+            "entry_date, exit_date, entry_price, exit_price, return_pct, "
+            "benchmark_return_pct, excess_return_pct, "
+            "max_adverse_excursion_pct, hit, benchmark, status, bars_elapsed"
         )
+        try:
+            outcomes_df = pd.read_sql(
+                text(
+                    f"SELECT {base_columns}, predictor, score, probability_up, "
+                    "tier, model_id FROM signal_outcomes "
+                    "WHERE run_date >= :d ORDER BY run_date"
+                ),
+                engine,
+                params={"d": str(tr_since)},
+            )
+        except Exception:
+            # Remote databases that have not applied m005 only carry the
+            # composite dimension. Serve those rows honestly as composite.
+            outcomes_df = pd.read_sql(
+                text(
+                    f"SELECT {base_columns} FROM signal_outcomes "
+                    "WHERE run_date >= :d ORDER BY run_date"
+                ),
+                engine,
+                params={"d": str(tr_since)},
+            )
+            outcomes_df["predictor"] = "composite"
+            outcomes_df["tier"] = "composite"
+            outcomes_df["score"] = outcomes_df["composite"]
+            outcomes_df["probability_up"] = None
+            outcomes_df["model_id"] = None
         if outcomes_df.empty:
             st.info(
                 "No outcomes stored yet. Run `python main.py track-record --persist` "
@@ -928,9 +956,21 @@ with tabs[10]:
             selected_a = tr_filters[2].multiselect(
                 "Actions", actions, default=actions, key="tr_a"
             )
+            predictors = sorted(
+                str(p) for p in outcomes_df["predictor"].dropna().unique()
+            )
+            selected_p = tr_filters[3].multiselect(
+                "Predictors", predictors, default=predictors, key="tr_p"
+            )
+            tiers = sorted(str(t) for t in outcomes_df["tier"].dropna().unique())
+            selected_t = tr_filters[4].multiselect(
+                "Tiers", tiers, default=tiers, key="tr_t"
+            )
             filtered = outcomes_df[
                 outcomes_df["horizon_days"].isin(selected_h)
                 & outcomes_df["action"].astype(str).isin(selected_a)
+                & outcomes_df["predictor"].astype(str).isin(selected_p)
+                & outcomes_df["tier"].astype(str).isin(selected_t)
             ].copy()
             view = filtered[filtered["status"] == "complete"].copy()
             pending = filtered[filtered["status"] == "pending"].copy()
@@ -1007,6 +1047,156 @@ with tabs[10]:
                         "⚠️ At least one horizon has fewer than 30 observations. "
                         "Treat these numbers as anecdotal until the sample grows."
                     )
+
+                imported_view = filtered[
+                    filtered["predictor"].astype(str) != "composite"
+                ]
+                if len(predictors) > 1 or not imported_view.empty:
+                    st.subheader("Predictor head-to-head")
+
+                    def _fmt_pct(value):
+                        return "—" if value is None or pd.isna(value) else f"{value:.1f}%"
+
+                    def _fmt_num(value, digits=3):
+                        return (
+                            "—"
+                            if value is None or pd.isna(value)
+                            else f"{value:+.{digits}f}"
+                        )
+
+                    head = summarize_outcomes(
+                        outcomes_from_records(filtered.to_dict("records")),
+                        group_by="predictor_horizon",
+                    )
+                    head_rows = [
+                        {
+                            "Predictor": row["group"],
+                            "Obs": row["observations"],
+                            "Directional": row["directional_observations"],
+                            "Coverage": _fmt_pct(row["directional_coverage_pct"]),
+                            "Hit Rate": _fmt_pct(row["hit_rate"]),
+                            "Mean Excess": _fmt_pct(row["mean_excess_pct"]),
+                            "Strategy Excess": _fmt_pct(
+                                row["mean_strategy_excess_pct"]
+                            ),
+                            "Daily IC": _fmt_num(row["daily_ic"]),
+                            "IC": _fmt_num(row["ic"]),
+                        }
+                        for row in head
+                        if row["observations"] > 0
+                    ]
+                    st.dataframe(
+                        pd.DataFrame(head_rows),
+                        use_container_width=True,
+                        hide_index=True,
+                    )
+                    st.caption(
+                        "Coverage is the share of matured rows with a directional "
+                        "call; a neutral (no-call) row is never counted as a miss. "
+                        "Strategy Excess is direction × excess return, so it is "
+                        "comparable across models that call different amounts."
+                    )
+
+                    prob_rows = filtered[filtered["probability_up"].notna()]
+                    if not prob_rows.empty:
+                        prob_outcomes = outcomes_from_records(
+                            prob_rows.to_dict("records")
+                        )
+                        overall = probability_metrics(prob_outcomes)
+                        p_cols = st.columns(4)
+                        p_cols[0].metric(
+                            "Probabilistic rows", overall["observations"]
+                        )
+                        p_cols[1].metric(
+                            "Brier score",
+                            "—"
+                            if overall["brier"] is None
+                            else f"{overall['brier']:.4f}",
+                            help="Mean squared error of P(up) vs. the realized "
+                            "up/down outcome. 0.25 is a coin flip.",
+                        )
+                        p_cols[2].metric(
+                            "Mean P(up)",
+                            "—"
+                            if overall["mean_probability"] is None
+                            else f"{overall['mean_probability'] * 100:.1f}%",
+                        )
+                        p_cols[3].metric(
+                            "Realized up rate",
+                            "—"
+                            if overall["observed_up_rate"] is None
+                            else f"{overall['observed_up_rate']:.1f}%",
+                        )
+                        bins = [
+                            b
+                            for b in calibration_bins(prob_outcomes, n_bins=10)
+                            if b["n"] >= 5
+                        ]
+                        if bins:
+                            cal = pd.DataFrame(bins)
+                            cal["Predicted"] = cal["mean_predicted"] * 100
+                            plot = cal.melt(
+                                id_vars=["bucket", "n"],
+                                value_vars=["Predicted", "observed_up_rate"],
+                                var_name="Series",
+                                value_name="Percent",
+                            )
+                            plot["Series"] = plot["Series"].map(
+                                {
+                                    "Predicted": "Predicted P(up)",
+                                    "observed_up_rate": "Realized up rate",
+                                }
+                            )
+                            fig = px.line(
+                                plot,
+                                x="bucket",
+                                y="Percent",
+                                color="Series",
+                                markers=True,
+                                title="Calibration: predicted vs. realized up rate",
+                            )
+                            st.plotly_chart(fig, use_container_width=True)
+                            st.dataframe(
+                                cal[
+                                    [
+                                        "bucket",
+                                        "n",
+                                        "mean_predicted",
+                                        "observed_up_rate",
+                                        "brier",
+                                    ]
+                                ].rename(
+                                    columns={
+                                        "bucket": "P(up) bucket",
+                                        "n": "Obs",
+                                        "mean_predicted": "Mean predicted",
+                                        "observed_up_rate": "Realized up %",
+                                        "brier": "Brier",
+                                    }
+                                ),
+                                use_container_width=True,
+                                hide_index=True,
+                            )
+                        else:
+                            st.caption(
+                                "No probability bucket has 5 matured rows yet; "
+                                "calibration needs more history."
+                            )
+
+                    if not pending.empty:
+                        pending_by = (
+                            pending.groupby(
+                                ["predictor", "tier", "horizon_days"]
+                            )
+                            .size()
+                            .reset_index(name="Pending")
+                        )
+                        st.caption("Pending by predictor")
+                        st.dataframe(
+                            pending_by,
+                            use_container_width=True,
+                            hide_index=True,
+                        )
 
                 decile_df = view.dropna(subset=["composite", "return_pct"]).copy()
                 if len(decile_df) >= 10:

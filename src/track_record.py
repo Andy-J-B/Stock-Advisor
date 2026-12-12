@@ -31,6 +31,7 @@ import os
 import statistics
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
+from collections.abc import Mapping
 from typing import Any, Iterable, Sequence
 
 log = logging.getLogger(__name__)
@@ -1001,6 +1002,168 @@ def summarize(
         _stats(f"{horizon}d", [o for o in outcomes if o.horizon_days == horizon])
         for horizon in sorted({o.horizon_days for o in outcomes})
     ]
+
+
+def _as_date(value: Any) -> date | None:
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    text = str(value)[:10]
+    if text in ("", "None", "NaT", "nan"):
+        return None
+    try:
+        return date.fromisoformat(text)
+    except ValueError:
+        return None
+
+
+def _as_float(value: Any) -> float | None:
+    if value is None:
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return None if math.isnan(number) else number
+
+
+def _as_int(value: Any) -> int | None:
+    number = _as_float(value)
+    return None if number is None else int(number)
+
+
+def _as_bool(value: Any) -> bool | None:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return None if math.isnan(float(value)) else bool(value)
+    text = str(value).strip().lower()
+    if text in ("", "none", "nan", "nat"):
+        return None
+    return text in {"true", "1", "t", "yes"}
+
+
+def outcomes_from_records(records: Iterable[Mapping[str, Any]]) -> list[Outcome]:
+    """Build ``Outcome`` objects from dashboard/SQL rows.
+
+    The dashboard reads ``signal_outcomes`` as a DataFrame; the shared
+    analytics (``summarize``, calibration) live on ``Outcome``. This adapter
+    keeps one implementation of the statistics instead of duplicating it in
+    Streamlit, and it tolerates both the legacy shape (no predictor columns)
+    and the m005 shape.
+    """
+    out: list[Outcome] = []
+    for row in records:
+        run_date = _as_date(row.get("run_date"))
+        ticker = row.get("ticker")
+        if run_date is None or not ticker:
+            continue
+        horizon = _as_int(row.get("horizon_days"))
+        out.append(
+            Outcome(
+                run_date=run_date,
+                ticker=str(ticker),
+                horizon_days=horizon if horizon is not None else 1,
+                entry_date=_as_date(row.get("entry_date")),
+                exit_date=_as_date(row.get("exit_date")),
+                entry_price=_as_float(row.get("entry_price")),
+                exit_price=_as_float(row.get("exit_price")),
+                return_pct=_as_float(row.get("return_pct")),
+                benchmark_return_pct=_as_float(row.get("benchmark_return_pct")),
+                excess_return_pct=_as_float(row.get("excess_return_pct")),
+                max_adverse_excursion_pct=_as_float(
+                    row.get("max_adverse_excursion_pct")
+                ),
+                hit=_as_bool(row.get("hit")),
+                benchmark=str(row.get("benchmark") or BENCHMARK_US),
+                action=row.get("action"),
+                composite=_as_float(row.get("composite")) or 0.0,
+                status=str(row.get("status") or COMPLETE),
+                bars_elapsed=_as_int(row.get("bars_elapsed")) or 0,
+                predictor=str(row.get("predictor") or "composite"),
+                score=_as_float(row.get("score")),
+                probability_up=_as_float(row.get("probability_up")),
+                tier=str(row.get("tier") or "composite"),
+                model_id=row.get("model_id"),
+                snapshot_id=row.get("snapshot_id"),
+                direction=_as_int(row.get("direction")),
+            )
+        )
+    return out
+
+
+def probability_metrics(outcomes: Sequence[Outcome]) -> dict[str, Any]:
+    """Brier score and calibration summary for rows that carry P(up).
+
+    Only complete rows with a usable probability and forward return count.
+    ``brier`` is the mean squared error of the probability against the realized
+    up/down outcome; 0.25 is a coin flip, lower is better.
+    """
+    rows = [
+        o
+        for o in outcomes
+        if o.is_complete
+        and o.probability_up is not None
+        and o.return_pct is not None
+    ]
+    if not rows:
+        return {"observations": 0, "brier": None, "mean_probability": None,
+                "observed_up_rate": None, "base_rate_up": None}
+    probs = [float(o.probability_up) for o in rows]
+    realized = [1.0 if o.return_pct > 0 else 0.0 for o in rows]
+    return {
+        "observations": len(rows),
+        "brier": statistics.mean((p - y) ** 2 for p, y in zip(probs, realized)),
+        "mean_probability": statistics.mean(probs),
+        "observed_up_rate": statistics.mean(realized) * 100.0,
+        "base_rate_up": statistics.mean(realized) * 100.0,
+    }
+
+
+def calibration_bins(
+    outcomes: Sequence[Outcome], n_bins: int = 10
+) -> list[dict[str, Any]]:
+    """Reliability table: predicted P(up) bucket vs realized up rate."""
+    if n_bins < 1:
+        raise ValueError("n_bins must be >= 1")
+    rows = [
+        o
+        for o in outcomes
+        if o.is_complete
+        and o.probability_up is not None
+        and o.return_pct is not None
+    ]
+    if not rows:
+        return []
+    buckets: dict[int, list[Outcome]] = {}
+    for outcome in rows:
+        p = min(max(float(outcome.probability_up), 0.0), 1.0)
+        idx = min(int(p * n_bins), n_bins - 1)
+        buckets.setdefault(idx, []).append(outcome)
+
+    table: list[dict[str, Any]] = []
+    for idx in sorted(buckets):
+        group = buckets[idx]
+        lo, hi = idx / n_bins, (idx + 1) / n_bins
+        probs = [float(o.probability_up) for o in group]
+        realised = [1.0 if o.return_pct > 0 else 0.0 for o in group]
+        table.append(
+            {
+                "bucket": f"{lo:.0%}-{hi:.0%}",
+                "n": len(group),
+                "mean_predicted": statistics.mean(probs),
+                "observed_up_rate": statistics.mean(realised) * 100.0,
+                "brier": statistics.mean(
+                    (p - y) ** 2 for p, y in zip(probs, realised)
+                ),
+            }
+        )
+    return table
 
 
 def _mean_daily_ic(rows: Sequence[Outcome]) -> float | None:

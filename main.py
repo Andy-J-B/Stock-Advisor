@@ -2036,6 +2036,16 @@ def brief_cmd(
         "-e",
         help="Evaluate prior signals against stored prices and persist outcomes.",
     ),
+    ingest_predictions: str = typer.Option(
+        None,
+        "--ingest-predictions",
+        help="Import a quant-alg prediction snapshot before evaluating.",
+    ),
+    source: str = typer.Option(
+        "auto",
+        "--source",
+        help="Outcome storage: auto, supabase, or local.",
+    ),
     workers: int = typer.Option(
         5,
         "--workers",
@@ -2044,6 +2054,10 @@ def brief_cmd(
     ),
 ):
     """Score every holding/watchlist ticker with a conviction score [-100, +100]."""
+    source = source.lower()
+    if source not in ("auto", "supabase", "local"):
+        console.print("[red]--source must be auto, supabase, or local.[/red]")
+        raise typer.Exit(code=1)
     tickers_list = None
     if tickers:
         tickers_list = [t.strip().upper() for t in tickers.split(",") if t.strip()]
@@ -2206,12 +2220,36 @@ def brief_cmd(
                 "[yellow]Webhook notification failed or NOTIFY_WEBHOOK_URL not set.[/yellow]"
             )
 
+    # Optional imported predictions. Ingest is isolated from the composite path:
+    # a missing or invalid snapshot must never block the nightly brief.
+    ingested = None
+    if ingest_predictions:
+        with console.status("[bold cyan]Importing prediction snapshot...[/bold cyan]"):
+            try:
+                ingested = predictions.import_snapshot_with_meta(ingest_predictions)
+            except Exception as exc:  # noqa: BLE001
+                console.print(
+                    f"[yellow]Prediction ingest failed: {exc}. "
+                    "Continuing with the composite track record only.[/yellow]"
+                )
+        if ingested is not None:
+            window = (
+                f"{ingested.since}..{ingested.until}"
+                if ingested.since and ingested.until
+                else "no rows"
+            )
+            console.print(
+                f"[green]Imported {ingested.written} prediction rows[/green] "
+                f"[dim]({ingested.snapshot_id}, {window}, "
+                f"{len(ingested.predictors)} predictor(s)).[/dim]"
+            )
+
     # Outcome evaluation (track record). Runs after the new signals are stored
     # so prior recommendations get scored against the prices now available.
     if evaluate:
         with console.status("[bold cyan]Evaluating prior signals...[/bold cyan]"):
             outcomes = track_record.evaluate_and_store(
-                since=date.today() - timedelta(days=365)
+                since=date.today() - timedelta(days=365), source=source
             )
         if outcomes:
             console.print(
@@ -2219,6 +2257,29 @@ def brief_cmd(
             )
         else:
             console.print("[dim]Track record: no signals with enough price history yet.[/dim]")
+
+        if ingested is not None and ingested.written and ingested.since:
+            try:
+                signals = predictions.signals_from_db(
+                    since=ingested.since,
+                    until=ingested.until,
+                    predictors=ingested.predictors,
+                )
+                imported = track_record.evaluate_and_store(
+                    since=ingested.since,
+                    until=ingested.until,
+                    signals=signals,
+                    source=source,
+                )
+                console.print(
+                    f"[green]Prediction track record: {len(imported)} imported "
+                    "outcomes evaluated and stored.[/green]"
+                )
+            except Exception as exc:  # noqa: BLE001
+                console.print(
+                    f"[yellow]Imported-prediction evaluation failed: {exc}. "
+                    "The composite track record is unaffected.[/yellow]"
+                )
 
 
 # ---------------------------------------------------------------------------

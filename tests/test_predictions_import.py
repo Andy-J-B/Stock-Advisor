@@ -12,6 +12,7 @@ from src.database import ALL_MODELS, db, init_db
 from src.predictions import (
     SnapshotError,
     import_snapshot,
+    import_snapshot_with_meta,
     load_snapshot,
     signals_from_db,
     snapshot_signals,
@@ -147,6 +148,18 @@ def test_import_is_idempotent(tmp_path: Path):
         ("2026-01-02", "AAA", 1, "quant_alg.tree_direction"),
         ("2026-01-02", "AAA", 1, "quant_alg.ma_rule"),
     }
+
+
+def test_import_with_meta_reports_the_imported_window(tmp_path: Path):
+    root = _write_snapshot(tmp_path / "snap")
+
+    result = import_snapshot_with_meta(root)
+
+    assert result.written == 2
+    assert result.snapshot_id == "test-snapshot"
+    assert result.since == date(2026, 1, 2)
+    assert result.until == date(2026, 1, 2)
+    assert result.predictors == ["quant_alg.ma_rule", "quant_alg.tree_direction"]
 
 
 def test_import_filters_predictors_and_horizons(tmp_path: Path):

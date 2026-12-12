@@ -74,6 +74,17 @@ class Snapshot:
     rows: list[dict[str, Any]]
 
 
+@dataclass
+class ImportResult:
+    """What a snapshot import actually covered (for the nightly brief)."""
+
+    written: int
+    snapshot_id: str
+    since: date | None
+    until: date | None
+    predictors: list[str]
+
+
 def read_manifest(path: Path | str) -> dict[str, Any]:
     manifest_path = Path(path) / "manifest.json"
     if not manifest_path.exists():
@@ -226,7 +237,7 @@ def _filter_rows(
     return out
 
 
-def import_snapshot(
+def import_snapshot_with_meta(
     path: Path | str,
     *,
     predictors: Iterable[str] | None = None,
@@ -235,8 +246,8 @@ def import_snapshot(
     until: date | None = None,
     verify_content: bool = False,
     chunk_size: int = 2000,
-) -> int:
-    """Upsert a snapshot into the local ``prediction`` table. Returns row count.
+) -> ImportResult:
+    """Upsert a snapshot and report the window/predictors that were written.
 
     The key is ``(run_date, ticker, horizon_days, predictor)``, so reruns are
     idempotent.
@@ -251,9 +262,10 @@ def import_snapshot(
         since=since,
         until=until,
     )
+    snapshot_id = str(snap.manifest["snapshot_id"])
     if not rows:
-        log.warning("snapshot %s produced no rows after filtering", snap.manifest["snapshot_id"])
-        return 0
+        log.warning("snapshot %s produced no rows after filtering", snapshot_id)
+        return ImportResult(0, snapshot_id, None, None, [])
 
     init_db()
     written = 0
@@ -262,14 +274,46 @@ def import_snapshot(
             chunk = rows[start : start + chunk_size]
             Prediction.replace_many(chunk, fields=DB_FIELDS).execute()
             written += len(chunk)
-    log.info(
-        "imported %d prediction rows from %s (%d predictors, %d horizons)",
-        written,
-        snap.manifest["snapshot_id"],
-        len({r["predictor"] for r in rows}),
-        len({r["horizon_days"] for r in rows}),
+    run_dates = sorted(row["run_date"] for row in rows)
+    result = ImportResult(
+        written=written,
+        snapshot_id=snapshot_id,
+        since=date.fromisoformat(run_dates[0]),
+        until=date.fromisoformat(run_dates[-1]),
+        predictors=sorted({row["predictor"] for row in rows}),
     )
-    return written
+    log.info(
+        "imported %d prediction rows from %s (%d predictors, %d horizons, %s..%s)",
+        written,
+        snapshot_id,
+        len(result.predictors),
+        len({r["horizon_days"] for r in rows}),
+        result.since,
+        result.until,
+    )
+    return result
+
+
+def import_snapshot(
+    path: Path | str,
+    *,
+    predictors: Iterable[str] | None = None,
+    horizons: Iterable[int] | None = None,
+    since: date | None = None,
+    until: date | None = None,
+    verify_content: bool = False,
+    chunk_size: int = 2000,
+) -> int:
+    """Backwards-compatible wrapper returning the number of imported rows."""
+    return import_snapshot_with_meta(
+        path,
+        predictors=predictors,
+        horizons=horizons,
+        since=since,
+        until=until,
+        verify_content=verify_content,
+        chunk_size=chunk_size,
+    ).written
 
 
 def snapshot_signals(

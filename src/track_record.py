@@ -23,6 +23,7 @@ No lookahead: a signal dated *t* enters at the first close strictly after
 from __future__ import annotations
 
 import ast
+import bisect
 import json
 import logging
 import math
@@ -58,6 +59,16 @@ class Signal:
     ml_pred: float | None = None
     analyst: float | None = None
     run_id: int | None = None
+    # Multi-source dimension (m005). Composite signals keep the defaults.
+    predictor: str = "composite"
+    direction: int | None = None
+    probability_up: float | None = None
+    tier: str = "composite"
+    model_id: str | None = None
+    snapshot_id: str | None = None
+    # Imported predictions are already per-horizon; ``None`` means "all".
+    horizon_days: int | None = None
+    score: float | None = None
 
 
 @dataclass
@@ -100,6 +111,14 @@ class Outcome:
     fx_adjusted: bool = False
     status: str = COMPLETE
     bars_elapsed: int = 0
+    # Multi-source dimension (m005).
+    predictor: str = "composite"
+    score: float | None = None
+    probability_up: float | None = None
+    tier: str = "composite"
+    model_id: str | None = None
+    snapshot_id: str | None = None
+    direction: int | None = None
 
     @property
     def is_complete(self) -> bool:
@@ -129,6 +148,12 @@ class Outcome:
             "analyst": self.analyst,
             "status": self.status,
             "bars_elapsed": self.bars_elapsed,
+            "predictor": self.predictor,
+            "score": self.score,
+            "probability_up": self.probability_up,
+            "tier": self.tier,
+            "model_id": self.model_id,
+            "direction": self.direction,
         }
 
 
@@ -185,6 +210,20 @@ def _direction(action: str | None, composite: float) -> int:
     if text in ("trim", "reduce", "sell", "avoid"):
         return -1
     return 1 if composite >= 0 else -1
+
+
+def _signal_direction(signal: Signal) -> int:
+    """Explicit model direction wins; otherwise derive it from the composite.
+
+    An imported prediction may legitimately be ``0`` (no call). Composite
+    signals predate the column and always resolve to ``+1``/``-1`` exactly as
+    they did before, so their track record is unchanged.
+    """
+    if signal.direction is not None:
+        direction = int(signal.direction)
+        if direction in (-1, 0, 1):
+            return direction
+    return _direction(signal.action, signal.composite)
 
 
 def _merge_bars(*groups: Iterable[Bar]) -> list[Bar]:
@@ -616,11 +655,12 @@ def _fx_adjust(
     return (growth - 1.0) * 100.0, True
 
 
-def _outcome_key(outcome: Outcome) -> tuple[str, str, int, str]:
+def _outcome_key(outcome: Outcome) -> tuple[str, str, int, str, str]:
     return (
         outcome.run_date.isoformat(),
         outcome.ticker,
         outcome.horizon_days,
+        outcome.predictor,
         outcome.benchmark,
     )
 
@@ -671,6 +711,13 @@ def _pending_outcome(
         run_id=signal.run_id,
         status=PENDING,
         bars_elapsed=bars_elapsed,
+        predictor=signal.predictor,
+        score=signal.score,
+        probability_up=signal.probability_up,
+        tier=signal.tier,
+        model_id=signal.model_id,
+        snapshot_id=signal.snapshot_id,
+        direction=_signal_direction(signal),
     )
 
 
@@ -682,7 +729,7 @@ def evaluate_signals(
     benchmark_override: str | None = None,
     fx_bars: Sequence[Bar] | None = None,
     include_pending: bool = False,
-    known: dict[tuple[str, str, int, str], Outcome] | None = None,
+    known: dict[tuple[str, str, int, str, str], Outcome] | None = None,
 ) -> list[Outcome]:
     """Measure forward outcomes for every signal/horizon.
 
@@ -694,6 +741,13 @@ def evaluate_signals(
     """
     outcomes: list[Outcome] = []
     missing_benchmarks: set[str] = set()
+    bar_dates = {ticker: [b.date for b in bars] for ticker, bars in prices.items()}
+    bench_dates = {
+        ticker: [b.date for b in bars] for ticker, bars in benchmark_prices.items()
+    }
+    # Imported predictions repeat the same (ticker, run_date) across horizons and
+    # predictors; locate the entry bar once per pair.
+    entry_cache: dict[tuple[str, date], tuple[int | None, int]] = {}
     for signal in signals:
         bars = prices.get(signal.ticker) or []
         if not bars:
@@ -709,13 +763,34 @@ def evaluate_signals(
                 missing_benchmarks.add(benchmark)
             continue
 
-        entry_idx = _first_after(bars, signal.run_date)
-        entry = bars[entry_idx] if entry_idx is not None else None
-        elapsed = len(bars) - 1 - entry_idx if entry_idx is not None else 0
+        cache_key = (signal.ticker, signal.run_date)
+        if cache_key in entry_cache:
+            entry_idx, elapsed = entry_cache[cache_key]
+            entry = bars[entry_idx] if entry_idx is not None else None
+        else:
+            entry_idx = bisect.bisect_right(bar_dates[signal.ticker], signal.run_date)
+            if entry_idx >= len(bars):
+                entry_idx = None
+                entry = None
+                elapsed = 0
+            else:
+                entry = bars[entry_idx]
+                elapsed = len(bars) - 1 - entry_idx
+            entry_cache[cache_key] = (entry_idx, elapsed)
+        direction = _signal_direction(signal)
+        sig_horizons = (
+            [int(signal.horizon_days)] if signal.horizon_days else horizons
+        )
 
-        for horizon in horizons:
+        for horizon in sig_horizons:
             horizon = int(horizon)
-            key = (signal.run_date.isoformat(), signal.ticker, horizon, benchmark)
+            key = (
+                signal.run_date.isoformat(),
+                signal.ticker,
+                horizon,
+                signal.predictor,
+                benchmark,
+            )
             prior = known.get(key) if known else None
 
             if entry is None or elapsed < horizon:
@@ -755,8 +830,12 @@ def evaluate_signals(
                 # and the write.
                 continue
 
-            b_entry_idx = _on_or_after(bench_bars, entry.date)
-            b_exit_idx = _on_or_after(bench_bars, exit_bar.date)
+            b_entry_idx = bisect.bisect_left(bench_dates[benchmark], entry.date)
+            b_exit_idx = bisect.bisect_left(bench_dates[benchmark], exit_bar.date)
+            if b_entry_idx >= len(bench_bars):
+                b_entry_idx = None
+            if b_exit_idx >= len(bench_bars):
+                b_exit_idx = None
             if b_entry_idx is None or b_exit_idx is None:
                 log.warning(
                     "Benchmark %s has no bars covering %s–%s — skipped.",
@@ -790,7 +869,7 @@ def evaluate_signals(
             min_low = min(lows) if lows else entry.close
             mae = (min_low / entry.close - 1.0) * 100.0
             excess = raw_return - bench_return
-            hit = _direction(signal.action, signal.composite) * excess > 0
+            hit = None if direction == 0 else direction * excess > 0
 
             outcomes.append(
                 Outcome(
@@ -817,6 +896,13 @@ def evaluate_signals(
                     fx_adjusted=fx_adjusted,
                     status=COMPLETE,
                     bars_elapsed=horizon,
+                    predictor=signal.predictor,
+                    score=signal.score,
+                    probability_up=signal.probability_up,
+                    tier=signal.tier,
+                    model_id=signal.model_id,
+                    snapshot_id=signal.snapshot_id,
+                    direction=direction,
                 )
             )
     return outcomes
@@ -858,12 +944,17 @@ def spearman(xs: Sequence[float], ys: Sequence[float]) -> float | None:
     return cov / (dx * dy)
 
 
+def _score_of(outcome: Outcome) -> float:
+    """Generic signal score for IC/deciles (``composite`` is the default)."""
+    return float(outcome.score) if outcome.score is not None else outcome.composite
+
+
 def _decile_spread(outcomes: Sequence[Outcome]) -> float | None:
     """Mean forward return of the top score decile minus the bottom decile."""
     rows = [o for o in outcomes if o.is_complete and o.return_pct is not None]
     if len(rows) < 2:
         return None
-    ordered = sorted(rows, key=lambda o: o.composite)
+    ordered = sorted(rows, key=_score_of)
     bucket = max(1, len(ordered) // 10)
     bottom = ordered[:bucket]
     top = ordered[-bucket:]
@@ -892,6 +983,12 @@ def summarize(
                 key = outcome.ticker
             elif group_by == "benchmark":
                 key = outcome.benchmark
+            elif group_by == "predictor":
+                key = outcome.predictor
+            elif group_by == "predictor_horizon":
+                key = f"{outcome.predictor} {outcome.horizon_days}d"
+            elif group_by == "tier":
+                key = outcome.tier
             else:
                 key = "all"
             groups.setdefault(str(key), []).append(outcome)
@@ -906,6 +1003,29 @@ def summarize(
     ]
 
 
+def _mean_daily_ic(rows: Sequence[Outcome]) -> float | None:
+    """Average cross-sectional Spearman IC across signal dates.
+
+    Pooled IC mixes time-series and cross-sectional variation and is distorted
+    when predictors disagree on how often they call (many ``score == 0`` rows).
+    The daily mean is the fair head-to-head statistic.
+    """
+    by_day: dict[date, list[Outcome]] = {}
+    for outcome in rows:
+        by_day.setdefault(outcome.run_date, []).append(outcome)
+    ics: list[float] = []
+    for day_rows in by_day.values():
+        if len(day_rows) < 5:
+            continue
+        scores = [_score_of(o) for o in day_rows]
+        if len(set(scores)) < 2:
+            continue
+        ic = spearman(scores, [o.return_pct for o in day_rows])
+        if ic is not None:
+            ics.append(ic)
+    return statistics.mean(ics) if ics else None
+
+
 def _stats(label: str, outcomes: Sequence[Outcome]) -> dict[str, Any]:
     rows = [o for o in outcomes if o.is_complete and o.return_pct is not None]
     n = len(rows)
@@ -913,13 +1033,18 @@ def _stats(label: str, outcomes: Sequence[Outcome]) -> dict[str, Any]:
         return {
             "group": label,
             "observations": 0,
+            "directional_observations": 0,
+            "flat_observations": 0,
+            "directional_coverage_pct": None,
             "hit_rate": None,
             "mean_return_pct": None,
             "median_return_pct": None,
             "mean_excess_pct": None,
             "median_excess_pct": None,
+            "mean_strategy_excess_pct": None,
             "mean_mae_pct": None,
             "ic": None,
+            "daily_ic": None,
             "decile_spread_pct": None,
             "best": None,
             "worst": None,
@@ -929,24 +1054,37 @@ def _stats(label: str, outcomes: Sequence[Outcome]) -> dict[str, Any]:
     returns = [o.return_pct for o in rows]
     excess = [o.excess_return_pct for o in rows]
     maes = [o.max_adverse_excursion_pct for o in rows]
-    hits = [1.0 if o.hit else 0.0 for o in rows]
+    # ``hit is None`` means either a no-call (direction 0) or a legacy row with
+    # no evaluable direction. Neither may be counted as a miss.
+    directional = [o for o in rows if o.hit is not None]
+    hits = [1.0 if o.hit else 0.0 for o in directional]
+    directions = [
+        o.direction if o.direction is not None else _direction(o.action, o.composite)
+        for o in rows
+    ]
+    strategy_returns = [d * e for d, e in zip(directions, excess)]
     best = max(rows, key=lambda o: o.excess_return_pct)
     worst = min(rows, key=lambda o: o.excess_return_pct)
 
     return {
         "group": label,
         "observations": n,
-        "hit_rate": statistics.mean(hits) * 100.0,
+        "directional_observations": len(directional),
+        "flat_observations": n - len(directional),
+        "directional_coverage_pct": (len(directional) / n * 100.0) if n else None,
+        "hit_rate": statistics.mean(hits) * 100.0 if hits else None,
         "mean_return_pct": statistics.mean(returns),
         "median_return_pct": statistics.median(returns),
         "mean_excess_pct": statistics.mean(excess),
         "median_excess_pct": statistics.median(excess),
+        "mean_strategy_excess_pct": statistics.mean(strategy_returns),
         "mean_mae_pct": statistics.mean(maes),
-        "ic": spearman([o.composite for o in rows], returns),
+        "ic": spearman([_score_of(o) for o in rows], returns),
+        "daily_ic": _mean_daily_ic(rows),
         "decile_spread_pct": _decile_spread(rows),
         "best": best,
         "worst": worst,
-        "sample_warning": n < MIN_OBSERVATIONS,
+        "sample_warning": len(directional) < MIN_OBSERVATIONS,
     }
 
 
@@ -989,43 +1127,42 @@ def model_ic(
 
 
 def persist_outcomes_local(outcomes: Sequence[Outcome]) -> int:
-    """Upsert outcomes into the local SQLite ``signal_outcome`` table."""
-    from src.database import Recommendation, SignalOutcome, init_db
+    """Upsert outcomes into the local SQLite ``signal_outcome`` table.
 
+    Rows are written in batches (the backfill is hundreds of thousands of rows),
+    with a per-row fallback so one bad value cannot drop the whole run.
+    """
+    from src.database import Recommendation, SignalOutcome, db, init_db
+
+    if not outcomes:
+        return 0
     init_db()
+    payloads = [outcome.to_payload() for outcome in outcomes]
+    fields = list(payloads[0])
     written = 0
-    for outcome in outcomes:
-        payload = outcome.to_payload()
+    for start in range(0, len(payloads), 1000):
+        chunk = payloads[start : start + 1000]
         try:
-            SignalOutcome.replace(
-                run_date=payload["run_date"],
-                ticker=payload["ticker"],
-                action=payload["action"],
-                composite=payload["composite"],
-                horizon_days=payload["horizon_days"],
-                entry_date=payload["entry_date"],
-                exit_date=payload["exit_date"],
-                entry_price=payload["entry_price"],
-                exit_price=payload["exit_price"],
-                return_pct=payload["return_pct"],
-                benchmark_return_pct=payload["benchmark_return_pct"],
-                excess_return_pct=payload["excess_return_pct"],
-                max_adverse_excursion_pct=payload["max_adverse_excursion_pct"],
-                hit=payload["hit"],
-                benchmark=payload["benchmark"],
-                sentiment=payload["sentiment"],
-                technical=payload["technical"],
-                ml_pred=payload["ml_pred"],
-                analyst=payload["analyst"],
-                status=payload["status"],
-                bars_elapsed=payload["bars_elapsed"],
-            ).execute()
-            written += 1
+            with db.atomic():
+                SignalOutcome.replace_many(chunk, fields=fields).execute()
+                written += len(chunk)
         except Exception as exc:
-            log.warning("Could not persist outcome for %s: %s", outcome.ticker, exc)
-            continue
+            log.warning("Batch insert failed (%s); retrying row by row", exc)
+            for payload in chunk:
+                try:
+                    SignalOutcome.replace(**payload).execute()
+                    written += 1
+                except Exception as row_exc:
+                    log.warning(
+                        "Could not persist outcome for %s: %s",
+                        payload.get("ticker"),
+                        row_exc,
+                    )
 
-        if not outcome.is_complete:
+    # Mirror the composite outcome onto its recommendation row (best effort).
+    # Imported model rows must never overwrite the composite JSON fields.
+    for outcome in outcomes:
+        if not outcome.is_complete or outcome.predictor != "composite":
             continue
         field = {1: "outcome_1d", 7: "outcome_7d", 30: "outcome_30d"}.get(
             outcome.horizon_days
@@ -1033,7 +1170,7 @@ def persist_outcomes_local(outcomes: Sequence[Outcome]) -> int:
         if field:
             try:
                 Recommendation.update(
-                    {field: json.dumps(payload)}
+                    {field: json.dumps(outcome.to_payload())}
                 ).where(
                     (Recommendation.ticker == outcome.ticker)
                     & (Recommendation.run_date == outcome.run_date.isoformat())
@@ -1049,7 +1186,7 @@ def persist_outcomes_supabase(outcomes: Sequence[Outcome]) -> int:
     written = _rest_upsert(
         "signal_outcomes",
         payloads,
-        on_conflict="run_date,ticker,horizon_days,benchmark",
+        on_conflict="run_date,ticker,horizon_days,predictor,benchmark",
     )
     if not written:
         return 0
@@ -1067,6 +1204,8 @@ def persist_outcomes_supabase(outcomes: Sequence[Outcome]) -> int:
     updates: dict[tuple[int, str], dict[str, Any]] = {}
     for outcome in outcomes:
         if not outcome.is_complete:
+            continue
+        if outcome.predictor != "composite":
             continue
         field = field_for.get(outcome.horizon_days)
         if field is None or outcome.run_id is None:
@@ -1116,7 +1255,7 @@ def _load_fx_bars(start: date, end: date, source: str, allow_live: bool) -> list
     return bars
 
 
-def _remember(known: dict[tuple[str, str, int, str], Outcome], outcome: Outcome) -> None:
+def _remember(known: dict[tuple[str, str, int, str, str], Outcome], outcome: Outcome) -> None:
     key = _outcome_key(outcome)
     prior = known.get(key)
     # A complete row always wins over a pending one for the same key.
@@ -1131,10 +1270,10 @@ def _load_known_outcomes(
     source: str,
     horizons: Sequence[int] | None = None,
     benchmark: str | None = None,
-) -> dict[tuple[str, str, int, str], Outcome]:
+) -> dict[tuple[str, str, int, str, str], Outcome]:
     """Load previously stored outcomes so mature rows can be skipped."""
     allowed = {int(h) for h in horizons} if horizons else None
-    known: dict[tuple[str, str, int, str], Outcome] = {}
+    known: dict[tuple[str, str, int, str, str], Outcome] = {}
 
     def remember(outcome: Outcome) -> None:
         if allowed is not None and outcome.horizon_days not in allowed:
@@ -1160,8 +1299,15 @@ def evaluate_and_store(
     source: str = "auto",
     allow_live: bool = True,
     persist: bool = True,
+    signals: Sequence[Signal] | None = None,
+    predictors: Sequence[str] | None = None,
+    until: date | None = None,
 ) -> list[Outcome]:
     """Load signals, evaluate them against stored prices, and persist.
+
+    ``signals`` lets a caller supply imported snapshot predictions instead of
+    loading the composite recommendations. ``predictors`` filters the resulting
+    signal set (e.g. ``["quant_alg.tree_direction"]``).
 
     Already-matured outcomes whose entry/exit bars are unchanged are skipped:
     they are neither recomputed nor re-written.  Horizons still waiting for
@@ -1172,10 +1318,24 @@ def evaluate_and_store(
     if since is None:
         since = date.today() - timedelta(days=365)
 
-    signals = load_signals(since, ticker=ticker, source=source)
+    if signals is None:
+        signals = load_signals(since, ticker=ticker, source=source)
+    if until is not None:
+        signals = [s for s in signals if s.run_date <= until]
+    if predictors:
+        allowed = {str(p) for p in predictors}
+        signals = [s for s in signals if s.predictor in allowed]
     if not signals:
         log.info("No signals found since %s — nothing to evaluate.", since)
         return []
+
+    # Imported predictions declare their own horizon; make sure the known-outcome
+    # preload covers it even if the caller asked for a narrower list.
+    horizon_set = {int(h) for h in horizons}
+    horizon_set.update(
+        int(s.horizon_days) for s in signals if s.horizon_days is not None
+    )
+    horizons = sorted(horizon_set)
 
     tickers = {s.ticker for s in signals}
     benchmarks = {benchmark or default_benchmark_for(t) for t in tickers}
@@ -1216,11 +1376,13 @@ def evaluate_and_store(
     # that were newly evaluated (or whose exit bar changed).  Restrict to the
     # signals actually in this run so stored rows for other tickers cannot leak
     # into a filtered report.
-    signal_keys = {(s.run_date.isoformat(), s.ticker) for s in signals}
+    signal_keys = {
+        (s.run_date.isoformat(), s.ticker, s.predictor) for s in signals
+    }
     complete = {
         key: row
         for key, row in known.items()
-        if row.is_complete and (key[0], key[1]) in signal_keys
+        if row.is_complete and (key[0], key[1], key[3]) in signal_keys
     }
     pending = 0
     for outcome in fresh:
@@ -1230,7 +1392,11 @@ def evaluate_and_store(
             pending += 1
 
     if persist and fresh:
-        written = persist_outcomes(fresh)
+        written = persist_outcomes(
+            fresh,
+            local=source in ("auto", "local"),
+            supabase=source in ("auto", "supabase"),
+        )
         log.info(
             "Persisted %d new/updated outcome rows (%d pending).", written, pending
         )
@@ -1280,6 +1446,14 @@ def _outcome_from_row(row: dict[str, Any]) -> Outcome | None:
             analyst=_num(row.get("analyst")),
             status=status,
             bars_elapsed=bars_elapsed,
+            predictor=str(row.get("predictor") or "composite"),
+            score=_num(row.get("score")),
+            probability_up=_num(row.get("probability_up")),
+            tier=str(row.get("tier") or "composite"),
+            model_id=row.get("model_id"),
+            direction=(
+                int(row["direction"]) if row.get("direction") is not None else None
+            ),
         )
     except (TypeError, ValueError):
         return None
@@ -1297,7 +1471,8 @@ def fetch_outcomes_supabase(
             "run_date,ticker,action,composite,horizon_days,entry_date,exit_date,"
             "entry_price,exit_price,return_pct,benchmark_return_pct,"
             "excess_return_pct,max_adverse_excursion_pct,hit,benchmark,"
-            "sentiment,technical,ml_pred,analyst,status,bars_elapsed"
+            "sentiment,technical,ml_pred,analyst,status,bars_elapsed,"
+            "predictor,score,probability_up,tier,model_id,direction"
         ),
         "run_date": f"gte.{since.isoformat()}",
         "order": "run_date.asc",
@@ -1350,6 +1525,12 @@ def fetch_outcomes_local(
                 "analyst": row.analyst,
                 "status": row.status,
                 "bars_elapsed": row.bars_elapsed,
+                "predictor": row.predictor,
+                "score": row.score,
+                "probability_up": row.probability_up,
+                "tier": row.tier,
+                "model_id": row.model_id,
+                "direction": row.direction,
             }
         )
         if outcome is not None:

@@ -2351,6 +2351,11 @@ def track_record_cmd(
         "--since",
         help="ISO start date for signals (default: 365 days ago).",
     ),
+    until: str = typer.Option(
+        None,
+        "--until",
+        help="ISO end date for imported predictions (inclusive).",
+    ),
     horizon: str = typer.Option(
         "1,7,30",
         "--horizon",
@@ -2361,7 +2366,21 @@ def track_record_cmd(
         None,
         "--group",
         "-g",
-        help="Group results by: action, horizon, ticker or benchmark.",
+        help="Group results by: action, horizon, ticker, benchmark, predictor or tier.",
+    ),
+    predictor: str = typer.Option(
+        None,
+        "--predictor",
+        "-p",
+        help=(
+            "Evaluate imported predictions (comma-separated predictor IDs) instead "
+            "of the composite recommendations."
+        ),
+    ),
+    compare: bool = typer.Option(
+        False,
+        "--compare",
+        help="Evaluate every imported predictor and group the report by predictor.",
     ),
     ticker: str = typer.Option(
         None,
@@ -2411,6 +2430,14 @@ def track_record_cmd(
             raise typer.Exit(code=1)
     else:
         since_date = date.today() - timedelta(days=365)
+    if until:
+        try:
+            until_date = date.fromisoformat(until)
+        except ValueError:
+            console.print(f"[red]Invalid --until date: {until}[/red]")
+            raise typer.Exit(code=1)
+    else:
+        until_date = None
 
     try:
         horizons = [int(x.strip()) for x in horizon.split(",") if x.strip()]
@@ -2427,25 +2454,67 @@ def track_record_cmd(
         raise typer.Exit(code=1)
 
     if evaluate:
+        imported = predictor or compare
+        pred_ids = (
+            [p.strip() for p in predictor.split(",") if p.strip()]
+            if predictor
+            else None
+        )
         with console.status("[bold cyan]Evaluating signals...[/bold cyan]"):
-            outcomes = track_record.evaluate_and_store(
-                since=since_date,
-                ticker=ticker,
-                horizons=horizons,
-                benchmark=benchmark,
-                source=source,
-                allow_live=allow_live,
-                persist=persist,
-            )
+            if imported:
+                signals = predictions.signals_from_db(
+                    since=since_date, until=until_date, ticker=ticker, predictors=pred_ids
+                )
+                outcomes = track_record.evaluate_and_store(
+                    since=since_date,
+                    until=until_date,
+                    ticker=ticker,
+                    horizons=horizons,
+                    benchmark=benchmark,
+                    source=source,
+                    allow_live=allow_live,
+                    persist=persist,
+                    signals=signals,
+                    predictors=pred_ids,
+                )
+            else:
+                outcomes = track_record.evaluate_and_store(
+                    since=since_date,
+                    until=until_date,
+                    ticker=ticker,
+                    horizons=horizons,
+                    benchmark=benchmark,
+                    source=source,
+                    allow_live=allow_live,
+                    persist=persist,
+                )
     else:
         outcomes = track_record.fetch_outcomes(
             since=since_date, ticker=ticker, source=source
         )
+    if compare and not group:
+        group = "predictor_horizon"
 
     pending = [o for o in outcomes if not o.is_complete]
     outcomes = [o for o in outcomes if o.is_complete]
 
     if not outcomes:
+        if as_json:
+            typer.echo(
+                json.dumps(
+                    {
+                        "since": since_date.isoformat(),
+                        "horizons": horizons,
+                        "group": group,
+                        "observations": 0,
+                        "pending": len(pending),
+                        "summaries": [],
+                        "model_ic": [],
+                    },
+                    indent=2,
+                )
+            )
+            return
         if pending:
             console.print(
                 f"[yellow]No horizons have matured yet; {len(pending)} are in "
@@ -2459,7 +2528,7 @@ def track_record_cmd(
             )
         return
 
-    if pending:
+    if pending and not as_json:
         console.print(
             f"[dim]{len(pending)} horizon(s) still in progress (stored as "
             "pending; see the dashboard for day X/Y).[/dim]"
@@ -2478,6 +2547,7 @@ def track_record_cmd(
             "horizons": horizons,
             "group": group,
             "observations": len(outcomes),
+            "pending": len(pending),
             "summaries": [
                 {
                     k: v
@@ -2501,15 +2571,18 @@ def track_record_cmd(
     table.add_column("Avg Ret", justify="right")
     table.add_column("Med Ret", justify="right")
     table.add_column("Avg Exc", justify="right")
+    table.add_column("Dir Exc", justify="right")
     table.add_column("Med Exc", justify="right")
     table.add_column("MAE", justify="right")
     table.add_column("IC", justify="right")
+    table.add_column("IC/day", justify="right")
     table.add_column("D1-D10", justify="right")
     table.add_column("N?", justify="center")
 
     for s in summaries:
         hit = "—" if s["hit_rate"] is None else f"{s['hit_rate']:.1f}%"
         ic = "—" if s["ic"] is None else f"{s['ic']:+.3f}"
+        daily_ic = "—" if s["daily_ic"] is None else f"{s['daily_ic']:+.3f}"
         decile = _fmt_pct(s["decile_spread_pct"])
         sample = "[yellow]LOW[/yellow]" if s["sample_warning"] else "[green]OK[/green]"
         table.add_row(
@@ -2519,9 +2592,11 @@ def track_record_cmd(
             _fmt_pct(s["mean_return_pct"]),
             _fmt_pct(s["median_return_pct"]),
             _fmt_pct(s["mean_excess_pct"]),
+            _fmt_pct(s["mean_strategy_excess_pct"]),
             _fmt_pct(s["median_excess_pct"]),
             _fmt_pct(s["mean_mae_pct"]),
             ic,
+            daily_ic,
             decile,
             sample,
         )

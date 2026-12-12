@@ -963,9 +963,19 @@ with tabs[10]:
                 "Predictors", predictors, default=predictors, key="tr_p"
             )
             tiers = sorted(str(t) for t in outcomes_df["tier"].dropna().unique())
+            # Stale rows are still imported and scored, but they are not an
+            # actionable snapshot: hide them by default and say so.
+            default_tiers = [t for t in tiers if t != "stale"] or tiers
             selected_t = tr_filters[4].multiselect(
-                "Tiers", tiers, default=tiers, key="tr_t"
+                "Tiers", tiers, default=default_tiers, key="tr_t"
             )
+            stale_count = int((outcomes_df["tier"].astype(str) == "stale").sum())
+            if stale_count and "stale" not in selected_t:
+                st.caption(
+                    f"{stale_count} stale prediction rows are hidden (their bar "
+                    "lagged the expected session). Select the stale tier to "
+                    "inspect them."
+                )
             filtered = outcomes_df[
                 outcomes_df["horizon_days"].isin(selected_h)
                 & outcomes_df["action"].astype(str).isin(selected_a)

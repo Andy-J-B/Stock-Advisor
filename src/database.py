@@ -321,6 +321,12 @@ class SignalOutcome(BaseModel):
 
     Mirrors the Supabase ``signal_outcomes`` table so the track record can be
     evaluated locally (and reconciled) without a network round-trip.
+
+    ``predictor`` makes the outcome table multi-source: the composite score and
+    every imported model prediction are evaluated independently. Existing rows
+    migrate as ``composite``. ``score`` is the generic signal score used for IC
+    (``composite`` is kept for backward compatibility); ``tier`` records
+    ``composite`` / ``validated`` / ``research`` / ``stale``.
     """
 
     run_date = TextField()
@@ -346,11 +352,48 @@ class SignalOutcome(BaseModel):
     # "7d in progress, day 3/7" view in the dashboard.
     status = CharField(max_length=12, default="complete")
     bars_elapsed = IntegerField(default=0)
+    # Multi-source dimension (m005).
+    predictor = CharField(max_length=64, default="composite")
+    score = FloatField(null=True)
+    probability_up = FloatField(null=True)
+    tier = CharField(max_length=16, default="composite")
+    model_id = CharField(max_length=128, null=True)
     created_at = TextField(default=utc_now_iso)
 
     class Meta:
         table_name = "signal_outcome"
-        indexes = ((("run_date", "ticker", "horizon_days", "benchmark"), True),)
+        indexes = (
+            (("run_date", "ticker", "horizon_days", "predictor", "benchmark"), True),
+        )
+
+
+class Prediction(BaseModel):
+    """One imported prediction, before its forward outcome is known.
+
+    This is the local mirror of the quant-alg prediction snapshot. It is the
+    durable record of *what was predicted*, so the track record can evaluate
+    ``direction == 0`` as a no-call and can recompute an outcome if a price bar
+    is corrected later.
+    """
+
+    run_date = TextField()
+    ticker = CharField(max_length=32)
+    horizon_days = IntegerField()
+    predictor = CharField(max_length=64)
+    direction = IntegerField(default=0)
+    probability_up = FloatField(null=True)
+    confidence = FloatField(null=True)
+    score = FloatField(null=True)
+    validated_edge = BooleanField(default=False)
+    tier = CharField(max_length=16, default="research")
+    model_id = CharField(max_length=128, null=True)
+    feature_fingerprint = CharField(max_length=64, null=True)
+    snapshot_id = CharField(max_length=128, null=True)
+    created_at = TextField(default=utc_now_iso)
+
+    class Meta:
+        table_name = "prediction"
+        indexes = ((("run_date", "ticker", "horizon_days", "predictor"), True),)
 
 
 ALL_MODELS = [
@@ -370,6 +413,7 @@ ALL_MODELS = [
     PositionSnapshot,
     Recommendation,
     SignalOutcome,
+    Prediction,
 ]
 
 

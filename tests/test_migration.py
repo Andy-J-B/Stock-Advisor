@@ -129,7 +129,7 @@ def file_db(tmp_path, monkeypatch):
 def test_fresh_database_is_at_latest_version(file_db):
     init_db(skip_migration=True)
     version = db.execute_sql("SELECT MAX(version) FROM schema_version").fetchone()[0]
-    assert version == 4
+    assert version == 5
     assert Account.table_exists()
     assert Lot.table_exists()
     assert db.execute_sql(
@@ -143,7 +143,7 @@ def test_migration_is_idempotent(file_db):
     versions = [
         row[0] for row in db.execute_sql("SELECT version FROM schema_version ORDER BY version")
     ]
-    assert versions == [1, 2, 3, 4]
+    assert versions == [1, 2, 3, 4, 5]
     assert Account.select().count() == 0
 
 
@@ -154,7 +154,7 @@ def test_v1_to_v2_backfill_reconciles(file_db):
 
     init_db(skip_migration=True)
 
-    assert db.execute_sql("SELECT MAX(version) FROM schema_version").fetchone()[0] == 4
+    assert db.execute_sql("SELECT MAX(version) FROM schema_version").fetchone()[0] == 5
     accounts = {a.name: a for a in Account.select()}
     assert set(accounts) == {"CAD", "USD"}
     # Legacy account names override the stale currency column.
@@ -257,3 +257,72 @@ def test_legacy_lot_is_reused_when_it_reconciles(file_db):
     assert lot.is_estimated is False
     assert lot.acquired_date == "2025-06-01"
     assert lot.source == "migration"
+
+
+def _index_columns(name: str) -> list[str]:
+    return [row[2] for row in db.execute_sql(f'PRAGMA index_info("{name}")').fetchall()]
+
+
+def test_m005_adds_predictor_dimension_and_prediction_table(file_db):
+    from src.database import Prediction
+
+    init_db(skip_migration=True)
+
+    columns = {
+        row[1] for row in db.execute_sql("PRAGMA table_info('signal_outcome')").fetchall()
+    }
+    assert {"predictor", "score", "probability_up", "tier", "model_id"} <= columns
+    assert Prediction.table_exists()
+
+    unique = [
+        row[1]
+        for row in db.execute_sql("PRAGMA index_list('signal_outcome')").fetchall()
+        if row[2] == 1
+    ]
+    assert any(
+        _index_columns(name)
+        == ["run_date", "ticker", "horizon_days", "predictor", "benchmark"]
+        for name in unique
+    )
+
+
+def test_m005_upgrades_old_signal_outcome_key(file_db):
+    from src.database import Prediction
+    from src.migrations import m005_predictor_dimension as m005
+
+    db.execute_sql(
+        """
+        CREATE TABLE signal_outcome (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            run_date TEXT NOT NULL,
+            ticker TEXT NOT NULL,
+            horizon_days INTEGER NOT NULL,
+            benchmark TEXT NOT NULL
+        )
+        """
+    )
+    db.execute_sql(
+        "CREATE UNIQUE INDEX idx_signal_outcome_unique"
+        " ON signal_outcome (run_date, ticker, horizon_days, benchmark)"
+    )
+
+    m005.up(db)
+
+    columns = {
+        row[1] for row in db.execute_sql("PRAGMA table_info('signal_outcome')").fetchall()
+    }
+    assert {"predictor", "score", "probability_up", "tier", "model_id"} <= columns
+    assert Prediction.table_exists()
+
+    unique = [
+        row[1]
+        for row in db.execute_sql("PRAGMA index_list('signal_outcome')").fetchall()
+        if row[2] == 1
+    ]
+    # The old four-column key is gone; the five-column key exists.
+    assert "idx_signal_outcome_unique" not in unique
+    assert any(
+        _index_columns(name)
+        == ["run_date", "ticker", "horizon_days", "predictor", "benchmark"]
+        for name in unique
+    )

@@ -14,6 +14,7 @@ from src.migrations import (
     m002_backfill,
     m003_signal_outcomes,
     m004_outcome_pending_state,
+    m005_predictor_dimension,
 )
 
 MIGRATIONS: list = [
@@ -21,4 +22,5 @@ MIGRATIONS: list = [
     m002_backfill,
     m003_signal_outcomes,
     m004_outcome_pending_state,
+    m005_predictor_dimension,
 ]

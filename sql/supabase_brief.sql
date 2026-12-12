@@ -600,12 +600,27 @@ create table if not exists signal_outcomes (
     analyst                     numeric,
     status                      text not null default 'complete',
     bars_elapsed                int not null default 0,
+    predictor                   text not null default 'composite',
+    score                       numeric,
+    probability_up              numeric,
+    tier                        text not null default 'composite',
+    model_id                    text,
     created_at                  timestamptz default now(),
-    unique (run_date, ticker, horizon_days, benchmark)
+    unique (run_date, ticker, horizon_days, predictor, benchmark)
 );
 -- Pending-state columns for existing deployments that ran the older schema.
 alter table signal_outcomes add column if not exists status text not null default 'complete';
 alter table signal_outcomes add column if not exists bars_elapsed int not null default 0;
+-- m005: multi-predictor dimension. Existing rows become 'composite'.
+alter table signal_outcomes add column if not exists predictor text not null default 'composite';
+alter table signal_outcomes add column if not exists score numeric;
+alter table signal_outcomes add column if not exists probability_up numeric;
+alter table signal_outcomes add column if not exists tier text not null default 'composite';
+alter table signal_outcomes add column if not exists model_id text;
+alter table signal_outcomes
+    drop constraint if exists signal_outcomes_run_date_ticker_horizon_days_benchmark_key;
+create unique index if not exists idx_signal_outcomes_predictor_unique
+    on signal_outcomes (run_date, ticker, horizon_days, predictor, benchmark);
 create index if not exists idx_signal_outcomes_ticker_date
     on signal_outcomes (ticker, run_date);
 create index if not exists idx_signal_outcomes_status
@@ -623,4 +638,39 @@ create policy "allow write" on signal_outcomes
 create policy "allow update" on signal_outcomes
     for update using (true) with check (true);
 create policy "allow delete" on signal_outcomes
+    for delete using (true);
+
+-- m005: imported predictions (source of truth for what was predicted, before
+-- the forward outcome exists). Keyed by source + horizon, not benchmark.
+create table if not exists predictions (
+    id                  bigserial primary key,
+    run_date            date not null,
+    ticker              text not null,
+    horizon_days        int not null,
+    predictor           text not null,
+    direction           int not null default 0,
+    probability_up      numeric,
+    confidence          numeric,
+    score               numeric,
+    validated_edge      boolean not null default false,
+    tier                text not null default 'research',
+    model_id            text,
+    feature_fingerprint text,
+    snapshot_id         text,
+    created_at          timestamptz default now(),
+    unique (run_date, ticker, horizon_days, predictor)
+);
+create index if not exists idx_predictions_ticker_date
+    on predictions (ticker, run_date);
+create index if not exists idx_predictions_predictor
+    on predictions (predictor);
+
+alter table predictions enable row level security;
+
+create policy "allow read" on predictions for select using (true);
+create policy "allow write" on predictions
+    for insert with check (true);
+create policy "allow update" on predictions
+    for update using (true) with check (true);
+create policy "allow delete" on predictions
     for delete using (true);

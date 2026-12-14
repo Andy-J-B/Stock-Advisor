@@ -105,7 +105,7 @@ jobs:
         run: pip install -r requirements.txt
 
       - name: Run market-leaders stock status
-        run: python main.py stock-status --us 15 --ca 5 --persist
+        run: python main.py stock-status --us 30 --ca 5 --persist
         env:
           DATABASE_URL: ${{ secrets.SUPABASE_DB_URL }}
           DATABASE_REST_URL: ${{ secrets.SUPABASE_REST_URL }}

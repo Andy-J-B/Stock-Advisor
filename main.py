@@ -2819,6 +2819,11 @@ def send_newsletter(
         "-p",
         help="Force writing the HTML preview to data/ even when SMTP is configured.",
     ),
+    plan: bool = typer.Option(
+        True,
+        "--plan/--no-plan",
+        help="Include the AI investment plan (uses Gemini; falls back to rules).",
+    ),
 ):
     """Build and email today's daily newsletter.
 
@@ -2827,9 +2832,13 @@ def send_newsletter(
     formatted HTML digest to EMAIL_TO (default 080.abae@gmail.com) via SMTP.
     Requires SMTP_HOST/SMTP_PORT/SMTP_USER/SMTP_PASSWORD in the environment;
     without them the HTML is written to data/newsletter_<date>.html instead.
+
+    The email also includes an AI investment plan built from the live portfolio,
+    total combined cash, today's headlines and stock-status distance-from-ATH
+    data. Use ``--no-plan`` to skip it.
     """
     with console.status("[bold green]Assembling today's newsletter...[/bold green]"):
-        ok = newsletter.run_newsletter(send=send, preview=force_preview)
+        ok = newsletter.run_newsletter(send=send, preview=force_preview, include_plan=plan)
     if not ok:
         raise typer.Exit(code=1)
 

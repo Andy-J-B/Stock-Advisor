@@ -69,6 +69,7 @@ Never edit committed runtime data under `data/`.
 | `src/screener.py` | S&P 500/TSX 60 analyst-consensus screener. |
 | `src/brief.py` | Nightly conviction scoring, market overview, Supabase persist/notify. |
 | `src/newsletter.py` | HTML daily newsletter rendering and SMTP send. |
+| `src/investment_plan.py` | AI buy-plan prompt (portfolio + cash + headlines + ATH data) and rules-based fallback. |
 | `src/market_leaders.py` | `stock-status` market-cap leaders snapshot. |
 | `src/predictions.py`, `src/track_record.py` | Prediction import/evaluation and track-record analytics. |
 | `src/repositories/`, `src/services/` | Thin data-access and read-model layers used by brief/dashboard. |
@@ -180,6 +181,10 @@ When adding a command:
   local ledger.
 - `src/newsletter.py` renders HTML and sends SMTP; preview/fallback must work
   without credentials.
+- `src/investment_plan.py` builds the newsletter's AI buy plan from
+  `portfolio.snapshot()` cash/holdings, `run.market` headlines and the
+  `stock-status` distance-from-ATH rows. Gemini output is Markdown rendered
+  safely by the newsletter; no key must yield a deterministic rules-based plan.
 - Persist paths use `DATABASE_URL`/`DATABASE_REST_URL` + publishable key. Local
   commands should still work when those are absent.
 

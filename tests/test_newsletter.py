@@ -2,10 +2,26 @@
 
 from datetime import date, datetime
 
+import pytest
 
 from src import newsletter
+from src.database import db, init_db
 
 from src.brief import TickerScore, BriefRun
+
+
+@pytest.fixture(autouse=True)
+def fresh_db():
+    """Keep the investment-plan profile lookup off the real data/portfolio.db."""
+    if not db.is_closed():
+        db.close()
+    original = db.database
+    db.init(":memory:")
+    db.connect()
+    init_db()
+    yield
+    db.close()
+    db.init(original)
 
 
 def _fake_run() -> BriefRun:
@@ -280,6 +296,30 @@ def test_render_email_omits_track_record_when_empty():
     assert "Track Record — Rolling Signal Quality" not in html
 
 
+def test_render_email_includes_investment_plan():
+    plan = "## Market Read\nLeaders are **8%** below ATH.\n\n| Tranche | Amount |\n|---|---|\n| 1 | $1,000 |"
+    html = newsletter.render_email(
+        _fake_run(), _fake_snapshot(), _fake_funds(), investment_plan_markdown=plan
+    )
+    assert "Investment Plan — AI Allocation" in html
+    assert "Market Read" in html
+    assert "<strong>8%</strong>" in html  # Markdown rendered, not stripped
+    assert "<table>" in html
+    assert "not personalised financial advice" in html
+    assert "## Market Read" not in html
+
+
+def test_render_email_omits_investment_plan_when_empty():
+    html = newsletter.render_email(_fake_run(), _fake_snapshot(), _fake_funds())
+    assert "Investment Plan — AI Allocation" not in html
+
+
+def test_markdown_to_html_escapes_raw_html():
+    out = newsletter._markdown_to_html("**bold** <script>alert(1)</script>")
+    assert "<strong>bold</strong>" in out
+    assert "<script>" not in out
+
+
 def test_exec_summary_rules_fallback(monkeypatch):
     monkeypatch.setenv("GEMINI_API_KEY", "")
     text = newsletter._exec_summary(_fake_run(), {"indices": {}, "news": []}, _fake_snapshot())
@@ -435,10 +475,20 @@ def test_run_newsletter_preview(monkeypatch, tmp_path):
     monkeypatch.setattr(
         newsletter.market_leaders, "fetch_snapshot", lambda run_date=None: None
     )
+    # Keep the investment plan hermetic even if GEMINI_API_KEY is exported.
+    monkeypatch.setattr(
+        newsletter.investment_plan, "fetch_live_status", lambda **kwargs: None
+    )
+    monkeypatch.setattr(
+        newsletter.investment_plan, "_gemini_or_none", lambda prompt: None
+    )
     monkeypatch.chdir(tmp_path)
 
     ok = newsletter.run_newsletter(send=False)
     assert ok is False  # preview-only path
     previews = list(tmp_path.glob("data/newsletter_*.html"))
     assert len(previews) == 1
-    assert "Executive Summary" in previews[0].read_text()
+    text = previews[0].read_text()
+    assert "Executive Summary" in text
+    assert "Investment Plan — AI Allocation" in text
+    assert "Market Read" in text

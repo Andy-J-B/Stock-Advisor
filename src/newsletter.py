@@ -26,7 +26,7 @@ from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from email.utils import formataddr, formatdate
 
-from src import brief, data_client, portfolio, screener, market_leaders, track_record
+from src import brief, data_client, portfolio, screener, market_leaders, track_record, investment_plan
 
 DEFAULT_RECIPIENT = "080.abae@gmail.com"
 
@@ -192,6 +192,24 @@ _STYLE = """
     .pill.muted { background: #F1F2F4; color: #5B616E; }
     .news li { margin-bottom: 8px; font-size: 13px; }
     .num { text-align: right; }
+    .plan h1, .plan h2, .plan h3 { color: #0A0B0D; margin: 18px 0 6px;
+      font-size: 15px; line-height: 21px; font-weight: 700; }
+    .plan h1:first-child, .plan h2:first-child { margin-top: 0; }
+    .plan p { font-size: 13px; line-height: 20px; margin: 8px 0;
+      color: #0A0B0D; }
+    .plan ul, .plan ol { margin: 8px 0 8px 18px; padding: 0; }
+    .plan li { font-size: 13px; line-height: 20px; margin: 4px 0;
+      color: #0A0B0D; }
+    .plan strong { font-weight: 700; }
+    .plan table { width: 100%; margin: 10px 0 14px; }
+    .plan th { background: #F7F8FA; border-top: 1px solid #E6E8EB;
+      border-bottom: 1px solid #E6E8EB; padding: 8px 10px; font-size: 11px;
+      font-weight: 700; text-transform: uppercase; letter-spacing: .5px;
+      color: #5B616E; text-align: left; }
+    .plan td { padding: 8px 10px; font-size: 12px; line-height: 18px;
+      color: #0A0B0D; border-bottom: 1px solid #F1F2F4; vertical-align: top; }
+    .plan code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      background: #F1F2F4; border-radius: 4px; padding: 1px 4px; font-size: 12px; }
     @media screen and (max-width: 640px) {
       .card { width: 100% !important; }
       .bd { padding: 12px 8px !important; }
@@ -208,6 +226,12 @@ _STYLE = """
       .thead td { background: #2A2D33 !important; color: #B3B9C4 !important;
         border-color: #3C4043 !important; }
       .tbl td { border-bottom-color: #3C4043 !important; }
+      .plan h1, .plan h2, .plan h3, .plan p, .plan li, .plan td {
+        color: #FFFFFF !important; }
+      .plan th { background: #2A2D33 !important; color: #B3B9C4 !important;
+        border-color: #3C4043 !important; }
+      .plan td { border-bottom-color: #3C4043 !important; }
+      .plan code { background: #2A2D33 !important; color: #FFFFFF !important; }
     }
 """
 
@@ -324,6 +348,55 @@ def _gemini_or_none(prompt: str) -> str | None:
         return None
 
 
+def _markdown_to_html(text: str) -> str:
+    """Render Gemini's Markdown safely for email (no raw HTML passthrough)."""
+    text = (text or "").strip()
+    # Gemini occasionally wraps the whole answer in a ```markdown fence.
+    if text.startswith("```"):
+        lines = text.splitlines()
+        if lines and lines[0].strip().startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip() == "```":
+            lines = lines[:-1]
+        text = "\n".join(lines).strip()
+    try:
+        from markdown_it import MarkdownIt
+
+        md = MarkdownIt(
+            "commonmark", {"html": False, "linkify": True, "typographer": False}
+        ).enable(["table", "strikethrough"])
+        return md.render(text)
+    except Exception:
+        # Very defensive fallback: escaped preformatted text still reads fine.
+        return (
+            '<div style="white-space:pre-wrap;font-size:13px;line-height:20px;">'
+            f"{html_escape.escape(text)}</div>"
+        )
+
+
+def _investment_plan_section(plan_markdown: str) -> str:
+    """Render the AI/rules-based investment plan at the top of the email."""
+    if not (plan_markdown or "").strip():
+        return ""
+    body = _markdown_to_html(plan_markdown)
+    return (
+        '<tr><td class="sec" style="padding:24px 34px 26px;'
+        'border-top:1px solid #EEF0F3;">'
+        '<div class="sec-t" style="font-size:11px;font-weight:700;'
+        'letter-spacing:1.5px;text-transform:uppercase;color:#0052FF;">'
+        "Investment Plan — AI Allocation &amp; Buy Ladder</div>"
+        '<div class="ds" style="font-size:12px;line-height:18px;margin-top:6px;">'
+        "Built from today's portfolio, total combined cash, market headlines and "
+        "the distance of the largest names from their all-time highs.</div>"
+        f'<div class="plan" style="margin-top:14px;">{body}</div>'
+        '<div class="ds" style="font-size:11px;line-height:17px;margin-top:14px;'
+        'color:#9AA0A6;">Educational information only — not personalised '
+        "financial advice. Verify prices and your own risk tolerance before "
+        "trading.</div>"
+        "</td></tr>"
+    )
+
+
 def render_email(
     run: brief.BriefRun,
     snap: dict,
@@ -332,6 +405,7 @@ def render_email(
     top_buys: dict | None = None,
     stock_status: dict | None = None,
     track_record_summary: dict | None = None,
+    investment_plan_markdown: str | None = None,
 ) -> str:
     """Build the full HTML newsletter body (table layout, email-client safe)."""
     mkt = run.market or {}
@@ -496,6 +570,10 @@ def render_email(
     else:
         h.append('<p class="ds" style="margin:6px 0 0;color:#5B616E;">No equity positions.</p>')
     h.append("</td></tr>")
+
+    # ---- AI / rules-based investment plan ----
+    if investment_plan_markdown:
+        h.append(_investment_plan_section(investment_plan_markdown))
 
     # ---- Top stocks to consider ----
     if buckets["buys"]:
@@ -1078,7 +1156,7 @@ def save_preview(html_body: str) -> str:
     return path
 
 
-def run_newsletter(send: bool = True, preview: bool = False) -> bool:
+def run_newsletter(send: bool = True, preview: bool = False, include_plan: bool = True) -> bool:
     """Orchestrate building + sending the daily newsletter."""
     run = brief.run_brief(fetch_market=True)
     snap = portfolio_snapshot()
@@ -1090,6 +1168,15 @@ def run_newsletter(send: bool = True, preview: bool = False) -> bool:
     company_news = data_client.get_ticker_news_batch(held, limit=3)
     top_buys = screener.fetch_screen(run_date=run.run_date)
     stock_status = market_leaders.fetch_snapshot(run_date=run.run_date)
+
+    plan_markdown = None
+    if include_plan:
+        try:
+            plan_markdown = investment_plan.generate_plan(
+                run, snap, stock_status=stock_status
+            )
+        except Exception as exc:  # a plan failure must never block the email
+            print(f"[yellow]Investment plan unavailable: {exc}[/yellow]")
 
     track_summary = None
     try:
@@ -1110,6 +1197,7 @@ def run_newsletter(send: bool = True, preview: bool = False) -> bool:
         top_buys=top_buys,
         stock_status=stock_status,
         track_record_summary=track_summary,
+        investment_plan_markdown=plan_markdown,
     )
 
     if not send or not is_smtp_configured():

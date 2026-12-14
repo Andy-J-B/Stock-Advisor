@@ -384,7 +384,7 @@ on a cron (weekdays 21:53 UTC = 14:53 PDT, after US close) and posts a failure
 alert to your webhook. The `--evaluate` step stores price bars and forward
 outcomes for the track record. A follow-up `top-buys` job runs `python main.py
 top-buys --limit 10 --persist`, a `stock-status` job runs `python main.py
-stock-status --us 15 --ca 5 --persist`, and the `newsletter` job runs after all
+stock-status --us 30 --ca 5 --persist`, and the `newsletter` job runs after all
 of them (it still sends if either enrichment job fails). (`.gitlab-ci.yml`
 provides the same jobs for running it on GitLab schedules instead.) Add the API
 keys + `DATABASE_URL`/`DATABASE_REST_URL`/`SUPABASE_PUBLISHABLE_KEY`/
@@ -401,6 +401,13 @@ HTML digest and emails it via Gmail SMTP (stdlib `smtplib`, no extra deps):
 - **Executive summary** (Gemini when available, local rule-based fallback)
 - **Market snapshot** — index closes/changes + top headlines
 - **Portfolio** — per-position shares/price/value/weight + net-worth KPIs
+- **Investment Plan** (after Portfolio) — Gemini 2.5 Flash writes a concrete,
+  conditional buy ladder from the live portfolio, total combined cash, today's
+  headlines and the largest stocks' distance from their all-time highs (the
+  `stock-status --us 30` data). It recommends the deployment pace (weekly/dip
+  tranches, time of day), exact CAD amounts per ticker, the target 40% safe /
+  ~55–60% growth split, trims, and risk rules. Without a Gemini key a
+  deterministic rules-based plan is rendered instead.
 - **Top stocks to consider** and **Watch out** buckets from the conviction scores
 - **Valuation snapshot** — market cap, P/E (TTM + forward), price/book,
   dividend yield, 52-week range, target price (best-effort via yfinance)
@@ -421,7 +428,14 @@ HTML digest and emails it via Gmail SMTP (stdlib `smtplib`, no extra deps):
 python main.py newsletter                 # build + send
 python main.py newsletter --no-send       # write data/newsletter_<date>.html only
 python main.py newsletter --preview       # force preview even with SMTP configured
+python main.py newsletter --no-plan       # skip the AI investment plan section
 ```
+
+The investment-plan target profile lives in the `investment_plan_profile`
+setting (defaults: 30% core index ETFs, 10% gold, 55% growth/tech, 5%
+defensives, 5 weekly tranches, 12% single-name cap). It is loaded and merged
+over defaults by `src/config.py`, so a partial JSON override only changes the
+fields you supply.
 
 To receive it: create a Gmail **App Password** (Google Account → Security →
 2-Step Verification → App passwords) and set `SMTP_HOST=smtp.gmail.com`,

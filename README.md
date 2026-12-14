@@ -75,7 +75,8 @@ Without `GEMINI_API_KEY`, commands fall back to locally-computed analysis.
 | `export [--transactions] [--lots]`             | Export holdings, ledger transactions or lots to CSV |
 | `dividends` | Show projected annual dividend income |
 | `history [--account] [--ticker] [--from] [--to]` | List ledger transactions |
-| `lots [--account] [--ticker] [--all]`          | Show open (or all) tax lots |
+| `lots [--account] [--ticker] [--all]`          | Show open (or all) tax lots with lot IDs |
+| `lots edit LOT_ID [--date] [--cost] [--total-cost] [--fx-rate] [--yes]` | Correct an estimated/legacy lot's acquired date and cost basis (re-prices existing disposals and writes an audit transaction) |
 | `realized [--account] [--ticker] [--year]`     | Show realized P&L per disposal and totals |
 | `dividend add/list`                            | Record and review actual cash dividends |
 | `transfer AMOUNT --from CAD --to USD [--date]` | Move cash between accounts with linked transactions |

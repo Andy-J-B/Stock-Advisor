@@ -302,6 +302,99 @@ def test_reconcile_flags_invalid_lot(ledger, usd_account):
 
 
 # ---------------------------------------------------------------------------
+# Lot corrections
+# ---------------------------------------------------------------------------
+
+
+def test_update_lot_corrects_date_and_cost(ledger, usd_account):
+    _, lot = ledger.record_buy(
+        usd_account, "AAPL", 10, 100, currency="USD", trade_date="2026-01-02"
+    )
+    lot.is_estimated = True
+    lot.save()
+
+    updated = ledger.update_lot(
+        lot.id, acquired_date="2025-12-15", cost_per_share=120
+    )
+
+    assert updated.acquired_date == "2025-12-15"
+    assert updated.original_cost_basis_cents == 120_000
+    assert updated.remaining_cost_basis_cents == 120_000
+    assert updated.cost_per_share_cents == 12_000
+    assert updated.is_estimated is False
+    assert ledger.get_positions(usd_account)[0].cost_basis == Decimal("1200.00")
+
+    adjustments = [
+        txn
+        for txn in ledger.get_transactions(usd_account)
+        if txn.type == "lot_adjustment"
+    ]
+    assert len(adjustments) == 1
+    assert "date" in adjustments[0].note
+    assert "cost basis" in adjustments[0].note
+
+
+def test_update_lot_reprices_disposals(ledger, usd_account):
+    ledger.record_buy(
+        usd_account, "AAPL", 10, 100, currency="USD", trade_date="2026-01-01"
+    )
+    ledger.record_sell(
+        usd_account, "AAPL", 4, 150, currency="USD", trade_date="2026-02-01"
+    )
+    lot = Lot.get()
+
+    ledger.update_lot(lot.id, total_cost=1200)
+
+    disposal = ledger.get_realized_pnl(usd_account)[0]
+    assert disposal.cost_basis_cents == 48_000
+    assert disposal.realized_pnl_cents == 12_000
+    position = ledger.get_positions(usd_account)[0]
+    assert position.shares == Decimal("6")
+    assert position.cost_basis == Decimal("720.00")
+    assert position.avg_cost == Decimal("120.00")
+    assert ledger.reconcile() == []
+
+
+def test_update_lot_can_correct_fx_rate(ledger, cad_account):
+    from unittest.mock import patch
+
+    with patch("src.data_client.get_usd_to_cad", return_value=1.35):
+        _, lot = ledger.record_buy(
+            cad_account, "AAPL", 10, 100, currency="USD", trade_date="2026-01-01"
+        )
+
+    updated = ledger.update_lot(lot.id, fx_rate=1.30)
+
+    assert updated.fx_rate_e8 == 130_000_000
+    assert updated.original_cost_basis_account_cents == 130_000
+    assert updated.remaining_cost_basis_account_cents == 130_000
+
+
+def test_update_lot_rejects_date_after_disposal(ledger, usd_account):
+    ledger.record_buy(
+        usd_account, "AAPL", 10, 100, currency="USD", trade_date="2026-01-01"
+    )
+    lot = Lot.get()
+    ledger.record_sell(
+        usd_account, "AAPL", 4, 150, currency="USD", trade_date="2026-02-01"
+    )
+
+    with pytest.raises(ValueError, match="after disposal"):
+        ledger.update_lot(lot.id, acquired_date="2026-03-01")
+
+
+def test_update_lot_rejects_ambiguous_cost_inputs(ledger, usd_account):
+    _, lot = ledger.record_buy(usd_account, "AAPL", 10, 100, currency="USD")
+    with pytest.raises(ValueError, match="either"):
+        ledger.update_lot(lot.id, cost_per_share=120, total_cost=1200)
+
+
+def test_update_lot_unknown_id_raises(ledger):
+    with pytest.raises(ValueError, match="not found"):
+        ledger.update_lot(9999, total_cost=100)
+
+
+# ---------------------------------------------------------------------------
 # Instruments
 # ---------------------------------------------------------------------------
 

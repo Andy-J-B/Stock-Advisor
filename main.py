@@ -26,7 +26,7 @@ from src.database import (
 )
 from src.ledger import Ledger
 from src.migrations.runner import drop_legacy_tables
-from src.money import from_cents, from_micros
+from src.money import from_cents, from_e8, from_micros
 
 load_dotenv()
 
@@ -1172,8 +1172,16 @@ def history(
     console.print(table)
 
 
-@app.command()
+lots_app = typer.Typer(
+    help="List tax lots and correct estimated/legacy cost basis.",
+    invoke_without_command=True,
+)
+app.add_typer(lots_app, name="lots")
+
+
+@lots_app.callback()
 def lots(
+    ctx: typer.Context,
     account: str = typer.Option(
         "ALL", "--account", "-a", help="Account to show (default: all)."
     ),
@@ -1185,6 +1193,8 @@ def lots(
     ),
 ):
     """Show tax lots with acquired date, remaining quantity and cost basis."""
+    if ctx.invoked_subcommand is not None:
+        return
     init_db()
     account_filter = None if account.upper() == "ALL" else account
     rows = Ledger().get_lots(account_filter, symbol=ticker, open_only=not all_lots)
@@ -1194,6 +1204,7 @@ def lots(
 
     table = Table(title="Tax Lots" + (" (all)" if all_lots else " (open)"))
     for column in (
+        "ID",
         "Account",
         "Ticker",
         "Acquired",
@@ -1205,10 +1216,11 @@ def lots(
         "Source",
         "Est.",
     ):
-        table.add_column(column, justify="right" if column in ("Original", "Remaining", "Cost/Share", "Cost Basis") else "left")
+        table.add_column(column, justify="right" if column in ("ID", "Original", "Remaining", "Cost/Share", "Cost Basis") else "left")
 
     for lot in rows:
         table.add_row(
+            str(lot.id),
             lot.account.name,
             lot.instrument.symbol,
             lot.acquired_date,
@@ -1221,6 +1233,100 @@ def lots(
             "yes" if lot.is_estimated else "",
         )
     console.print(table)
+
+
+@lots_app.command("edit")
+def lots_edit(
+    lot_id: int = typer.Argument(..., help="Lot ID from the `lots` table."),
+    acquired_date: Optional[str] = typer.Option(
+        None, "--date", "-d", help="Corrected acquisition date (YYYY-MM-DD)."
+    ),
+    cost_per_share: Optional[float] = typer.Option(
+        None,
+        "--cost",
+        "-c",
+        help="Corrected cost per share in the lot's cost currency.",
+    ),
+    total_cost: Optional[float] = typer.Option(
+        None,
+        "--total-cost",
+        help="Corrected total cost basis in the lot's cost currency.",
+    ),
+    fx_rate: Optional[float] = typer.Option(
+        None,
+        "--fx-rate",
+        help="Corrected acquisition FX rate (account currency per lot currency).",
+    ),
+    keep_estimated: bool = typer.Option(
+        False,
+        "--keep-estimated",
+        help="Leave the lot marked as estimated after the correction.",
+    ),
+    note: Optional[str] = typer.Option(
+        None, "--note", help="Optional audit note stored on the adjustment."
+    ),
+    yes: bool = typer.Option(
+        False, "--yes", "-y", help="Apply without asking for confirmation."
+    ),
+):
+    """Correct a lot's acquisition date and/or cost basis.
+
+    Quantity is never changed. Existing disposals are re-priced and an audit
+    ``lot_adjustment`` transaction is appended to the ledger.
+    """
+    init_db()
+    ledger = Ledger()
+    match = ledger.get_lot(lot_id)
+    if match is None:
+        console.print(f"[red]Error: Lot {lot_id} not found.[/red]")
+        raise typer.Exit(1)
+
+    if match.instrument is None or match.account is None:
+        console.print(f"[red]Error: Lot {lot_id} has no account or instrument.[/red]")
+        raise typer.Exit(1)
+
+    console.print(
+        Panel.fit(
+            f"[bold]Lot {match.id}[/bold]\n"
+            f"{match.account.name} · {match.instrument.symbol} · "
+            f"acquired {match.acquired_date}\n"
+            f"Shares: {from_micros(match.remaining_quantity_micros)} of "
+            f"{from_micros(match.original_quantity_micros)} remaining\n"
+            f"Cost basis: {from_cents(match.original_cost_basis_cents)} "
+            f"{match.cost_currency} "
+            f"({from_cents(match.cost_per_share_cents)}/share)\n"
+            f"FX: {from_e8(match.fx_rate_e8)}"
+            + ("  ·  [yellow]estimated[/yellow]" if match.is_estimated else ""),
+            title="Current lot",
+        )
+    )
+
+    if not yes and not _confirm(f"Apply correction to lot {match.id}?"):
+        console.print("[yellow]Aborted.[/yellow]")
+        raise typer.Exit()
+
+    try:
+        updated = ledger.update_lot(
+            match.id,
+            acquired_date=acquired_date,
+            cost_per_share=cost_per_share,
+            total_cost=total_cost,
+            fx_rate=fx_rate,
+            mark_verified=not keep_estimated,
+            note=note,
+        )
+    except ValueError as exc:
+        console.print(f"[red]Error: {exc}[/red]")
+        raise typer.Exit(1) from exc
+
+    console.print(
+        f"[bold green]Updated lot {updated.id}:[/bold green] "
+        f"acquired {updated.acquired_date}, "
+        f"{from_cents(updated.original_cost_basis_cents)} {updated.cost_currency} "
+        f"({from_cents(updated.cost_per_share_cents)}/share), "
+        f"fx {from_e8(updated.fx_rate_e8)}"
+        + ("" if updated.is_estimated else ", verified")
+    )
 
 
 @app.command()

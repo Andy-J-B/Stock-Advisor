@@ -4,7 +4,7 @@ import pytest
 from typer.testing import CliRunner
 
 from main import app, console
-from src.database import ALL_MODELS, Account, Transaction, db, init_db
+from src.database import ALL_MODELS, Account, Lot, Transaction, db, init_db
 from src.ledger import Ledger
 
 
@@ -53,6 +53,40 @@ def test_lots_shows_open_lots(runner, seeded):
     assert result.exit_code == 0
     assert "AAPL" in result.output
     assert "2026-01-02" in result.output
+
+
+def test_lots_edit_corrects_estimated_lot(runner, seeded):
+    lot = Lot.get()
+    lot.is_estimated = True
+    lot.save()
+
+    result = runner.invoke(
+        app,
+        [
+            "lots",
+            "edit",
+            str(lot.id),
+            "--date",
+            "2025-12-31",
+            "--cost",
+            "120",
+            "--yes",
+        ],
+    )
+    assert result.exit_code == 0
+    assert "Updated lot" in result.output
+
+    corrected = Lot.get_by_id(lot.id)
+    assert corrected.acquired_date == "2025-12-31"
+    assert corrected.original_cost_basis_cents == 120_000
+    assert corrected.is_estimated is False
+    assert Transaction.select().where(Transaction.type == "lot_adjustment").count() == 1
+
+
+def test_lots_edit_rejects_unknown_lot(runner, seeded):
+    result = runner.invoke(app, ["lots", "edit", "9999", "--cost", "120", "--yes"])
+    assert result.exit_code == 1
+    assert "not found" in result.output
 
 
 def test_sell_stock_prints_realized_pnl(runner, seeded):

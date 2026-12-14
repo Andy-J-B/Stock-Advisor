@@ -891,6 +891,148 @@ class Ledger:
             action.save()
         return action
 
+    def update_lot(
+        self,
+        lot_id: int,
+        *,
+        acquired_date: Any = None,
+        cost_per_share: float | Decimal | None = None,
+        total_cost: float | Decimal | None = None,
+        fx_rate: float | Decimal | None = None,
+        mark_verified: bool = True,
+        note: str | None = None,
+    ) -> Lot:
+        """Correct a lot's acquisition date and/or cost basis.
+
+        Typically used to replace a legacy aggregate lot (``is_estimated``)
+        with real broker data.  The lot quantity is never changed.  A
+        ``lot_adjustment`` transaction is appended as an audit record, and any
+        existing disposals are re-priced against the corrected cost basis.
+        """
+        try:
+            lot = Lot.get_by_id(lot_id)
+        except Lot.DoesNotExist:
+            raise ValueError(f"Lot {lot_id} not found.") from None
+
+        if cost_per_share is not None and total_cost is not None:
+            raise ValueError("Provide either cost_per_share or total_cost, not both.")
+        if lot.original_quantity_micros <= 0:
+            raise ValueError(f"Lot {lot.id} has no original quantity to re-price.")
+
+        changes: list[str] = []
+
+        new_date = lot.acquired_date
+        if acquired_date is not None:
+            new_date = to_iso_date(acquired_date)
+            if new_date != lot.acquired_date:
+                changes.append(f"date {lot.acquired_date} -> {new_date}")
+
+        new_fx_e8 = lot.fx_rate_e8
+        if fx_rate is not None:
+            new_fx_e8 = to_e8(fx_rate)
+            if new_fx_e8 <= 0:
+                raise ValueError("FX rate must be positive.")
+            if new_fx_e8 != lot.fx_rate_e8:
+                changes.append(
+                    f"fx {from_e8(lot.fx_rate_e8)} -> {from_e8(new_fx_e8)}"
+                )
+
+        new_total_cost = lot.original_cost_basis_cents
+        if cost_per_share is not None:
+            price_cents = to_cents(cost_per_share)
+            if price_cents < 0:
+                raise ValueError("Cost per share cannot be negative.")
+            new_total_cost = quantity_price_to_cents(
+                lot.original_quantity_micros, price_cents
+            )
+        elif total_cost is not None:
+            new_total_cost = to_cents(total_cost)
+            if new_total_cost < 0:
+                raise ValueError("Total cost cannot be negative.")
+        if new_total_cost != lot.original_cost_basis_cents:
+            changes.append(
+                f"cost basis {from_cents(lot.original_cost_basis_cents)} -> "
+                f"{from_cents(new_total_cost)} {lot.cost_currency}"
+            )
+
+        disposals = list(
+            LotDisposal.select()
+            .where(LotDisposal.lot == lot)
+            .order_by(LotDisposal.realized_at, LotDisposal.id)
+        )
+        if acquired_date is not None:
+            for disposal in disposals:
+                if new_date > disposal.realized_at:
+                    raise ValueError(
+                        f"Acquired date {new_date} is after disposal on "
+                        f"{disposal.realized_at}."
+                    )
+
+        if mark_verified and lot.is_estimated:
+            changes.append("estimate flag cleared")
+
+        if not changes:
+            raise ValueError("No changes requested.")
+
+        total_quantity = lot.original_quantity_micros
+        with db.atomic():
+            # Allocate the corrected cost basis across disposals using
+            # cumulative proration, which keeps the rounding exact.
+            allocated = 0
+            disposed_quantity = 0
+            for disposal in disposals:
+                disposed_quantity += disposal.quantity_micros
+                cumulative = prorate_cents(
+                    new_total_cost, disposed_quantity, total_quantity
+                )
+                cost_instrument = cumulative - allocated
+                allocated = cumulative
+                cost_account = convert_cents(cost_instrument, new_fx_e8)
+                disposal.cost_basis_instrument_cents = cost_instrument
+                disposal.cost_basis_cents = cost_account
+                disposal.realized_pnl_instrument_cents = (
+                    disposal.proceeds_instrument_cents - cost_instrument
+                )
+                disposal.realized_pnl_cents = disposal.proceeds_cents - cost_account
+                disposal.save()
+
+            remaining_cost_instrument = max(0, new_total_cost - allocated)
+            remaining_cost_account = convert_cents(
+                remaining_cost_instrument, new_fx_e8
+            )
+
+            lot.acquired_date = new_date
+            lot.cost_per_share_cents = divide_cents(new_total_cost, total_quantity)
+            lot.original_cost_basis_cents = new_total_cost
+            lot.remaining_cost_basis_cents = remaining_cost_instrument
+            lot.original_cost_basis_account_cents = convert_cents(
+                new_total_cost, new_fx_e8
+            )
+            lot.remaining_cost_basis_account_cents = remaining_cost_account
+            lot.fx_rate_e8 = new_fx_e8
+            if mark_verified:
+                lot.is_estimated = False
+            lot.save()
+
+            adjustment_note = note or "Lot correction: " + "; ".join(changes)
+            Transaction.create(
+                account=lot.account,
+                instrument=lot.instrument,
+                type="lot_adjustment",
+                trade_date=date.today().isoformat(),
+                quantity_micros=0,
+                price_cents=0,
+                gross_cents=0,
+                fee_cents=0,
+                currency=lot.cost_currency,
+                fx_rate_e8=new_fx_e8,
+                cash_delta_cents=0,
+                external_id=f"lot-adjust:{lot.id}:{uuid.uuid4().hex[:12]}",
+                note=adjustment_note,
+                created_at=utc_now_iso(),
+            )
+        return lot
+
     # ------------------------------------------------------------------
     # Queries
     # ------------------------------------------------------------------
@@ -964,6 +1106,9 @@ class Ledger:
             )
             for row in rows
         ]
+
+    def get_lot(self, lot_id: int) -> Lot | None:
+        return Lot.get_or_none(Lot.id == lot_id)
 
     def get_lots(
         self,

@@ -7,7 +7,6 @@ from pathlib import Path
 
 import pytest
 
-from src import predictions
 from src.database import ALL_MODELS, db, init_db
 from src.predictions import (
     SnapshotError,

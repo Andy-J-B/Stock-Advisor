@@ -4,7 +4,8 @@ __pycache__/
 *$py.class
 
 data
-docs
+docs/*
+!docs/AGENTS.md
 TODO
 
 # C extensions

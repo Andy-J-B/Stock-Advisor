@@ -456,7 +456,8 @@ streamlit run dashboard.py
 ```
 
 The dashboard is a pure read-only viewer over the Postgres history tables
-(**no coupling to the local `portfolio.db`**):
+(**no coupling to the local `portfolio.db`**). Its sidebar can also trigger the
+GitHub Actions nightly-brief workflow (see below):
 - Prev/◀/▶/next buttons + date slider to scrub through days
 - Market overview for the selected day: S&P 500 / NASDAQ / TSX 60 close + daily change, and top macro headlines
 - Color-coded conviction table with per-component breakdown, anomaly flags, price, daily % change, Δ vs the previous run (color-coded), signal agreement, and action hint
@@ -467,6 +468,34 @@ The dashboard is a pure read-only viewer over the Postgres history tables
 - **Transactions** tab: mirrored ledger rows up to the selected day, filterable by account/ticker, with quantity, price, fee, cash delta, currency and FX rate.
 - **Tax Lots** tab: open lots by default (toggle to include closed), filterable by account/ticker, showing acquired date, remaining quantity, cost per share, account-currency and CAD cost basis, source and whether the lot is an estimate.
 - Expandable per-ticker details panel: top headline, analyst breakdown, signal agreement, anomaly detail, action suggestion, and full reasoning
+
+#### Trigger the nightly brief from the dashboard
+
+The sidebar has a **🚀 Run nightly brief now** button. It POSTs a
+`repository_dispatch` event (`nightly-brief`) to
+`https://api.github.com/repos/<owner>/<repo>/dispatches`, which starts
+`.github/workflows/nightly-brief.yml` on the repository's default branch.
+
+Add these to `.streamlit/secrets.toml` locally (or the Streamlit Cloud app
+secrets):
+
+```toml
+GITHUB_REPO = "owner/Stock-Advisor"
+GITHUB_DISPATCH_TOKEN = "github_pat_..."
+# optional, defaults to nightly-brief
+# GITHUB_DISPATCH_EVENT = "nightly-brief"
+```
+
+The PAT only needs permission to create repository dispatch events:
+
+- **Classic PAT**: `repo` scope for a private repository, `public_repo` for a public one.
+- **Fine-grained PAT**: repository permission **Contents → Read and write**.
+
+The workflow still uses its own existing Actions secrets (`GEMINI_API_KEY`,
+`DATABASE_*`, `SMTP_*`, etc.); the dashboard token is only used to start it.
+Dispatches are asynchronous, so the new run appears in the Actions tab a few
+seconds later. `GITHUB_TOKEN` is accepted as a fallback name for
+`GITHUB_DISPATCH_TOKEN`.
 
 ## Key Subsystems
 

@@ -8,6 +8,7 @@ from __future__ import annotations
 import html as html_escape
 import json
 import os
+from datetime import datetime
 
 import pandas as pd
 import plotly.express as px
@@ -15,6 +16,7 @@ import plotly.graph_objects as go
 import streamlit as st
 from sqlalchemy import create_engine, text
 
+from src.github_dispatch import dispatch_repository_event, workflow_runs_url
 from src.track_record import (
     calibration_bins,
     outcomes_from_records,
@@ -40,6 +42,106 @@ def _get_engine():
 
 engine = _get_engine()
 st.set_page_config(page_title="Stock Advisor - Enhanced Dashboard", layout="wide")
+
+
+# ---------------------------------------------------------------------------
+# Manual trigger — GitHub Actions repository_dispatch (nightly brief)
+# ---------------------------------------------------------------------------
+
+
+def _dashboard_secret(name: str, default: str = "") -> str:
+    """Environment first (local), then Streamlit secrets (Streamlit Cloud)."""
+    value = os.getenv(name, "").strip()
+    if value:
+        return value
+    try:
+        secret = st.secrets.get(name, default)
+    except Exception:
+        secret = default
+    if secret is None:
+        return default
+    return str(secret).strip() or default
+
+
+def _dispatch_config() -> dict:
+    return {
+        "repo": _dashboard_secret("GITHUB_REPO"),
+        "token": (
+            _dashboard_secret("GITHUB_DISPATCH_TOKEN")
+            or _dashboard_secret("GITHUB_TOKEN")
+        ),
+        "event": _dashboard_secret("GITHUB_DISPATCH_EVENT", "nightly-brief"),
+    }
+
+
+def _render_dispatch_sidebar() -> None:
+    """Sidebar button that starts .github/workflows/nightly-brief.yml."""
+    cfg = _dispatch_config()
+    missing = [
+        name
+        for name, value in (
+            ("GITHUB_REPO", cfg["repo"]),
+            ("GITHUB_DISPATCH_TOKEN", cfg["token"]),
+        )
+        if not value
+    ]
+
+    with st.sidebar:
+        st.subheader("Nightly brief")
+        if missing:
+            st.warning(
+                "Set `" + "`, `".join(missing) + "` in `.streamlit/secrets.toml` "
+                "(or the Streamlit Cloud app secrets) to enable the trigger."
+            )
+        else:
+            st.caption(
+                "Starts the GitHub Actions workflow (`repository_dispatch: "
+                f"{cfg['event']}`). The workflow runs on the default branch."
+            )
+
+        confirm = st.checkbox(
+            "Confirm: run the workflow and send the newsletter",
+            value=False,
+            disabled=bool(missing),
+        )
+        clicked = st.button(
+            "🚀 Run nightly brief now",
+            type="primary",
+            use_container_width=True,
+            disabled=bool(missing) or not confirm,
+        )
+
+        if clicked:
+            with st.spinner("Dispatching workflow..."):
+                ok, message = dispatch_repository_event(
+                    cfg["repo"], cfg["token"], cfg["event"]
+                )
+            st.session_state["brief_dispatch_result"] = {
+                "ok": ok,
+                "message": message,
+                "at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            }
+
+        result = st.session_state.get("brief_dispatch_result")
+        if result:
+            if result["ok"]:
+                st.success(result["message"])
+                try:
+                    st.markdown(
+                        f"[View workflow runs]({workflow_runs_url(cfg['repo'])})"
+                    )
+                except ValueError:
+                    pass
+            else:
+                st.error(result["message"])
+            st.caption(f"Last attempt: {result['at']}")
+        st.caption(
+            "GitHub dispatches are asynchronous; the run usually appears in "
+            "Actions within a few seconds."
+        )
+
+
+_render_dispatch_sidebar()
 
 
 @st.cache_data(ttl=300)

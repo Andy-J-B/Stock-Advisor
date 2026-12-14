@@ -70,6 +70,7 @@ Never edit committed runtime data under `data/`.
 | `src/brief.py` | Nightly conviction scoring, market overview, Supabase persist/notify. |
 | `src/newsletter.py` | HTML daily newsletter rendering and SMTP send. |
 | `src/investment_plan.py` | AI buy-plan prompt (portfolio + cash + headlines + ATH data) and rules-based fallback. |
+| `src/github_dispatch.py` | `repository_dispatch` helper used by the dashboard's nightly-brief button. |
 | `src/market_leaders.py` | `stock-status` market-cap leaders snapshot. |
 | `src/predictions.py`, `src/track_record.py` | Prediction import/evaluation and track-record analytics. |
 | `src/repositories/`, `src/services/` | Thin data-access and read-model layers used by brief/dashboard. |
@@ -178,7 +179,8 @@ When adding a command:
 ### Work on the dashboard/newsletter
 
 - `dashboard.py` reads Postgres history tables; it must not read/write the
-  local ledger.
+  local ledger. Its sidebar trigger uses `src/github_dispatch.py` and the
+  `GITHUB_REPO` / `GITHUB_DISPATCH_TOKEN` secrets.
 - `src/newsletter.py` renders HTML and sends SMTP; preview/fallback must work
   without credentials.
 - `src/investment_plan.py` builds the newsletter's AI buy plan from

@@ -282,6 +282,70 @@ def test_reprice_portfolio_falls_back_to_snapshot_then_cost():
     assert result["missing"] == ["FALLBACK", "NOPRICE"]
 
 
+def test_build_holdings_table_merges_stats_and_derived_metrics():
+    rows = [
+        {
+            "ticker": "MSFT",
+            "account": "USD",
+            "currency": "USD",
+            "shares": 10,
+            "avg_price": 300,
+            "price": 200.0,
+            "day_pct": 2.5,
+            "day_chg_cad": 7.0,
+            "value_cad": 2800.0,
+            "return_cad": -1400.0,
+            "return_pct": -33.3,
+            "price_source": "live",
+        },
+        {
+            "ticker": "NOSTATS",
+            "account": "CAD",
+            "currency": "CAD",
+            "shares": 2,
+            "avg_price": 10,
+            "price": 12.0,
+            "day_pct": 0.0,
+            "day_chg_cad": 0.0,
+            "value_cad": 24.0,
+            "return_cad": 4.0,
+            "return_pct": 20.0,
+            "price_source": "snapshot",
+        },
+    ]
+    stats = {
+        "MSFT": {
+            "name": "Microsoft Corporation",
+            "sector": "Technology",
+            "high_52w": 250.0,
+            "low_52w": 100.0,
+            "target_mean": 220.0,
+            "pe": 30.0,
+            "forward_pe": 25.0,
+            "dividend_yield": 0.8,
+            "market_cap": 3e12,
+            "beta": 0.9,
+            "fifty_two_week_change_pct": 12.0,
+        }
+    }
+
+    table = live_quotes.build_holdings_table(rows, stats)
+
+    msft, nostats = table
+    assert msft["Ticker"] == "MSFT"
+    assert msft["Company"] == "Microsoft Corporation"
+    assert msft["Sector"] == "Technology"
+    assert msft["% from 52w High"] == pytest.approx((200 / 250 - 1) * 100)
+    assert msft["Upside %"] == pytest.approx((220 / 200 - 1) * 100)
+    assert msft["P/E"] == 30.0
+    assert msft["Market Cap"] == 3e12
+    assert msft["Price Source"] == "live"
+    assert nostats["Company"] == "NOSTATS"
+    assert nostats["% from 52w High"] is None
+    assert nostats["Upside %"] is None
+    assert nostats["P/E"] is None
+
+
 def test_reprice_portfolio_infers_currency_from_ticker_suffix():
     holdings = [
         _holding("TD.TO", shares=1, avg_price=50),

@@ -302,3 +302,50 @@ def reprice_portfolio(
         "live_count": sum(1 for row in rows if row["price_source"] == "live"),
         "missing": unique_missing,
     }
+
+
+def build_holdings_table(
+    rows: list[dict], stats: dict[str, dict] | None = None
+) -> list[dict]:
+    """Flatten repriced holdings + ticker stats into display-ready table rows."""
+    stats_upper = {str(k).upper(): v for k, v in (stats or {}).items()}
+    table: list[dict] = []
+    for row in rows or []:
+        ticker = str(row.get("ticker") or "").upper()
+        info = stats_upper.get(ticker) or {}
+        price = _pos(row.get("price"))
+        high = _num(info.get("high_52w"))
+        low = _num(info.get("low_52w"))
+        target = _num(info.get("target_mean"))
+        from_high = ((price / high) - 1) * 100 if high and high > 0 and price > 0 else None
+        upside = ((target / price) - 1) * 100 if target and target > 0 and price > 0 else None
+        table.append(
+            {
+                "Ticker": ticker,
+                "Company": info.get("name") or ticker,
+                "Sector": info.get("sector") or "",
+                "Account": row.get("account") or "",
+                "Ccy": row.get("currency") or "",
+                "Shares": _pos(row.get("shares")),
+                "Avg Cost": _pos(row.get("avg_price")),
+                "Live Price": price,
+                "Day %": row.get("day_pct"),
+                "Day P&L (CAD)": row.get("day_chg_cad"),
+                "Market Value (CAD)": row.get("value_cad"),
+                "Unrealized P&L (CAD)": row.get("return_cad"),
+                "Return %": row.get("return_pct"),
+                "52w Low": low,
+                "52w High": high,
+                "% from 52w High": from_high,
+                "52w Change %": _num(info.get("fifty_two_week_change_pct")),
+                "P/E": _num(info.get("pe")),
+                "Fwd P/E": _num(info.get("forward_pe")),
+                "Div Yield %": _num(info.get("dividend_yield")),
+                "Market Cap": _num(info.get("market_cap")),
+                "Target": target,
+                "Upside %": upside,
+                "Beta": _num(info.get("beta")),
+                "Price Source": row.get("price_source") or "",
+            }
+        )
+    return table

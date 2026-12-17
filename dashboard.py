@@ -518,6 +518,49 @@ with tabs[0]:
                     else f"-${abs(change_from_peak_amt):,.2f}"
                 )
                 st.caption(f"Live vs peak net worth: {change_from_peak_pct:+.2f}% ({amt_str})")
+
+            if live_result["rows"]:
+                st.subheader("Portfolio Stocks — Live Prices & Statistics")
+                hold_tickers = tuple(
+                    sorted({row["ticker"] for row in live_result["rows"]})
+                )
+                try:
+                    stats = _cached_live_stats(hold_tickers)
+                except Exception:
+                    stats = {}
+                holdings_df = pd.DataFrame(
+                    live_quotes.build_holdings_table(live_result["rows"], stats)
+                )
+                st.dataframe(
+                    holdings_df,
+                    use_container_width=True,
+                    hide_index=True,
+                    column_config={
+                        "Shares": st.column_config.NumberColumn(format="%,.4f"),
+                        "Avg Cost": st.column_config.NumberColumn(format="%,.2f"),
+                        "Live Price": st.column_config.NumberColumn(format="%,.2f"),
+                        "Day %": st.column_config.NumberColumn(format="%+.2f%%"),
+                        "Day P&L (CAD)": st.column_config.NumberColumn(format="%+,.2f"),
+                        "Market Value (CAD)": st.column_config.NumberColumn(format="%,.2f"),
+                        "Unrealized P&L (CAD)": st.column_config.NumberColumn(format="%+,.2f"),
+                        "Return %": st.column_config.NumberColumn(format="%+.2f%%"),
+                        "52w Low": st.column_config.NumberColumn(format="%,.2f"),
+                        "52w High": st.column_config.NumberColumn(format="%,.2f"),
+                        "% from 52w High": st.column_config.NumberColumn(format="%+.1f%%"),
+                        "52w Change %": st.column_config.NumberColumn(format="%+.1f%%"),
+                        "P/E": st.column_config.NumberColumn(format="%.1f"),
+                        "Fwd P/E": st.column_config.NumberColumn(format="%.1f"),
+                        "Div Yield %": st.column_config.NumberColumn(format="%.2f%%"),
+                        "Market Cap": st.column_config.NumberColumn(format="%,.0f"),
+                        "Target": st.column_config.NumberColumn(format="%,.2f"),
+                        "Upside %": st.column_config.NumberColumn(format="%+.1f%%"),
+                        "Beta": st.column_config.NumberColumn(format="%.2f"),
+                    },
+                )
+                st.caption(
+                    "Prices are in each stock's native currency; value and P&L are in CAD. "
+                    "Statistics via Yahoo Finance (company/fundamental data cached up to 15 min)."
+                )
         else:
             # Stored snapshot matching the selected date, falling back to latest.
             snapshot_df = pd.read_sql(

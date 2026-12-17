@@ -25,6 +25,17 @@ _FX_URLS = (
     "https://cdn.jsdelivr.net/npm/@fawazahmed0/currency-api@latest/v1/currencies/usd.json",
 )
 _CAD_SUFFIXES = (".TO", ".V", ".NE")
+PNL_GREEN = "#16a34a"
+PNL_RED = "#dc2626"
+
+
+def pnl_color(value) -> str:
+    """CSS style for a signed change: green when positive, red when negative."""
+    number = _num(value)
+    if number is None or number == 0:
+        return ""
+    color = PNL_GREEN if number > 0 else PNL_RED
+    return f"color: {color}; font-weight: 600"
 
 
 def _normalize_tickers(tickers) -> list[str]:

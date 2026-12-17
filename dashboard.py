@@ -531,8 +531,29 @@ with tabs[0]:
                 holdings_df = pd.DataFrame(
                     live_quotes.build_holdings_table(live_result["rows"], stats)
                 )
+                _pnl_columns = [
+                    col
+                    for col in (
+                        "Day %",
+                        "Day P&L (CAD)",
+                        "Unrealized P&L (CAD)",
+                        "Return %",
+                        "% from 52w High",
+                        "52w Change %",
+                        "Upside %",
+                    )
+                    if col in holdings_df.columns
+                ]
+                _style_df = pd.DataFrame(
+                    "", index=holdings_df.index, columns=holdings_df.columns
+                )
+                for _col in _pnl_columns:
+                    _style_df[_col] = holdings_df[_col].map(live_quotes.pnl_color)
+                if "Live Price" in holdings_df.columns and "Day %" in holdings_df.columns:
+                    _style_df["Live Price"] = holdings_df["Day %"].map(live_quotes.pnl_color)
+                _styled_holdings = holdings_df.style.apply(lambda _: _style_df, axis=None)
                 st.dataframe(
-                    holdings_df,
+                    _styled_holdings,
                     use_container_width=True,
                     hide_index=True,
                     column_config={

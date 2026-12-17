@@ -282,6 +282,14 @@ def test_reprice_portfolio_falls_back_to_snapshot_then_cost():
     assert result["missing"] == ["FALLBACK", "NOPRICE"]
 
 
+def test_pnl_color_green_red_and_neutral():
+    assert live_quotes.PNL_GREEN in live_quotes.pnl_color(1.2)
+    assert live_quotes.PNL_RED in live_quotes.pnl_color(-0.5)
+    assert live_quotes.pnl_color(0) == ""
+    assert live_quotes.pnl_color(None) == ""
+    assert live_quotes.pnl_color("not-a-number") == ""
+
+
 def test_build_holdings_table_merges_stats_and_derived_metrics():
     rows = [
         {

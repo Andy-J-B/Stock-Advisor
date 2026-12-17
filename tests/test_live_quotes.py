@@ -88,6 +88,18 @@ def test_fetch_live_quotes_falls_back_to_info_and_omits_failures(monkeypatch):
     assert "BAD" not in quotes
 
 
+def test_fetch_ticker_stats_ignores_empty_info(monkeypatch):
+    _patch_yf(
+        monkeypatch,
+        {
+            "BOGUS": _FakeTicker("BOGUS", info={"shortName": "BOGUS"}),
+            "OFFLINE": _FakeTicker("OFFLINE", info_exc=RuntimeError("timeout")),
+        },
+    )
+
+    assert live_quotes.fetch_ticker_stats(["BOGUS", "OFFLINE"]) == {}
+
+
 def test_fetch_ticker_stats_parses_fields(monkeypatch):
     _patch_yf(
         monkeypatch,

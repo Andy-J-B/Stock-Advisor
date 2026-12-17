@@ -16,6 +16,7 @@ import plotly.graph_objects as go
 import streamlit as st
 from sqlalchemy import create_engine, text
 
+from src import live_quotes
 from src.github_dispatch import dispatch_repository_event, workflow_runs_url
 from src.track_record import (
     calibration_bins,
@@ -144,6 +145,184 @@ def _render_dispatch_sidebar() -> None:
 _render_dispatch_sidebar()
 
 
+# ---------------------------------------------------------------------------
+# Live Overview pricing (latest synced holdings re-priced with live quotes)
+# ---------------------------------------------------------------------------
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def _cached_live_quotes(tickers: tuple[str, ...]):
+    quotes = live_quotes.fetch_live_quotes(list(tickers))
+    return quotes, datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+@st.cache_data(ttl=900, show_spinner=False)
+def _cached_live_stats(tickers: tuple[str, ...]):
+    return live_quotes.fetch_ticker_stats(list(tickers))
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def _cached_fx_usd_cad(fallback: float):
+    return live_quotes.fetch_fx_usd_cad(fallback)
+
+
+def _float(value, default: float = 0.0) -> float:
+    try:
+        if value is None:
+            return default
+        number = float(value)
+        return default if pd.isna(number) else number
+    except (TypeError, ValueError):
+        return default
+
+
+def _load_live_basis() -> dict:
+    """Latest holdings/cash for live pricing.
+
+    Prefers the synced ``portfolio_holdings`` / ``portfolio_accounts`` mirror
+    (fresh after every local write) and falls back to the most recent
+    ``portfolio_snapshots`` row plus its items.
+    """
+    latest = None
+    latest_items = pd.DataFrame()
+    try:
+        snap_df = pd.read_sql(
+            text("SELECT * FROM portfolio_snapshots ORDER BY run_date DESC LIMIT 1"),
+            engine,
+        )
+        if not snap_df.empty:
+            latest = snap_df.iloc[0]
+            latest_items = pd.read_sql(
+                text("SELECT * FROM portfolio_snapshot_items WHERE snapshot_id = :sid"),
+                engine,
+                params={"sid": int(latest["id"])},
+            )
+    except Exception:
+        pass
+
+    fallback_by_key: dict = {}
+    fallback_by_ticker: dict = {}
+    if not latest_items.empty:
+        for _, item in latest_items.iterrows():
+            ticker = str(item.get("ticker") or "").upper()
+            if not ticker:
+                continue
+            fb = {
+                "fallback_price": _float(item.get("price")),
+                "fallback_day_pct": item.get("day_change_pct"),
+            }
+            fallback_by_ticker[ticker] = fb
+            key = (str(item.get("account") or ""), ticker)
+            fallback_by_key[key] = fb
+
+    try:
+        holdings_df = pd.read_sql(
+            text(
+                "SELECT account, ticker, shares, avg_price, currency, cost_basis_cad "
+                "FROM portfolio_holdings ORDER BY account, ticker"
+            ),
+            engine,
+        )
+    except Exception:
+        holdings_df = pd.DataFrame()
+    try:
+        accounts_df = pd.read_sql(
+            text("SELECT account, cash, initial_cash FROM portfolio_accounts"),
+            engine,
+        )
+    except Exception:
+        accounts_df = pd.DataFrame()
+
+    snapshot_fx = _float(latest.get("fx_usd_cad")) if latest is not None else 0.0
+    fx_fallback = snapshot_fx if snapshot_fx > 0 else 1.35
+    fx = _cached_fx_usd_cad(fx_fallback)
+
+    holdings: list[dict] = []
+    basis_label = ""
+    if not holdings_df.empty:
+        for _, h in holdings_df.iterrows():
+            ticker = str(h.get("ticker") or "").upper()
+            if not ticker:
+                continue
+            row = {
+                "account": h.get("account") or "CAD",
+                "ticker": ticker,
+                "shares": _float(h.get("shares")),
+                "avg_price": _float(h.get("avg_price")),
+                "currency": h.get("currency"),
+                "cost_basis_cad": _float(h.get("cost_basis_cad")),
+            }
+            fb = fallback_by_key.get((str(row["account"]), ticker)) or fallback_by_ticker.get(
+                ticker
+            )
+            if fb:
+                row.update(fb)
+            holdings.append(row)
+        basis_label = "synced holdings (portfolio_holdings)"
+    elif latest is not None and not latest_items.empty:
+        for _, item in latest_items.iterrows():
+            ticker = str(item.get("ticker") or "").upper()
+            if not ticker:
+                continue
+            cost_cad = _float(item.get("value_cad")) - _float(item.get("return_cad"))
+            holdings.append(
+                {
+                    "account": item.get("account") or "CAD",
+                    "ticker": ticker,
+                    "shares": _float(item.get("shares")),
+                    "avg_price": _float(item.get("avg_price")),
+                    "currency": None,
+                    "cost_basis_cad": cost_cad if cost_cad > 0 else 0.0,
+                    "fallback_price": _float(item.get("price")),
+                    "fallback_day_pct": item.get("day_change_pct"),
+                }
+            )
+        basis_label = f"latest snapshot ({str(latest['run_date'])[:10]})"
+
+    cash_cad = 0.0
+    initial_cad = 0.0
+    accounts_usable = False
+    if not accounts_df.empty:
+        for _, a in accounts_df.iterrows():
+            mult = 1.0
+            if str(a.get("account") or "").strip().upper() == "USD":
+                mult = fx
+            cash_cad += _float(a.get("cash")) * mult
+            initial_cad += _float(a.get("initial_cash")) * mult
+        accounts_usable = cash_cad > 0 or initial_cad > 0
+
+    if not accounts_usable and latest is not None:
+        cash_cad = _float(latest.get("cash_cad"))
+        net_snap = _float(latest.get("net_worth_cad"))
+        all_time_snap = _float(latest.get("all_time_cad"))
+        if net_snap > 0 and all_time_snap != 0:
+            candidate = net_snap - all_time_snap
+            if candidate > 0:
+                initial_cad = candidate
+        if initial_cad <= 0 and net_snap > 0:
+            all_time_pct_snap = _float(latest.get("all_time_pct"))
+            if all_time_pct_snap > -100 and all_time_pct_snap != 0:
+                initial_cad = net_snap / (1 + all_time_pct_snap / 100)
+
+    if not basis_label:
+        if accounts_usable:
+            basis_label = "synced accounts (portfolio_accounts)"
+        elif latest is not None:
+            basis_label = f"latest snapshot ({str(latest['run_date'])[:10]})"
+
+    return {
+        "holdings": holdings,
+        "cash_cad": cash_cad,
+        "initial_cad": initial_cad,
+        "fx_usd_cad": fx,
+        "basis_label": basis_label or "no synced data",
+        "latest_snapshot_date": (
+            str(latest["run_date"])[:10] if latest is not None else None
+        ),
+        "has_data": bool(holdings or cash_cad > 0),
+    }
+
+
 @st.cache_data(ttl=300)
 def load_dates():
     try:
@@ -227,45 +406,104 @@ with tabs[0]:
         st.warning(f"Market data unavailable: {e}")
 
     try:
-        # Fetch snapshot matching selected date, falling back to latest if exact match missing
-        snapshot_df = pd.read_sql(
-            text(
-                "SELECT * FROM portfolio_snapshots WHERE run_date::text LIKE :d"
-                " ORDER BY run_date DESC LIMIT 1"
-            ),
+        snapshots_df = pd.read_sql(
+            text("SELECT * FROM portfolio_snapshots ORDER BY run_date DESC LIMIT 30"),
             engine,
-            params={"d": f"{selected_date_str}%"},
         )
-        if snapshot_df.empty:
-            snapshots_df = pd.read_sql(
-                text("SELECT * FROM portfolio_snapshots ORDER BY run_date DESC LIMIT 30"),
-                engine,
-            )
-            if not snapshots_df.empty:
-                latest = snapshots_df.iloc[0]
-        else:
-            snapshots_df = pd.read_sql(
-                text("SELECT * FROM portfolio_snapshots ORDER BY run_date DESC LIMIT 30"),
-                engine,
-            )
-            latest = snapshot_df.iloc[0]
+        peak_df = pd.read_sql(text("SELECT net_worth_cad FROM portfolio_snapshots"), engine)
+        peak_nw = float(peak_df["net_worth_cad"].max()) if not peak_df.empty else 0.0
+    except Exception:
+        snapshots_df = pd.DataFrame()
+        peak_nw = 0.0
 
-        if not snapshots_df.empty and latest is not None:
-            current_nw = float(latest["net_worth_cad"] or 0)
+    live_left, live_right = st.columns([4, 1])
+    with live_left:
+        live_mode = st.toggle(
+            "Live prices",
+            value=True,
+            key="overview_live_prices",
+            help=(
+                "Re-price the latest synced holdings with live quotes. Turn off to "
+                "view the stored snapshot for the selected date."
+            ),
+        )
+    with live_right:
+        refresh_live = st.button(
+            "🔄 Refresh prices",
+            key="overview_refresh_prices",
+            use_container_width=True,
+            disabled=not live_mode,
+        )
+    if refresh_live:
+        _cached_live_quotes.clear()
+        _cached_live_stats.clear()
+        _cached_fx_usd_cad.clear()
+        st.rerun()
+
+    live_result = None
+    live_basis = None
+    if live_mode:
+        try:
+            live_basis = _load_live_basis()
+            if live_basis["has_data"]:
+                tickers = tuple(sorted({row["ticker"] for row in live_basis["holdings"]}))
+                if tickers:
+                    quotes, quotes_at = _cached_live_quotes(tickers)
+                else:
+                    quotes, quotes_at = {}, datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                live_result = live_quotes.reprice_portfolio(
+                    live_basis["holdings"],
+                    quotes,
+                    live_basis["fx_usd_cad"],
+                    cash_cad=live_basis["cash_cad"],
+                    initial_cad=live_basis["initial_cad"],
+                )
+                live_result["quotes_at"] = quotes_at
+            else:
+                st.info("No synced holdings or snapshot found for live pricing.")
+        except Exception as e:
+            st.warning(f"Live pricing unavailable — showing stored snapshot instead: {e}")
+            live_result = None
+
+    try:
+        if live_result is not None:
+            current_nw = float(live_result["net_worth"])
+            st.caption(
+                f"Live as of {live_result['quotes_at']} · FX USD/CAD "
+                f"{live_result['fx_usd_cad']:.4f} · basis: {live_basis['basis_label']} · "
+                "quotes cached up to 60s"
+            )
+            latest_snap_date = live_basis.get("latest_snapshot_date")
+            if latest_snap_date and latest_snap_date != selected_date_str:
+                st.caption(
+                    "Live view uses the latest synced holdings; the date slider still "
+                    "controls historical charts and the other tabs."
+                )
+            if live_basis["holdings"] and not live_result["live_count"]:
+                st.warning(
+                    "Could not fetch live quotes — using stored snapshot prices / cost basis."
+                )
+            elif live_result["missing"]:
+                st.caption(
+                    "⚠ No live quote for: "
+                    + ", ".join(live_result["missing"])
+                    + " — using stored snapshot price or cost basis."
+                )
+
             c1, c2, c3, c4, c5, c6 = st.columns(6)
             c1.metric("Net Worth (CAD)", f"${current_nw:,.2f}")
-            c2.metric("Invested", f"${latest['invested_cad']:,.2f}")
-            c3.metric("Cash", f"${latest['cash_cad']:,.2f}")
+            c2.metric("Invested", f"${live_result['invested']:,.2f}")
+            c3.metric("Cash", f"${live_result['cash']:,.2f}")
             c4.metric(
                 "Day Change",
-                f"${latest['day_change_cad']:+,.2f}",
-                f"{latest.get('day_pct', 0):+.2f}%",
+                f"${live_result['day_chg']:+,.2f}",
+                f"{live_result['day_pct']:+.2f}%",
             )
-            c5.metric("All-Time", f"{latest.get('all_time_pct', 0):+.2f}%")
-
-            # Peak net worth across full snapshot history + compare vs selected date snapshot
-            peak_df = pd.read_sql(text("SELECT net_worth_cad FROM portfolio_snapshots"), engine)
-            peak_nw = float(peak_df["net_worth_cad"].max()) if not peak_df.empty else 0.0
+            c5.metric(
+                "All-Time",
+                f"{live_result['all_time_pct']:+.2f}%",
+                f"${live_result['all_time_cad']:+,.2f}",
+            )
             if peak_nw > 0:
                 change_from_peak_pct = (current_nw - peak_nw) / peak_nw * 100
                 change_from_peak_amt = current_nw - peak_nw
@@ -279,45 +517,91 @@ with tabs[0]:
                     if change_from_peak_amt >= 0
                     else f"-${abs(change_from_peak_amt):,.2f}"
                 )
-                st.caption(f"Selected vs peak net worth: {change_from_peak_pct:+.2f}% ({amt_str})")
+                st.caption(f"Live vs peak net worth: {change_from_peak_pct:+.2f}% ({amt_str})")
+        else:
+            # Stored snapshot matching the selected date, falling back to latest.
+            snapshot_df = pd.read_sql(
+                text(
+                    "SELECT * FROM portfolio_snapshots WHERE run_date::text LIKE :d"
+                    " ORDER BY run_date DESC LIMIT 1"
+                ),
+                engine,
+                params={"d": f"{selected_date_str}%"},
+            )
+            if not snapshot_df.empty:
+                latest = snapshot_df.iloc[0]
+            elif not snapshots_df.empty:
+                latest = snapshots_df.iloc[0]
+            else:
+                latest = None
 
-            if len(snapshots_df) > 1:
-                st.subheader("Net Worth Trend")
-                autoscale = st.checkbox("Autoscale Y-Axis (Zoom to Visible Range)", value=False)
-
-                fig = go.Figure()
-                df_plot = snapshots_df.sort_values("run_date")
-                fig.add_trace(
-                    go.Scatter(
-                        x=df_plot["run_date"],
-                        y=df_plot["net_worth_cad"],
-                        name="Net Worth",
-                        mode="lines+markers",
-                    )
+            if latest is not None:
+                current_nw = _float(latest.get("net_worth_cad"))
+                c1, c2, c3, c4, c5, c6 = st.columns(6)
+                c1.metric("Net Worth (CAD)", f"${current_nw:,.2f}")
+                c2.metric("Invested", f"${_float(latest.get('invested_cad')):,.2f}")
+                c3.metric("Cash", f"${_float(latest.get('cash_cad')):,.2f}")
+                c4.metric(
+                    "Day Change",
+                    f"${_float(latest.get('day_change_cad')):+,.2f}",
+                    f"{_float(latest.get('day_pct')):+.2f}%",
                 )
-                fig.add_trace(
-                    go.Scatter(
-                        x=df_plot["run_date"],
-                        y=df_plot["invested_cad"],
-                        name="Invested",
-                        mode="lines",
-                    )
-                )
-                fig.add_trace(
-                    go.Scatter(
-                        x=df_plot["run_date"],
-                        y=df_plot["cash_cad"],
-                        name="Cash",
-                        mode="lines",
-                    )
-                )
+                c5.metric("All-Time", f"{_float(latest.get('all_time_pct')):+.2f}%")
 
-                yaxis_config = {}
-                if autoscale:
-                    yaxis_config = {"autorange": True}
+                if peak_nw > 0:
+                    change_from_peak_pct = (current_nw - peak_nw) / peak_nw * 100
+                    change_from_peak_amt = current_nw - peak_nw
+                    c6.metric(
+                        "Peak Net Worth (CAD)",
+                        f"${peak_nw:,.2f}",
+                        delta=f"{change_from_peak_pct:+.2f}%",
+                    )
+                    amt_str = (
+                        f"+${abs(change_from_peak_amt):,.2f}"
+                        if change_from_peak_amt >= 0
+                        else f"-${abs(change_from_peak_amt):,.2f}"
+                    )
+                    st.caption(
+                        f"Selected vs peak net worth: {change_from_peak_pct:+.2f}% ({amt_str})"
+                    )
 
-                fig.update_layout(title="", height=400, yaxis=yaxis_config, uirevision="constant")
-                st.plotly_chart(fig, use_container_width=True)
+        if len(snapshots_df) > 1:
+            st.subheader("Net Worth Trend")
+            autoscale = st.checkbox("Autoscale Y-Axis (Zoom to Visible Range)", value=False)
+
+            fig = go.Figure()
+            df_plot = snapshots_df.sort_values("run_date")
+            fig.add_trace(
+                go.Scatter(
+                    x=df_plot["run_date"],
+                    y=df_plot["net_worth_cad"],
+                    name="Net Worth",
+                    mode="lines+markers",
+                )
+            )
+            fig.add_trace(
+                go.Scatter(
+                    x=df_plot["run_date"],
+                    y=df_plot["invested_cad"],
+                    name="Invested",
+                    mode="lines",
+                )
+            )
+            fig.add_trace(
+                go.Scatter(
+                    x=df_plot["run_date"],
+                    y=df_plot["cash_cad"],
+                    name="Cash",
+                    mode="lines",
+                )
+            )
+
+            yaxis_config = {}
+            if autoscale:
+                yaxis_config = {"autorange": True}
+
+            fig.update_layout(title="", height=400, yaxis=yaxis_config, uirevision="constant")
+            st.plotly_chart(fig, use_container_width=True)
     except Exception as e:
         st.warning(f"Portfolio data unavailable: {e}")
 

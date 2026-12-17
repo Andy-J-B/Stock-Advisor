@@ -125,7 +125,7 @@ def _fetch_stats(ticker: str) -> dict:
 
     week_change = _num(info.get("52WeekChange"))
     market_cap = _num(info.get("marketCap"))
-    return {
+    result = {
         "name": info.get("shortName") or info.get("longName") or ticker,
         "sector": info.get("sector") or "",
         "industry": info.get("industry") or "",
@@ -142,6 +142,20 @@ def _fetch_stats(ticker: str) -> dict:
         "beta": _num(info.get("beta")),
         "target_mean": _num(info.get("targetMeanPrice")),
     }
+    substantive = (
+        "sector",
+        "industry",
+        "market_cap",
+        "pe",
+        "forward_pe",
+        "high_52w",
+        "low_52w",
+        "beta",
+        "target_mean",
+    )
+    if not any(result[field] not in (None, "") for field in substantive) and result["name"] == ticker:
+        return {}
+    return result
 
 
 def fetch_ticker_stats(tickers) -> dict[str, dict]:
@@ -158,12 +172,10 @@ def _currency_for(ticker: str, holding: dict, quote: dict) -> str:
     for candidate in (quote.get("currency"), holding.get("currency")):
         if candidate and str(candidate).strip():
             return str(candidate).strip().upper()
+    # A bare US symbol held in a CAD account is still a USD instrument; the
+    # ticker suffix is the reliable currency signal when metadata is missing.
     if ticker.endswith(_CAD_SUFFIXES):
         return "CAD"
-    if str(holding.get("account") or "").strip().upper() == "CAD":
-        # A bare US symbol held in a CAD account is still a USD instrument;
-        # the ticker suffix is the reliable currency signal.
-        return "USD"
     return "USD"
 
 

@@ -459,6 +459,7 @@ The dashboard is a pure read-only viewer over the Postgres history tables
 (**no coupling to the local `portfolio.db`**). Its sidebar can also trigger the
 GitHub Actions nightly-brief workflow (see below):
 - Prev/◀/▶/next buttons + date slider to scrub through days
+- **Overview** tab defaults to **Live prices**: re-prices the latest synced holdings (`portfolio_holdings` / `portfolio_accounts`, falling back to the latest snapshot) with live Yahoo Finance quotes + FX, shows net worth / invested / cash / day change / all-time / peak, and a per-stock table with live price, day change, CAD value/P&L, 52-week range, P/E, dividend yield, market cap, beta and analyst target. Use the toggle to return to the stored snapshot for the selected date and the refresh button to bust the 60s quote cache. Live quotes and stats degrade to stored snapshot prices/cost basis when offline.
 - Market overview for the selected day: S&P 500 / NASDAQ / TSX 60 close + daily change, and top macro headlines
 - Color-coded conviction table with per-component breakdown, anomaly flags, price, daily % change, Δ vs the previous run (color-coded), signal agreement, and action hint
 - Score distribution histogram and a Biggest Movers panel for the selected day

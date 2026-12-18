@@ -176,6 +176,16 @@ def _float(value, default: float = 0.0) -> float:
         return default
 
 
+def _signed_cad(value) -> str:
+    """Format CAD with a leading sign before the dollar sign: -$77.81 / +$5,922.54."""
+    amount = _float(value)
+    if amount > 0:
+        return f"+${amount:,.2f}"
+    if amount < 0:
+        return f"-${abs(amount):,.2f}"
+    return "$0.00"
+
+
 def _load_live_basis() -> dict:
     """Latest holdings/cash for live pricing.
 
@@ -496,28 +506,30 @@ with tabs[0]:
             c3.metric("Cash", f"${live_result['cash']:,.2f}")
             c4.metric(
                 "Day Change",
-                f"${live_result['day_chg']:+,.2f}",
+                _signed_cad(live_result["day_chg"]),
                 f"{live_result['day_pct']:+.2f}%",
             )
             c5.metric(
                 "All-Time",
                 f"{live_result['all_time_pct']:+.2f}%",
-                f"${live_result['all_time_cad']:+,.2f}",
+                _signed_cad(live_result["all_time_cad"]),
             )
-            if peak_nw > 0:
-                change_from_peak_pct = (current_nw - peak_nw) / peak_nw * 100
-                change_from_peak_amt = current_nw - peak_nw
+            live_peak_nw = max(peak_nw, current_nw)
+            if live_peak_nw > 0:
+                change_from_peak_pct = (current_nw - live_peak_nw) / live_peak_nw * 100
+                change_from_peak_amt = current_nw - live_peak_nw
                 c6.metric(
                     "Peak Net Worth (CAD)",
-                    f"${peak_nw:,.2f}",
+                    f"${live_peak_nw:,.2f}",
                     delta=f"{change_from_peak_pct:+.2f}%",
                 )
-                amt_str = (
-                    f"+${abs(change_from_peak_amt):,.2f}"
-                    if change_from_peak_amt >= 0
-                    else f"-${abs(change_from_peak_amt):,.2f}"
-                )
-                st.caption(f"Live vs peak net worth: {change_from_peak_pct:+.2f}% ({amt_str})")
+                if current_nw > peak_nw:
+                    st.caption("Live net worth is at a new high.")
+                else:
+                    st.caption(
+                        "Live vs peak net worth: "
+                        f"{change_from_peak_pct:+.2f}% ({_signed_cad(change_from_peak_amt)})"
+                    )
 
             if live_result["rows"]:
                 st.subheader("Portfolio Stocks — Live Prices & Statistics")
@@ -607,7 +619,7 @@ with tabs[0]:
                 c3.metric("Cash", f"${_float(latest.get('cash_cad')):,.2f}")
                 c4.metric(
                     "Day Change",
-                    f"${_float(latest.get('day_change_cad')):+,.2f}",
+                    _signed_cad(latest.get("day_change_cad")),
                     f"{_float(latest.get('day_pct')):+.2f}%",
                 )
                 c5.metric("All-Time", f"{_float(latest.get('all_time_pct')):+.2f}%")
@@ -620,13 +632,9 @@ with tabs[0]:
                         f"${peak_nw:,.2f}",
                         delta=f"{change_from_peak_pct:+.2f}%",
                     )
-                    amt_str = (
-                        f"+${abs(change_from_peak_amt):,.2f}"
-                        if change_from_peak_amt >= 0
-                        else f"-${abs(change_from_peak_amt):,.2f}"
-                    )
                     st.caption(
-                        f"Selected vs peak net worth: {change_from_peak_pct:+.2f}% ({amt_str})"
+                        "Selected vs peak net worth: "
+                        f"{change_from_peak_pct:+.2f}% ({_signed_cad(change_from_peak_amt)})"
                     )
 
         if len(snapshots_df) > 1:

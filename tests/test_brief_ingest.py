@@ -23,7 +23,7 @@ def test_ingest_failure_is_isolated_from_the_composite_brief(monkeypatch):
     monkeypatch.setattr(console, "_width", 200)
     monkeypatch.setattr("src.brief.run_brief", lambda **_: _run_with_one_score())
 
-    def explode(_path):
+    def explode(_path, **kwargs):
         raise RuntimeError("snapshot is unreadable")
 
     monkeypatch.setattr("src.predictions.import_snapshot_with_meta", explode)
@@ -57,7 +57,7 @@ def test_successful_ingest_evaluates_the_imported_window(monkeypatch):
     monkeypatch.setattr("src.brief.run_brief", lambda **_: _run_with_one_score())
     monkeypatch.setattr(
         "src.predictions.import_snapshot_with_meta",
-        lambda _path: ImportResult(
+        lambda _path, **kwargs: ImportResult(
             written=6,
             snapshot_id="phase-b-live-deadbeef",
             since=date(2026, 1, 2),
@@ -88,4 +88,4 @@ def test_successful_ingest_evaluates_the_imported_window(monkeypatch):
     assert calls[0].get("signals") is None
     assert calls[1]["signals"] is signals
     assert calls[1]["since"] == date(2026, 1, 2)
-    assert calls[1]["until"] == date(2026, 1, 2)
+    assert calls[1].get("until") is None

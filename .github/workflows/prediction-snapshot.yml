@@ -1,0 +1,72 @@
+name: Prediction Snapshot Sync
+
+on:
+  repository_dispatch:
+    types: [prediction-snapshot]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: prediction-snapshot
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Materialize dispatched snapshot
+        id: snapshot
+        env:
+          MANIFEST_B64: ${{ github.event.client_payload.manifest_b64 }}
+          PREDICTIONS_B64: ${{ github.event.client_payload.predictions_b64 }}
+        run: |
+          python - <<'PY'
+          import os
+          import pathlib
+
+          from src import predictions
+
+          root = predictions.materialize_dispatch_payload(
+              {
+                  "manifest_b64": os.environ.get("MANIFEST_B64", ""),
+                  "predictions_b64": os.environ.get("PREDICTIONS_B64", ""),
+              },
+              pathlib.Path("data/incoming"),
+          )
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"path={root}\n")
+          print(f"materialized {root}")
+          PY
+
+      - name: Sync predictions and evaluate track record
+        env:
+          SNAPSHOT_PATH: ${{ steps.snapshot.outputs.path }}
+          DATABASE_URL: ${{ secrets.SUPABASE_DB_URL }}
+          DATABASE_REST_URL: ${{ secrets.SUPABASE_REST_URL }}
+          SUPABASE_PUBLISHABLE_KEY: ${{ secrets.SUPABASE_PUBLISHABLE_KEY }}
+        run: |
+          python main.py sync-predictions "$SNAPSHOT_PATH" \
+            --source auto --require-supabase --json
+
+      - name: Notify on failure
+        if: failure()
+        run: |
+          curl -s -X POST \
+            -H "Content-Type: application/json" \
+            -d '{"content":"Prediction snapshot sync failed — check Actions log"}' \
+            "$NOTIFY_WEBHOOK_URL" || true
+        env:
+          NOTIFY_WEBHOOK_URL: ${{ secrets.NOTIFY_WEBHOOK_URL }}

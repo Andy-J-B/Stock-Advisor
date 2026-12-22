@@ -8,11 +8,14 @@ portable fallback (and the only format whose ``content_sha`` can be verified).
 
 from __future__ import annotations
 
+import base64
+import binascii
 import hashlib
 import json
 import logging
+import re
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -83,6 +86,19 @@ class ImportResult:
     since: date | None
     until: date | None
     predictors: list[str]
+    supabase_written: int = 0
+
+
+@dataclass
+class SyncResult:
+    """End-to-end prediction sync: import, Supabase mirror, evaluation."""
+
+    imported: ImportResult
+    supabase_predictions_written: int
+    signals_evaluated: int
+    outcomes_complete: int
+    effective_since: date
+    horizons: list[int]
 
 
 def read_manifest(path: Path | str) -> dict[str, Any]:
@@ -246,11 +262,14 @@ def import_snapshot_with_meta(
     until: date | None = None,
     verify_content: bool = False,
     chunk_size: int = 2000,
+    persist_supabase: bool = False,
 ) -> ImportResult:
     """Upsert a snapshot and report the window/predictors that were written.
 
     The key is ``(run_date, ticker, horizon_days, predictor)``, so reruns are
-    idempotent.
+    idempotent. With ``persist_supabase`` the same rows are mirrored into the
+    Supabase ``predictions`` table so later runs can evaluate predictions that
+    are still pending when the nightly job's local SQLite database disappears.
     """
     from src.database import Prediction, db, init_db
 
@@ -282,6 +301,8 @@ def import_snapshot_with_meta(
         until=date.fromisoformat(run_dates[-1]),
         predictors=sorted({row["predictor"] for row in rows}),
     )
+    if persist_supabase:
+        result.supabase_written = persist_predictions_supabase(rows)
     log.info(
         "imported %d prediction rows from %s (%d predictors, %d horizons, %s..%s)",
         written,
@@ -397,3 +418,242 @@ def signals_from_db(
             )
         )
     return signals
+
+
+def persist_predictions_supabase(rows: Iterable[dict[str, Any]]) -> int:
+    """Mirror normalized snapshot rows into Supabase ``predictions``.
+
+    The table is keyed by ``(run_date, ticker, horizon_days, predictor)`` and
+    already has read/write RLS policies in ``sql/supabase_brief.sql``. Returns
+    the number of rows sent (0 when Supabase is not configured or the request
+    fails; callers that require a durable mirror can detect that).
+    """
+    acked_rows = list(rows)
+    if not acked_rows:
+        return 0
+    from src.track_record import _rest_upsert
+
+    payloads = [
+        {field: row.get(field) for field in DB_FIELDS}
+        for row in acked_rows
+    ]
+    return _rest_upsert(
+        "predictions",
+        payloads,
+        on_conflict="run_date,ticker,horizon_days,predictor",
+    )
+
+
+def _as_optional_float(value: Any) -> float | None:
+    if value is None or value == "":
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def signals_from_supabase(
+    *,
+    since: date | None = None,
+    until: date | None = None,
+    ticker: str | None = None,
+    predictors: Iterable[str] | None = None,
+    horizons: Iterable[int] | None = None,
+) -> list[Any]:
+    """Load tracked predictions from Supabase as ``track_record.Signal`` rows.
+
+    This is the durable source across CI runs: the local SQLite table is
+    ephemeral, so a prediction made on day 0 must remain discoverable on day 30
+    when its 30-day horizon matures.
+    """
+    from src.track_record import _rest_get_all
+
+    params: dict[str, Any] = {
+        "select": (
+            "run_date,ticker,horizon_days,predictor,direction,probability_up,"
+            "score,tier,model_id,snapshot_id"
+        ),
+        "order": "run_date.asc",
+    }
+    if since:
+        params["run_date"] = f"gte.{since.isoformat()}"
+    if until:
+        params["run_date"] = f"lte.{until.isoformat()}"
+    if ticker:
+        params["ticker"] = f"eq.{ticker.upper()}"
+    if predictors:
+        wanted = sorted({str(p) for p in predictors})
+        params["predictor"] = f"in.({','.join(wanted)})"
+    if horizons:
+        wanted_h = sorted({int(h) for h in horizons})
+        params["horizon_days"] = f"in.({','.join(str(h) for h in wanted_h)})"
+
+    rows = _rest_get_all("predictions", params)
+    signals: list[Any] = []
+    for row in rows:
+        run_date = _as_date(row.get("run_date"))
+        ticker_value = str(row.get("ticker") or "").upper().strip()
+        if run_date is None or not ticker_value:
+            continue
+        try:
+            horizon = int(row.get("horizon_days"))
+        except (TypeError, ValueError):
+            continue
+        direction = row.get("direction")
+        try:
+            direction_int = int(direction) if direction is not None else 0
+        except (TypeError, ValueError):
+            direction_int = 0
+        signals.append(
+            _signal_from_row(
+                {
+                    "run_date": run_date.isoformat(),
+                    "ticker": ticker_value,
+                    "horizon_days": horizon,
+                    "predictor": str(row.get("predictor") or ""),
+                    "direction": direction_int,
+                    "probability_up": _as_optional_float(row.get("probability_up")),
+                    "score": _as_optional_float(row.get("score")),
+                    "tier": str(row.get("tier") or "research"),
+                    "model_id": row.get("model_id"),
+                    "snapshot_id": row.get("snapshot_id"),
+                }
+            )
+        )
+    return signals
+
+
+def _as_date(value: Any) -> date | None:
+    if isinstance(value, date):
+        return value
+    text = str(value or "")[:10]
+    try:
+        return date.fromisoformat(text)
+    except ValueError:
+        return None
+
+
+def signals_from_source(
+    *,
+    since: date | None = None,
+    until: date | None = None,
+    ticker: str | None = None,
+    predictors: Iterable[str] | None = None,
+    horizons: Iterable[int] | None = None,
+    source: str = "auto",
+) -> list[Any]:
+    """Load prediction signals from Supabase, falling back to local SQLite."""
+    source = source.lower()
+    if source in ("auto", "supabase"):
+        signals = signals_from_supabase(
+            since=since,
+            until=until,
+            ticker=ticker,
+            predictors=predictors,
+            horizons=horizons,
+        )
+        if signals or source == "supabase":
+            return signals
+    return signals_from_db(
+        since=since,
+        until=until,
+        ticker=ticker,
+        predictors=predictors,
+        horizons=horizons,
+    )
+
+
+_SAFE_SNAPSHOT_ID = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def materialize_dispatch_payload(
+    payload: dict[str, Any],
+    out_dir: Path | str,
+) -> Path:
+    """Decode a GitHub ``repository_dispatch`` snapshot into a local directory.
+
+    Validates base64, the snapshot id (no path traversal), the contract and the
+    content hash before returning a directory that ``import_snapshot`` can read.
+    """
+    manifest_b64 = payload.get("manifest_b64")
+    predictions_b64 = payload.get("predictions_b64")
+    if not manifest_b64 or not predictions_b64:
+        raise SnapshotError("dispatch payload missing manifest_b64 or predictions_b64")
+    try:
+        manifest_bytes = base64.b64decode(str(manifest_b64), validate=True)
+        jsonl_bytes = base64.b64decode(str(predictions_b64), validate=True)
+    except (ValueError, binascii.Error) as exc:
+        raise SnapshotError(f"invalid dispatch base64 payload: {exc}") from exc
+    try:
+        manifest = json.loads(manifest_bytes)
+    except json.JSONDecodeError as exc:
+        raise SnapshotError(f"invalid dispatch manifest JSON: {exc}") from exc
+    snapshot_id = str(manifest.get("snapshot_id") or "")
+    if (
+        not snapshot_id
+        or not _SAFE_SNAPSHOT_ID.match(snapshot_id)
+        or snapshot_id in (".", "..")
+    ):
+        raise SnapshotError(f"unsafe or missing snapshot_id: {snapshot_id!r}")
+
+    root = Path(out_dir) / snapshot_id
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "manifest.json").write_bytes(manifest_bytes)
+    (root / "predictions.jsonl").write_bytes(jsonl_bytes)
+    # Reuse the normal consumer validation (contract, schema, row fields,
+    # row_count and content_sha) so dispatch cannot bypass any check.
+    load_snapshot(root, verify_content=True)
+    return root
+
+
+def sync_predictions_and_evaluate(
+    path: Path | str,
+    *,
+    source: str = "auto",
+    lookback_days: int = 90,
+    since: date | None = None,
+    verify_content: bool = False,
+) -> SyncResult:
+    """Import a snapshot, mirror it to Supabase, and evaluate tracked horizons.
+
+    Evaluation spans ``since`` through today for the snapshot's predictors and
+    horizons, not just the snapshot's run date. That is what lets a pending 7d
+    or 30d prediction persist across ephemeral GitHub Actions runs and mature in
+    place when its exit bar arrives.
+    """
+    source = source.lower()
+    snap = load_snapshot(path, verify_content=verify_content)
+    imported = import_snapshot_with_meta(
+        path,
+        verify_content=verify_content,
+        persist_supabase=source in ("auto", "supabase"),
+    )
+    effective_since = since or (
+        date.today() - timedelta(days=max(int(lookback_days), 1))
+    )
+    if imported.since and imported.since < effective_since:
+        effective_since = imported.since
+    horizons = sorted({int(row["horizon_days"]) for row in snap.rows})
+    signals = signals_from_source(
+        since=effective_since,
+        predictors=imported.predictors,
+        horizons=horizons,
+        source=source,
+    )
+    from src import track_record
+
+    outcomes = track_record.evaluate_and_store(
+        since=effective_since,
+        horizons=horizons,
+        source=source,
+        signals=signals,
+    )
+    return SyncResult(
+        imported=imported,
+        supabase_predictions_written=imported.supabase_written,
+        signals_evaluated=len(signals),
+        outcomes_complete=len(outcomes),
+        effective_since=effective_since,
+        horizons=horizons,
+    )

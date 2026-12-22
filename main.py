@@ -2147,6 +2147,14 @@ def brief_cmd(
         "--ingest-predictions",
         help="Import a quant-alg prediction snapshot before evaluating.",
     ),
+    prediction_lookback_days: int = typer.Option(
+        90,
+        "--prediction-lookback-days",
+        help=(
+            "How many days of tracked predictions to re-evaluate so pending "
+            "1/7/30d horizons can mature."
+        ),
+    ),
     source: str = typer.Option(
         "auto",
         "--source",
@@ -2332,7 +2340,10 @@ def brief_cmd(
     if ingest_predictions:
         with console.status("[bold cyan]Importing prediction snapshot...[/bold cyan]"):
             try:
-                ingested = predictions.import_snapshot_with_meta(ingest_predictions)
+                ingested = predictions.import_snapshot_with_meta(
+                    ingest_predictions,
+                    persist_supabase=source in ("auto", "supabase"),
+                )
             except Exception as exc:  # noqa: BLE001
                 console.print(
                     f"[yellow]Prediction ingest failed: {exc}. "
@@ -2344,10 +2355,15 @@ def brief_cmd(
                 if ingested.since and ingested.until
                 else "no rows"
             )
+            mirror = (
+                f", supabase={ingested.supabase_written}"
+                if source in ("auto", "supabase")
+                else ""
+            )
             console.print(
                 f"[green]Imported {ingested.written} prediction rows[/green] "
                 f"[dim]({ingested.snapshot_id}, {window}, "
-                f"{len(ingested.predictors)} predictor(s)).[/dim]"
+                f"{len(ingested.predictors)} predictor(s){mirror}).[/dim]"
             )
 
     # Outcome evaluation (track record). Runs after the new signals are stored
@@ -2366,14 +2382,18 @@ def brief_cmd(
 
         if ingested is not None and ingested.written and ingested.since:
             try:
-                signals = predictions.signals_from_db(
-                    since=ingested.since,
-                    until=ingested.until,
+                effective_since = date.today() - timedelta(
+                    days=max(int(prediction_lookback_days), 1)
+                )
+                if ingested.since < effective_since:
+                    effective_since = ingested.since
+                signals = predictions.signals_from_source(
+                    since=effective_since,
                     predictors=ingested.predictors,
+                    source=source,
                 )
                 imported = track_record.evaluate_and_store(
-                    since=ingested.since,
-                    until=ingested.until,
+                    since=effective_since,
                     signals=signals,
                     source=source,
                 )
@@ -2511,6 +2531,100 @@ def import_predictions_cmd(
     )
 
 
+@app.command("sync-predictions")
+def sync_predictions_cmd(
+    path: str = typer.Argument(..., help="Snapshot directory from quant-alg."),
+    source: str = typer.Option(
+        "auto",
+        "--source",
+        help="Where to mirror/evaluate: auto, supabase, or local.",
+    ),
+    lookback_days: int = typer.Option(
+        90,
+        "--lookback-days",
+        help="Rolling calendar-day window of tracked predictions to evaluate.",
+    ),
+    since: str = typer.Option(
+        None,
+        "--since",
+        help="Override the earliest run_date to evaluate (ISO date).",
+    ),
+    verify: bool = typer.Option(
+        False,
+        "--verify",
+        help="Recompute the JSONL content hash and fail on mismatch.",
+    ),
+    require_supabase: bool = typer.Option(
+        False,
+        "--require-supabase",
+        help="Fail if prediction rows could not be mirrored to Supabase (CI).",
+    ),
+    as_json: bool = typer.Option(False, "--json", help="Emit machine-readable JSON."),
+):
+    """Import a snapshot, mirror it to Supabase, and mature tracked horizons.
+
+    Unlike a one-day import this evaluates every tracked prediction for the
+    snapshot's predictor(s) and horizons across the rolling lookback window.
+    That keeps pending 7d/30d rows alive across ephemeral CI runs, updates their
+    progress counters, and closes them when the exit bar arrives.
+    """
+    source = source.lower()
+    if source not in ("auto", "supabase", "local"):
+        console.print("[red]--source must be auto, supabase or local.[/red]")
+        raise typer.Exit(code=1)
+    try:
+        since_date = date.fromisoformat(since) if since else None
+    except ValueError:
+        console.print(f"[red]Invalid --since date: {since}[/red]")
+        raise typer.Exit(code=1)
+    if require_supabase and source == "local":
+        console.print("[red]--require-supabase cannot be used with --source local.[/red]")
+        raise typer.Exit(code=1)
+
+    try:
+        result = predictions.sync_predictions_and_evaluate(
+            path,
+            source=source,
+            lookback_days=lookback_days,
+            since=since_date,
+            verify_content=verify,
+        )
+    except (predictions.SnapshotError, ValueError) as exc:
+        console.print(f"[red]Prediction sync failed: {exc}[/red]")
+        raise typer.Exit(code=1)
+
+    payload = {
+        "snapshot_id": result.imported.snapshot_id,
+        "imported_rows": result.imported.written,
+        "supabase_predictions_written": result.supabase_predictions_written,
+        "signals_evaluated": result.signals_evaluated,
+        "outcomes_complete": result.outcomes_complete,
+        "effective_since": result.effective_since.isoformat(),
+        "horizons": result.horizons,
+        "predictors": result.imported.predictors,
+    }
+    if as_json:
+        typer.echo(json.dumps(payload, indent=2))
+    else:
+        console.print(
+            f"[green]Synced {result.imported.written} prediction rows[/green] "
+            f"from {result.imported.snapshot_id} "
+            f"(supabase={result.supabase_predictions_written}, "
+            f"signals={result.signals_evaluated}, "
+            f"complete={result.outcomes_complete}, "
+            f"since={result.effective_since.isoformat()})."
+        )
+
+    if require_supabase and (
+        result.supabase_predictions_written < result.imported.written
+    ):
+        console.print(
+            "[red]Supabase prediction mirror is incomplete; check "
+            "DATABASE_REST_URL and SUPABASE_PUBLISHABLE_KEY.[/red]"
+        )
+        raise typer.Exit(code=1)
+
+
 @app.command("track-record")
 def track_record_cmd(
     since: str = typer.Option(
@@ -2629,8 +2743,12 @@ def track_record_cmd(
         )
         with console.status("[bold cyan]Evaluating signals...[/bold cyan]"):
             if imported:
-                signals = predictions.signals_from_db(
-                    since=since_date, until=until_date, ticker=ticker, predictors=pred_ids
+                signals = predictions.signals_from_source(
+                    since=since_date,
+                    until=until_date,
+                    ticker=ticker,
+                    predictors=pred_ids,
+                    source=source,
                 )
                 outcomes = track_record.evaluate_and_store(
                     since=since_date,

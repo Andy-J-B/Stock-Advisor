@@ -18,6 +18,12 @@ from sqlalchemy import create_engine, text
 
 from src import live_quotes
 from src.github_dispatch import dispatch_repository_event, workflow_runs_url
+from src.prediction_progress import (
+    MIN_DIRECTIONAL_OBSERVATIONS,
+    pending_queue,
+    progress_breakdown,
+    progress_summary,
+)
 from src.track_record import (
     calibration_bins,
     outcomes_from_records,
@@ -1353,14 +1359,70 @@ with tabs[9]:
         )
 
 with tabs[10]:
-    st.header("Track Record — Did the advice work?")
+    st.header("Track Record — Prediction Progress")
+    st.caption(
+        "Two states are kept separate: **in progress** predictions have not "
+        "reached their exit bar and have no return yet; **matured** predictions "
+        "have a fixed entry/exit bar and carry the hit-rate and calibration "
+        "diagnostics. Hit rate counts directional calls only; a neutral "
+        "(no-call) row is never counted as a miss."
+    )
+
+    def _pct(value, digits: int = 1) -> str:
+        if value is None or pd.isna(value):
+            return "—"
+        return f"{float(value):.{digits}f}%"
+
+    def _signed_pct(value, digits: int = 2) -> str:
+        if value is None or pd.isna(value):
+            return "—"
+        return f"{float(value):+.{digits}f}%"
+
+    def _num(value, digits: int = 3) -> str:
+        if value is None or pd.isna(value):
+            return "—"
+        return f"{float(value):+.{digits}f}"
+
     try:
-        tr_filters = st.columns([1, 1, 1, 1.4, 1.1])
-        tr_since = tr_filters[0].date_input(
-            "Signals since",
-            value=(pd.Timestamp.today() - pd.Timedelta(days=180)).date(),
-            key="tr_since",
+        filter_cols = st.columns([1.2, 1, 1.3, 1, 1.1, 1.1])
+        history_options = [
+            "All history",
+            "Last 30 days",
+            "Last 90 days",
+            "Last 180 days",
+            "Last 365 days",
+            "Custom",
+        ]
+        tr_window = filter_cols[0].selectbox(
+            "History window",
+            history_options,
+            index=0,
+            key="tr_window",
+            help=(
+                "All history ensures 30-day horizons have room to mature. "
+                "Pending rows are always shown if their run_date is in range."
+            ),
         )
+        if tr_window == "Custom":
+            custom_since = st.date_input(
+                "Signals since",
+                value=(pd.Timestamp.today() - pd.Timedelta(days=180)).date(),
+                key="tr_since",
+            )
+            tr_since = custom_since
+        elif tr_window == "All history":
+            tr_since = pd.Timestamp("1970-01-01").date()
+        else:
+            days_by_window = {
+                "Last 30 days": 30,
+                "Last 90 days": 90,
+                "Last 180 days": 180,
+                "Last 365 days": 365,
+            }
+            tr_since = (
+                pd.Timestamp.today() - pd.Timedelta(days=days_by_window[tr_window])
+            ).date()
+
         base_columns = (
             "run_date, ticker, action, composite, horizon_days, "
             "entry_date, exit_date, entry_price, exit_price, return_pct, "
@@ -1371,7 +1433,7 @@ with tabs[10]:
             outcomes_df = pd.read_sql(
                 text(
                     f"SELECT {base_columns}, predictor, score, probability_up, "
-                    "tier, model_id FROM signal_outcomes "
+                    "tier, model_id, direction FROM signal_outcomes "
                     "WHERE run_date >= :d ORDER BY run_date"
                 ),
                 engine,
@@ -1393,6 +1455,8 @@ with tabs[10]:
             outcomes_df["score"] = outcomes_df["composite"]
             outcomes_df["probability_up"] = None
             outcomes_df["model_id"] = None
+            outcomes_df["direction"] = None
+
         if outcomes_df.empty:
             st.info(
                 "No outcomes stored yet. Run `python main.py track-record --persist` "
@@ -1401,199 +1465,425 @@ with tabs[10]:
         else:
             if "status" not in outcomes_df.columns:
                 outcomes_df["status"] = "complete"
-            outcomes_df["status"] = outcomes_df["status"].fillna("complete")
+            outcomes_df["status"] = (
+                outcomes_df["status"].fillna("complete").astype(str)
+            )
+            if "direction" not in outcomes_df.columns:
+                outcomes_df["direction"] = None
+            outcomes_df["action_label"] = (
+                outcomes_df["action"].fillna("(none)").astype(str)
+            )
+            outcomes_df["predictor_label"] = (
+                outcomes_df["predictor"].fillna("composite").astype(str)
+            )
+            outcomes_df["tier_label"] = (
+                outcomes_df["tier"].fillna("composite").astype(str)
+            )
+
             horizons = sorted(
                 int(h) for h in outcomes_df["horizon_days"].dropna().unique()
             )
-            selected_h = tr_filters[1].multiselect(
+            selected_h = filter_cols[1].multiselect(
                 "Horizons (trading days)", horizons, default=horizons, key="tr_h"
             )
-            actions = sorted(
-                str(a) for a in outcomes_df["action"].dropna().unique()
-            )
-            selected_a = tr_filters[2].multiselect(
-                "Actions", actions, default=actions, key="tr_a"
-            )
-            predictors = sorted(
-                str(p) for p in outcomes_df["predictor"].dropna().unique()
-            )
-            selected_p = tr_filters[3].multiselect(
+            predictors = sorted(outcomes_df["predictor_label"].unique())
+            selected_p = filter_cols[2].multiselect(
                 "Predictors", predictors, default=predictors, key="tr_p"
             )
-            tiers = sorted(str(t) for t in outcomes_df["tier"].dropna().unique())
+            tiers = sorted(outcomes_df["tier_label"].unique())
             # Stale rows are still imported and scored, but they are not an
             # actionable snapshot: hide them by default and say so.
             default_tiers = [t for t in tiers if t != "stale"] or tiers
-            selected_t = tr_filters[4].multiselect(
+            selected_t = filter_cols[3].multiselect(
                 "Tiers", tiers, default=default_tiers, key="tr_t"
             )
-            stale_count = int((outcomes_df["tier"].astype(str) == "stale").sum())
-            if stale_count and "stale" not in selected_t:
+            actions = sorted(outcomes_df["action_label"].unique())
+            selected_a = filter_cols[4].multiselect(
+                "Actions", actions, default=actions, key="tr_a"
+            )
+            show_stale = "stale" in selected_t
+
+            stale_count = int((outcomes_df["tier_label"] == "stale").sum())
+            if stale_count and not show_stale:
                 st.caption(
                     f"{stale_count} stale prediction rows are hidden (their bar "
                     "lagged the expected session). Select the stale tier to "
                     "inspect them."
                 )
+
             filtered = outcomes_df[
                 outcomes_df["horizon_days"].isin(selected_h)
-                & outcomes_df["action"].astype(str).isin(selected_a)
-                & outcomes_df["predictor"].astype(str).isin(selected_p)
-                & outcomes_df["tier"].astype(str).isin(selected_t)
+                & outcomes_df["action_label"].isin(selected_a)
+                & outcomes_df["predictor_label"].isin(selected_p)
+                & outcomes_df["tier_label"].isin(selected_t)
             ].copy()
-            view = filtered[filtered["status"] == "complete"].copy()
-            pending = filtered[filtered["status"] == "pending"].copy()
+            outcomes = outcomes_from_records(filtered.to_dict("records"))
 
-            if not pending.empty:
-                pending["Progress"] = pending.apply(
-                    lambda r: f"{int(r.get('bars_elapsed') or 0)}/"
-                    f"{int(r['horizon_days'])}",
-                    axis=1,
+            if not outcomes:
+                st.info("No prediction outcomes match the selected filters.")
+            else:
+                summary = progress_summary(
+                    outcomes, horizons=selected_h or horizons
                 )
-                st.subheader(f"In progress ({len(pending)})")
-                st.caption(
-                    "These horizons have not reached their exit bar yet. They are "
-                    "stored as pending and become complete automatically once the "
-                    "exit price is available."
+                overall = summary["overall"]
+
+                if "research" in set(filtered["tier_label"]):
+                    st.warning(
+                        "Research tier: these predictions are unvalidated "
+                        "(`validated_edge = false`). Treat hit rates and "
+                        "excess returns as diagnostics, not as an edge or a "
+                        "promotion signal."
+                    )
+                if "stale" in set(filtered["tier_label"]):
+                    st.warning(
+                        "Stale rows are included: their feature bar lagged the "
+                        "expected session. Inspect them before relying on them."
+                    )
+
+                kpi_cols = st.columns(6)
+                kpi_cols[0].metric("Predictions tracked", overall["total"])
+                kpi_cols[1].metric(
+                    "Matured",
+                    overall["complete"],
+                    help="Entry and exit bars both exist; return is fixed.",
                 )
-                st.dataframe(
-                    pending[
+                kpi_cols[2].metric(
+                    "In progress",
+                    overall["pending"],
+                    help="Waiting for entry and/or the exit bar. No return yet.",
+                )
+                kpi_cols[3].metric(
+                    "Completion",
+                    _pct(overall["completion_pct"]),
+                    help="Share of tracked predictions that have matured.",
+                )
+                kpi_cols[4].metric(
+                    "Hit rate (matured)",
+                    _pct(overall["hit_rate"]),
+                    help="Direction × excess return > 0 on matured directional "
+                    "calls. Neutral no-calls are excluded.",
+                )
+                kpi_cols[5].metric(
+                    "Directional coverage",
+                    _pct(overall["directional_coverage_pct"]),
+                    help="Share of matured rows that made a direction call "
+                    "(+1 or -1); direction 0 is a no-call.",
+                )
+                if overall["total"]:
+                    completion_fraction = min(
+                        max((overall["completion_pct"] or 0.0) / 100.0, 0.0), 1.0
+                    )
+                    st.progress(completion_fraction)
+                    extra = []
+                    if overall["awaiting_entry"]:
+                        extra.append(
+                            f"{overall['awaiting_entry']} pending row(s) await "
+                            "their entry bar"
+                        )
+                    if overall["mean_strategy_excess_pct"] is not None:
+                        extra.append(
+                            "matured mean strategy excess "
+                            f"{_signed_pct(overall['mean_strategy_excess_pct'])}"
+                        )
+                    if overall["brier"] is not None:
+                        extra.append(f"Brier {overall['brier']:.4f}")
+                    if extra:
+                        st.caption(" · ".join(extra))
+                if (
+                    overall["complete"]
+                    and overall["directional_complete"]
+                    < MIN_DIRECTIONAL_OBSERVATIONS
+                ):
+                    st.caption(
+                        f"⚠️ Only {overall['directional_complete']} matured "
+                        "directional observation(s). Hit rate is anecdotal "
+                        f"until at least {MIN_DIRECTIONAL_OBSERVATIONS} "
+                        "directional rows mature."
+                    )
+
+                st.subheader("Progress by horizon")
+                horizon_rows = summary["horizons"]
+                if horizon_rows:
+                    card_cols = st.columns(len(horizon_rows))
+                    for col, row in zip(card_cols, horizon_rows):
+                        with col:
+                            st.markdown(f"**{row['label']} predictions**")
+                            pct_value = row["completion_pct"]
+                            st.progress(
+                                0.0
+                                if pct_value is None
+                                else min(max(float(pct_value) / 100.0, 0.0), 1.0)
+                            )
+                            st.caption(
+                                f"{row['complete']} matured · "
+                                f"{row['pending']} in progress "
+                                f"({_pct(pct_value)})"
+                            )
+                            if row["pending"]:
+                                avg_progress = row["pending_avg_progress_pct"]
+                                next_bars = row["next_bars_remaining"]
+                                st.caption(
+                                    "Pending avg progress "
+                                    f"{_pct(avg_progress, 0)} · next matures "
+                                    f"in {next_bars} bar(s)"
+                                )
+                            if row["awaiting_entry"]:
+                                st.caption(
+                                    f"{row['awaiting_entry']} awaiting entry bar"
+                                )
+                            st.metric("Hit rate", _pct(row["hit_rate"]))
+                            st.caption(
+                                "Directional coverage "
+                                f"{_pct(row['directional_coverage_pct'])} · "
+                                "strategy excess "
+                                f"{_signed_pct(row['mean_strategy_excess_pct'])}"
+                            )
+                            if row["sample_warning"] and row["complete"]:
+                                st.caption(
+                                    "⚠️ Fewer than 30 matured directional "
+                                    "observations for this horizon."
+                                )
+
+                    horizon_table = pd.DataFrame(
+                        [
+                            {
+                                "Horizon": row["label"],
+                                "Total": row["total"],
+                                "Matured": row["complete"],
+                                "In progress": row["pending"],
+                                "Completion": _pct(row["completion_pct"]),
+                                "Awaiting entry": row["awaiting_entry"],
+                                "Hit rate": _pct(row["hit_rate"]),
+                                "Directional cov.": _pct(
+                                    row["directional_coverage_pct"]
+                                ),
+                                "Mean return": _signed_pct(row["mean_return_pct"]),
+                                "Mean excess": _signed_pct(row["mean_excess_pct"]),
+                                "Strategy excess": _signed_pct(
+                                    row["mean_strategy_excess_pct"]
+                                ),
+                                "Mean MAE": _signed_pct(row["mean_mae_pct"]),
+                                "Brier": (
+                                    "—"
+                                    if row["brier"] is None
+                                    else f"{row['brier']:.4f}"
+                                ),
+                            }
+                            for row in horizon_rows
+                        ]
+                    )
+                    st.dataframe(
+                        horizon_table, use_container_width=True, hide_index=True
+                    )
+                    st.caption(
+                        "Strategy excess is direction × excess return, so it "
+                        "is comparable across models that call different "
+                        "amounts. MAE is the worst close within the horizon "
+                        "window, not a realized loss."
+                    )
+
+                cohorts = summary["cohorts"]
+                if cohorts:
+                    st.subheader("Progress over time")
+                    cohort_df = pd.DataFrame(cohorts)
+                    plot_df = cohort_df.melt(
+                        id_vars=["run_date", "total", "completion_pct"],
+                        value_vars=["complete", "pending"],
+                        var_name="State",
+                        value_name="Predictions",
+                    )
+                    plot_df["State"] = plot_df["State"].map(
+                        {"complete": "Matured", "pending": "In progress"}
+                    )
+                    fig = px.bar(
+                        plot_df,
+                        x="run_date",
+                        y="Predictions",
+                        color="State",
+                        color_discrete_map={
+                            "Matured": "#2ca02c",
+                            "In progress": "#ff7f0e",
+                        },
+                        title="Prediction maturity by signal date",
+                    )
+                    fig.update_layout(
+                        barmode="stack",
+                        xaxis_title="Signal date",
+                        yaxis_title="Predictions",
+                    )
+                    st.plotly_chart(fig, use_container_width=True)
+                    latest_cohort = cohort_df.iloc[-1]
+                    st.caption(
+                        f"Latest signal date {latest_cohort['run_date']} · "
+                        f"{int(latest_cohort['complete'])}/{int(latest_cohort['total'])} "
+                        f"matured ({_pct(latest_cohort['completion_pct'])})"
+                    )
+
+                queue_rows = pending_queue(outcomes)
+                if queue_rows:
+                    st.subheader(f"In progress ({len(queue_rows)})")
+                    st.caption(
+                        "These horizons have not reached their exit bar yet and "
+                        "have no realized return. Entry is the first bar after "
+                        "the signal date; exit is a fixed trading-bar offset. "
+                        "Each nightly sync refreshes progress and matures the "
+                        "row when its exit bar arrives."
+                    )
+                    queue_df = pd.DataFrame(queue_rows)
+                    queue_display = queue_df[
                         [
                             "run_date",
                             "ticker",
-                            "action",
-                            "horizon_days",
+                            "horizon",
+                            "predictor",
+                            "tier",
+                            "direction",
+                            "probability_up",
                             "entry_date",
                             "entry_price",
-                            "Progress",
+                            "progress",
+                            "progress_pct",
+                            "bars_remaining",
+                            "awaiting_entry",
                         ]
-                    ].sort_values(["run_date", "ticker"]),
-                    use_container_width=True,
-                    hide_index=True,
-                )
-
-            if view.empty:
-                if pending.empty:
-                    st.info("No outcomes match the selected filters.")
-                else:
-                    st.info("No matured outcomes yet for these filters.")
-            else:
-                summary_rows = []
-                for h, group in view.groupby("horizon_days"):
-                    group = group.dropna(subset=["return_pct", "excess_return_pct"])
-                    if group.empty:
-                        continue
-                    pair = group[["composite", "return_pct"]].dropna()
-                    ic = (
-                        pair["composite"].rank().corr(pair["return_pct"].rank())
-                        if len(pair) >= 3
-                        else None
-                    )
-                    ordered = group.sort_values("composite")
-                    bucket = max(1, len(ordered) // 10)
-                    decile_spread = (
-                        ordered["return_pct"].tail(bucket).mean()
-                        - ordered["return_pct"].head(bucket).mean()
-                    )
-                    summary_rows.append(
-                        {
-                            "Horizon": f"{int(h)}d",
-                            "Obs": len(group),
-                            "Hit Rate": f"{group['hit'].mean() * 100:.1f}%",
-                            "Mean Ret": f"{group['return_pct'].mean():+.2f}%",
-                            "Median Ret": f"{group['return_pct'].median():+.2f}%",
-                            "Mean Excess": f"{group['excess_return_pct'].mean():+.2f}%",
-                            "Median Excess": f"{group['excess_return_pct'].median():+.2f}%",
-                            "Mean MAE": f"{group['max_adverse_excursion_pct'].mean():+.2f}%",
-                            "IC": "—" if ic is None or pd.isna(ic) else f"{ic:+.3f}",
-                            "Decile Spread": f"{decile_spread:+.2f}%",
+                    ].rename(
+                        columns={
+                            "run_date": "Signal date",
+                            "ticker": "Ticker",
+                            "horizon": "Horizon",
+                            "predictor": "Predictor",
+                            "tier": "Tier",
+                            "direction": "Direction",
+                            "probability_up": "P(up)",
+                            "entry_date": "Entry date",
+                            "entry_price": "Entry price",
+                            "progress": "Bars",
+                            "progress_pct": "Progress %",
+                            "bars_remaining": "Bars left",
+                            "awaiting_entry": "Awaiting entry",
                         }
                     )
-                summary_df = pd.DataFrame(summary_rows)
-                st.dataframe(summary_df, use_container_width=True, hide_index=True)
-                if (view.groupby("horizon_days").size() < 30).any():
-                    st.caption(
-                        "⚠️ At least one horizon has fewer than 30 observations. "
-                        "Treat these numbers as anecdotal until the sample grows."
-                    )
-
-                imported_view = filtered[
-                    filtered["predictor"].astype(str) != "composite"
-                ]
-                if len(predictors) > 1 or not imported_view.empty:
-                    st.subheader("Predictor head-to-head")
-
-                    def _fmt_pct(value):
-                        return "—" if value is None or pd.isna(value) else f"{value:.1f}%"
-
-                    def _fmt_num(value, digits=3):
-                        return (
-                            "—"
-                            if value is None or pd.isna(value)
-                            else f"{value:+.{digits}f}"
-                        )
-
-                    head = summarize_outcomes(
-                        outcomes_from_records(filtered.to_dict("records")),
-                        group_by="predictor_horizon",
-                    )
-                    head_rows = [
-                        {
-                            "Predictor": row["group"],
-                            "Obs": row["observations"],
-                            "Directional": row["directional_observations"],
-                            "Coverage": _fmt_pct(row["directional_coverage_pct"]),
-                            "Hit Rate": _fmt_pct(row["hit_rate"]),
-                            "Mean Excess": _fmt_pct(row["mean_excess_pct"]),
-                            "Strategy Excess": _fmt_pct(
-                                row["mean_strategy_excess_pct"]
-                            ),
-                            "Daily IC": _fmt_num(row["daily_ic"]),
-                            "IC": _fmt_num(row["ic"]),
-                        }
-                        for row in head
-                        if row["observations"] > 0
-                    ]
                     st.dataframe(
-                        pd.DataFrame(head_rows),
+                        queue_display,
                         use_container_width=True,
                         hide_index=True,
-                    )
-                    st.caption(
-                        "Coverage is the share of matured rows with a directional "
-                        "call; a neutral (no-call) row is never counted as a miss. "
-                        "Strategy Excess is direction × excess return, so it is "
-                        "comparable across models that call different amounts."
+                        column_config={
+                            "Progress %": st.column_config.ProgressColumn(
+                                "Progress %",
+                                min_value=0,
+                                max_value=100,
+                                format="%.0f",
+                            ),
+                            "P(up)": st.column_config.NumberColumn(
+                                "P(up)", format="%.3f"
+                            ),
+                        },
                     )
 
-                    prob_rows = filtered[filtered["probability_up"].notna()]
-                    if not prob_rows.empty:
-                        prob_outcomes = outcomes_from_records(
-                            prob_rows.to_dict("records")
-                        )
-                        overall = probability_metrics(prob_outcomes)
+                st.subheader("Progress by predictor")
+                predictor_rows = progress_breakdown(outcomes, "predictor")
+                predictor_table = pd.DataFrame(
+                    [
+                        {
+                            "Predictor": row["group"],
+                            "Total": row["total"],
+                            "Matured": row["complete"],
+                            "In progress": row["pending"],
+                            "Completion": _pct(row["completion_pct"]),
+                            "Hit rate": _pct(row["hit_rate"]),
+                            "Directional cov.": _pct(
+                                row["directional_coverage_pct"]
+                            ),
+                            "Mean excess": _signed_pct(row["mean_excess_pct"]),
+                            "Strategy excess": _signed_pct(
+                                row["mean_strategy_excess_pct"]
+                            ),
+                            "Daily IC": _num(row["daily_ic"]),
+                            "IC": _num(row["ic"]),
+                            "Brier": (
+                                "—"
+                                if row["brier"] is None
+                                else f"{row['brier']:.4f}"
+                            ),
+                        }
+                        for row in predictor_rows
+                    ]
+                )
+                st.dataframe(
+                    predictor_table, use_container_width=True, hide_index=True
+                )
+                st.caption(
+                    "Pending rows count toward Total and In progress only; they "
+                    "never enter hit rate, coverage, IC or Brier. Pools across "
+                    "horizons are shown here — read per-horizon cards above "
+                    "before comparing predictors."
+                )
+
+                tier_rows = progress_breakdown(outcomes, "tier")
+                with st.expander("Progress by tier"):
+                    tier_table = pd.DataFrame(
+                        [
+                            {
+                                "Tier": row["group"],
+                                "Total": row["total"],
+                                "Matured": row["complete"],
+                                "In progress": row["pending"],
+                                "Completion": _pct(row["completion_pct"]),
+                                "Hit rate": _pct(row["hit_rate"]),
+                                "Directional cov.": _pct(
+                                    row["directional_coverage_pct"]
+                                ),
+                                "Strategy excess": _signed_pct(
+                                    row["mean_strategy_excess_pct"]
+                                ),
+                                "Brier": (
+                                    "—"
+                                    if row["brier"] is None
+                                    else f"{row['brier']:.4f}"
+                                ),
+                            }
+                            for row in tier_rows
+                        ]
+                    )
+                    st.dataframe(
+                        tier_table, use_container_width=True, hide_index=True
+                    )
+
+                matured_df = filtered[filtered["status"] == "complete"].copy()
+                matured_outcomes = [o for o in outcomes if o.is_complete]
+                if matured_outcomes:
+                    st.subheader("Matured diagnostics")
+                    prob_outcomes = [
+                        o
+                        for o in matured_outcomes
+                        if o.probability_up is not None and o.return_pct is not None
+                    ]
+                    if prob_outcomes:
+                        overall_prob = probability_metrics(prob_outcomes)
                         p_cols = st.columns(4)
                         p_cols[0].metric(
-                            "Probabilistic rows", overall["observations"]
+                            "Probabilistic matured rows",
+                            overall_prob["observations"],
                         )
                         p_cols[1].metric(
                             "Brier score",
                             "—"
-                            if overall["brier"] is None
-                            else f"{overall['brier']:.4f}",
+                            if overall_prob["brier"] is None
+                            else f"{overall_prob['brier']:.4f}",
                             help="Mean squared error of P(up) vs. the realized "
                             "up/down outcome. 0.25 is a coin flip.",
                         )
                         p_cols[2].metric(
                             "Mean P(up)",
                             "—"
-                            if overall["mean_probability"] is None
-                            else f"{overall['mean_probability'] * 100:.1f}%",
+                            if overall_prob["mean_probability"] is None
+                            else f"{overall_prob['mean_probability'] * 100:.1f}%",
                         )
                         p_cols[3].metric(
                             "Realized up rate",
                             "—"
-                            if overall["observed_up_rate"] is None
-                            else f"{overall['observed_up_rate']:.1f}%",
+                            if overall_prob["observed_up_rate"] is None
+                            else f"{overall_prob['observed_up_rate']:.1f}%",
                         )
                         bins = [
                             b
@@ -1621,7 +1911,10 @@ with tabs[10]:
                                 y="Percent",
                                 color="Series",
                                 markers=True,
-                                title="Calibration: predicted vs. realized up rate",
+                                title=(
+                                    "Calibration: predicted vs. realized up rate "
+                                    "(matured only)"
+                                ),
                             )
                             st.plotly_chart(fig, use_container_width=True)
                             st.dataframe(
@@ -1650,75 +1943,130 @@ with tabs[10]:
                                 "No probability bucket has 5 matured rows yet; "
                                 "calibration needs more history."
                             )
+                    else:
+                        st.caption(
+                            "No matured rows carry P(up); Brier and calibration "
+                            "will appear after probabilistic predictions mature."
+                        )
 
-                    if not pending.empty:
-                        pending_by = (
-                            pending.groupby(
-                                ["predictor", "tier", "horizon_days"]
+                    ic_rows = summarize_outcomes(
+                        matured_outcomes, group_by="predictor_horizon"
+                    )
+                    if ic_rows:
+                        with st.expander("Matured predictor × horizon detail"):
+                            head_rows = [
+                                {
+                                    "Predictor": row["group"],
+                                    "Matured": row["observations"],
+                                    "Directional": row["directional_observations"],
+                                    "Coverage": _pct(
+                                        row["directional_coverage_pct"]
+                                    ),
+                                    "Hit rate": _pct(row["hit_rate"]),
+                                    "Mean excess": _pct(row["mean_excess_pct"]),
+                                    "Strategy excess": _pct(
+                                        row["mean_strategy_excess_pct"]
+                                    ),
+                                    "Daily IC": _num(row["daily_ic"]),
+                                    "IC": _num(row["ic"]),
+                                }
+                                for row in ic_rows
+                                if row["observations"] > 0
+                            ]
+                            st.dataframe(
+                                pd.DataFrame(head_rows),
+                                use_container_width=True,
+                                hide_index=True,
                             )
-                            .size()
-                            .reset_index(name="Pending")
-                        )
-                        st.caption("Pending by predictor")
-                        st.dataframe(
-                            pending_by,
-                            use_container_width=True,
-                            hide_index=True,
-                        )
 
-                decile_df = view.dropna(subset=["composite", "return_pct"]).copy()
-                if len(decile_df) >= 10:
-                    decile_df["Score decile"] = (
-                        pd.qcut(
-                            decile_df["composite"].rank(method="first"),
-                            10,
-                            labels=False,
+                    score_df = matured_df.copy()
+                    score_df["composite_score"] = score_df["score"].where(
+                        score_df["score"].notna(), score_df["composite"]
+                    )
+                    decile_df = score_df.dropna(
+                        subset=["composite_score", "return_pct"]
+                    )
+                    if len(decile_df) >= 10:
+                        decile_df["Score decile"] = (
+                            pd.qcut(
+                                decile_df["composite_score"].rank(method="first"),
+                                10,
+                                labels=False,
+                            )
+                            + 1
                         )
-                        + 1
-                    )
-                    dec_means = (
-                        decile_df.groupby("Score decile")["return_pct"]
-                        .mean()
-                        .reset_index()
-                    )
-                    fig = px.bar(
-                        dec_means,
-                        x="Score decile",
-                        y="return_pct",
-                        color="return_pct",
-                        color_continuous_scale=["red", "yellow", "green"],
-                        title="Forward return by conviction decile (1 = lowest score)",
-                    )
-                    st.plotly_chart(fig, use_container_width=True)
+                        dec_means = (
+                            decile_df.groupby("Score decile")["return_pct"]
+                            .mean()
+                            .reset_index()
+                        )
+                        fig = px.bar(
+                            dec_means,
+                            x="Score decile",
+                            y="return_pct",
+                            color="return_pct",
+                            color_continuous_scale=["red", "yellow", "green"],
+                            title=(
+                                "Forward return by score decile "
+                                "(1 = lowest score, matured only)"
+                            ),
+                        )
+                        st.plotly_chart(fig, use_container_width=True)
 
-                best = view.nlargest(5, "excess_return_pct")[
-                    [
-                        "run_date",
-                        "ticker",
-                        "action",
-                        "horizon_days",
-                        "return_pct",
-                        "benchmark_return_pct",
-                        "excess_return_pct",
-                        "hit",
-                    ]
-                ]
-                worst = view.nsmallest(5, "excess_return_pct")[
-                    [
-                        "run_date",
-                        "ticker",
-                        "action",
-                        "horizon_days",
-                        "return_pct",
-                        "benchmark_return_pct",
-                        "excess_return_pct",
-                        "hit",
-                    ]
-                ]
-                st.subheader("Best calls")
-                st.dataframe(best, use_container_width=True, hide_index=True)
-                st.subheader("Worst calls")
-                st.dataframe(worst, use_container_width=True, hide_index=True)
+                    ranked = matured_df.dropna(subset=["excess_return_pct"])
+                    if not ranked.empty:
+                        display_cols = [
+                            "run_date",
+                            "ticker",
+                            "action",
+                            "horizon_days",
+                            "return_pct",
+                            "benchmark_return_pct",
+                            "excess_return_pct",
+                            "hit",
+                        ]
+                        with st.expander("Best and worst matured calls"):
+                            st.markdown("**Best calls**")
+                            st.dataframe(
+                                ranked.nlargest(5, "excess_return_pct")[
+                                    display_cols
+                                ],
+                                use_container_width=True,
+                                hide_index=True,
+                            )
+                            st.markdown("**Worst calls**")
+                            st.dataframe(
+                                ranked.nsmallest(5, "excess_return_pct")[
+                                    display_cols
+                                ],
+                                use_container_width=True,
+                                hide_index=True,
+                            )
+
+                with st.expander("Diagnostics"):
+                    latest_signal = filtered["run_date"].max()
+                    matured_dates = matured_df["exit_date"].dropna()
+                    latest_exit = matured_dates.max() if not matured_dates.empty else None
+                    model_ids = sorted(
+                        str(m)
+                        for m in filtered["model_id"].dropna().unique()
+                    )
+                    st.write(
+                        {
+                            "rows_after_filters": len(filtered),
+                            "latest_signal_date": str(latest_signal)[:10],
+                            "latest_matured_exit_date": (
+                                str(latest_exit)[:10]
+                                if latest_exit is not None
+                                else None
+                            ),
+                            "predictors": sorted(filtered["predictor_label"].unique()),
+                            "tiers": sorted(filtered["tier_label"].unique()),
+                            "model_ids": model_ids,
+                            "history_window": tr_window,
+                            "since": str(tr_since),
+                        }
+                    )
     except Exception as e:
         st.info(
             f"Track record unavailable: {e}. Run `sql/supabase_brief.sql` to "

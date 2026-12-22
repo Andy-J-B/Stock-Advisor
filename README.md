@@ -91,7 +91,8 @@ Without `GEMINI_API_KEY`, commands fall back to locally-computed analysis.
 | `brief [--tickers ...] [--persist] [--notify] [--evaluate] [--ingest-predictions PATH]` | Score every holding/watchlist ticker with a conviction score [-100, +100] |
 | `track-record [--since D] [--horizon 1,7,30] [--group action] [--ticker X]` | Measure hit rate, excess return vs benchmark, IC and decile spread |
 | `track-record --predictor ID / --compare` | Evaluate imported quant-alg predictors instead of (or beside) the composite |
-| `import-predictions <snapshot-dir>` | Idempotently import a quant-alg prediction snapshot |
+| `import-predictions <snapshot-dir>` | Idempotently import a quant-alg prediction snapshot into local SQLite |
+| `sync-predictions <snapshot-dir>` | Import, mirror to Supabase `predictions`, and evaluate rolling pending 1/7/30-day horizons |
 | `brief-weights --sentiment 0.25 --ml 0.30` | View/update conviction scoring weights |
 | `watchlist show / add --ticker X / remove --ticker X` | Manage watchlist tickers (scored by `brief`) |
 | `newsletter` | Build + email today's daily HTML newsletter |
@@ -312,17 +313,41 @@ The nightly workflow runs the evaluator automatically via `brief --evaluate`.
 
 ### Imported predictions (quant-alg)
 
-quant-alg can emit immutable prediction snapshots (Parquet + JSONL +
-`manifest.json`). Stock-Advisor imports them into the local `prediction` table
-and evaluates them through the exact same no-lookahead path as the composite:
+quant-alg emits immutable prediction snapshots (Parquet + JSONL + `manifest.json`)
+for its research-tier fixed-horizon heads. Stock-Advisor evaluates them through
+the exact same no-lookahead path as the composite, and persists the full loop
+outside ephemeral GitHub Actions runs:
 
 ```bash
+# Local/legacy import + evaluation
 python main.py import-predictions ../GitHub/quant-alg/data/predictions/<snapshot>
 python main.py track-record --predictor quant_alg.tree_fixed_horizon \
   --since 2023-01-01 --source local
+
+# Production sync: import, mirror to Supabase predictions, evaluate rolling window
+python main.py sync-predictions ../GitHub/quant-alg/data/predictions/<snapshot>
 ```
 
-For the nightly run, fold the import into the brief:
+`sync-predictions` mirrors normalized rows into the Supabase `predictions` table
+(keyed by `(run_date, ticker, horizon_days, predictor)`) and evaluates every
+tracked prediction for the snapshot's predictors and horizons over a rolling
+lookback window (default 90 calendar days; override with `--lookback-days` or
+`--since`). This is what lets a pending 7d/30d row survive across workflow runs,
+refresh its `bars_elapsed` progress each day, and mature in place when its exit
+bar arrives. In CI use `--require-supabase` so an incomplete mirror fails the
+job instead of silently losing pending rows.
+
+The quant-alg daily workflow dispatches each snapshot to
+`.github/workflows/prediction-snapshot.yml` (`repository_dispatch` event type
+`prediction-snapshot`). That workflow validates the embedded manifest/JSONL,
+mirrors to Supabase, and runs `sync-predictions --require-supabase --json`.
+It reuses the existing `SUPABASE_DB_URL`, `SUPABASE_REST_URL` and
+`SUPABASE_PUBLISHABLE_KEY` Actions secrets; the dispatch token
+(`STOCK_ADVISOR_DISPATCH_TOKEN`) is configured on the quant-alg side. If the
+dispatch is not configured, download the quant-alg snapshot artifact and run
+`sync-predictions` manually.
+
+For the composite nightly brief, an optional local import remains available:
 
 ```bash
 python main.py brief --ingest-predictions <snapshot> --evaluate --source local
@@ -334,11 +359,25 @@ keyed by `(run_date, ticker, horizon_days, predictor)`, so re-imports are
 idempotent. `direction=0` is a no-call: it counts toward coverage, never toward
 hit rate.
 
-The Track Record dashboard tab filters by predictor and tier, shows pending rows
-per predictor, renders a predictor × horizon head-to-head, and plots probability
-calibration for rows that carry `probability_up`. `tier="stale"` rows are
-imported and scored but hidden by default because they are not a current view
-of the market.
+The Track Record dashboard tab is built around prediction progress:
+
+- filters: history window (defaults to **All history**, with rolling windows
+  and custom dates), horizons, predictors, tiers (stale hidden by default) and
+  actions;
+- overall KPIs: predictions tracked, matured, in progress, completion
+  percentage, matured hit rate and directional coverage;
+- **Progress by horizon** cards/table for 1/7/30-day horizons: matured vs
+  in-progress counts, upcoming maturity, hit rate, coverage, mean/strategy
+  excess, MAE and Brier;
+- **Progress over time** stacked bars by signal date;
+- **In progress** queue with entry date/price, `bars_elapsed / horizon`,
+  remaining bars, probability and a progress bar;
+- **Progress by predictor** and **Progress by tier** tables, probability
+  calibration (matured rows only), predictor × horizon detail, score deciles,
+  best/worst matured calls, and a diagnostics panel with latest dates/models.
+
+Pending rows are never mixed into hit rate or calibration; a research-tier
+warning is shown whenever `tier="research"` rows are visible.
 
 ### Persisting to Supabase
 
@@ -352,7 +391,8 @@ of the market.
    - `ticker_scores` — one row per (run, ticker) with composite + raw components + enrichment (`price`, `day_change_pct`, `top_headline`, `analyst_breakdown`, `signal_agreement`, `anomaly_detail`, `portfolio_weight`, `recommendation`)
    - `market_overview` — one row per `run_date` (indices + top news snapshot)
    - `price_bars_daily` — daily OHLCV for the scored universe plus the track-record benchmarks (`SPY`, `XIU.TO`), so outcome evaluation and the dashboard share one stored history
-   - `signal_outcomes` — one row per (signal date, ticker, horizon, benchmark): forward return, benchmark return, excess return, MAE, hit/miss and component scores; rows are `pending` until the exit bar exists, with a `bars_elapsed` progress counter
+   - `signal_outcomes` — one row per (signal date, ticker, horizon, predictor, benchmark): forward return, benchmark return, excess return, MAE, hit/miss, predictor/tier/probability/direction and component scores; rows are `pending` until the exit bar exists, with a `bars_elapsed` progress counter
+   - `predictions` — durable source of truth for imported quant-alg predictions (run date, ticker, horizon, predictor, direction, `probability_up`, tier, model id, snapshot id); written by `sync-predictions` so pending horizons can mature in later ephemeral workflow runs
    - `recommendations` — one row per (run, ticker) with the action and score; the track record fills `outcome_1d/7d/30d` on these rows
    - `watchlist` — the current watchlist, synced after any change and after a `--persist`
    - Portfolio (normalized, mirroring the local SQLite DB):
@@ -391,7 +431,18 @@ keys + `DATABASE_URL`/`DATABASE_REST_URL`/`SUPABASE_PUBLISHABLE_KEY`/
 `NOTIFY_WEBHOOK_URL` as repo Actions secrets (or GitLab project CI/CD variables).
 Run `sql/supabase_brief.sql` once before the first nightly run so the enrichment
 jobs can persist to the `top_buys_*`, `stock_status_*`, `price_bars_daily` and
-`signal_outcomes` tables.
+`signal_outcomes` tables, and `predictions` for imported quant-alg rows.
+
+### Prediction snapshot sync workflow
+
+`.github/workflows/prediction-snapshot.yml` listens for the
+`prediction-snapshot` repository dispatch from quant-alg. It decodes the
+base64 manifest + JSONL (`src/predictions.py:materialize_dispatch_payload`),
+verifies the snapshot contract and `content_sha`, then runs
+`python main.py sync-predictions <snapshot> --source auto --require-supabase --json`.
+No newsletter or composite brief is sent by this workflow. Configure the same
+Supabase secrets as the nightly brief; a failed sync posts a webhook alert if
+`NOTIFY_WEBHOOK_URL` is set.
 
 ### Daily newsletter (email)
 

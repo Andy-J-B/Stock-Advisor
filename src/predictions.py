@@ -476,9 +476,14 @@ def signals_from_supabase(
         ),
         "order": "run_date.asc",
     }
-    if since:
+    if since and until:
+        params["and"] = (
+            f"(run_date.gte.{since.isoformat()},"
+            f"run_date.lte.{until.isoformat()})"
+        )
+    elif since:
         params["run_date"] = f"gte.{since.isoformat()}"
-    if until:
+    elif until:
         params["run_date"] = f"lte.{until.isoformat()}"
     if ticker:
         params["ticker"] = f"eq.{ticker.upper()}"

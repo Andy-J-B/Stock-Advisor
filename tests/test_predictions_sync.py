@@ -262,3 +262,28 @@ def test_sync_cli_requires_supabase_when_requested(monkeypatch):
 
     assert result.exit_code == 1
     assert "Supabase prediction mirror is incomplete" in result.output
+
+
+def test_signals_from_supabase_combines_since_and_until(monkeypatch):
+    captured = {}
+
+    def fake_get_all(table, params=None):
+        captured["table"] = table
+        captured["params"] = dict(params or {})
+        return []
+
+    monkeypatch.setattr("src.track_record._rest_get_all", fake_get_all)
+
+    signals_from_supabase(
+        since=date(2026, 1, 1),
+        until=date(2026, 1, 31),
+        horizons=[1, 7],
+        predictors=["quant_alg.tree_fixed_horizon"],
+    )
+
+    assert captured["table"] == "predictions"
+    assert captured["params"]["and"] == (
+        "(run_date.gte.2026-01-01,run_date.lte.2026-01-31)"
+    )
+    assert "run_date" not in captured["params"]
+    assert captured["params"]["horizon_days"] == "in.(1,7)"

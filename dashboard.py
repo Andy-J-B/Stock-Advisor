@@ -73,7 +73,9 @@ def _dashboard_secret(name: str, default: str = "") -> str:
 
 def _render_market_news(news: list) -> None:
     """Show enriched market news (falls back gracefully for legacy rows)."""
-    normalized = [news_utils.normalize_news_item(n) for n in news or [] if isinstance(n, dict)]
+    normalized = [
+        news_utils.normalize_news_item(n) for n in news or [] if isinstance(n, dict)
+    ]
     items = news_utils.dedupe_and_diversify(
         [n for n in normalized if n],
         limit=10,
@@ -291,9 +293,9 @@ def _load_live_basis() -> dict:
                 "currency": h.get("currency"),
                 "cost_basis_cad": _float(h.get("cost_basis_cad")),
             }
-            fb = fallback_by_key.get((str(row["account"]), ticker)) or fallback_by_ticker.get(
-                ticker
-            )
+            fb = fallback_by_key.get(
+                (str(row["account"]), ticker)
+            ) or fallback_by_ticker.get(ticker)
             if fb:
                 row.update(fb)
             holdings.append(row)
@@ -435,7 +437,9 @@ with tabs[0]:
                 if name in indices:
                     d = indices[name]
                     cols[i].metric(
-                        name, f"{d.get('close', 0):,.2f}", f"{d.get('chg_pct', 0):+.2f}%"
+                        name,
+                        f"{d.get('close', 0):,.2f}",
+                        f"{d.get('chg_pct', 0):+.2f}%",
                     )
             _render_market_news(news)
     except Exception as e:
@@ -443,10 +447,12 @@ with tabs[0]:
 
     try:
         snapshots_df = pd.read_sql(
-            text("SELECT * FROM portfolio_snapshots ORDER BY run_date DESC LIMIT 30"),
+            text("SELECT * FROM portfolio_snapshots ORDER BY run_date DESC"),
             engine,
         )
-        peak_df = pd.read_sql(text("SELECT net_worth_cad FROM portfolio_snapshots"), engine)
+        peak_df = pd.read_sql(
+            text("SELECT net_worth_cad FROM portfolio_snapshots"), engine
+        )
         peak_nw = float(peak_df["net_worth_cad"].max()) if not peak_df.empty else 0.0
     except Exception:
         snapshots_df = pd.DataFrame()
@@ -482,7 +488,9 @@ with tabs[0]:
         try:
             live_basis = _load_live_basis()
             if live_basis["has_data"]:
-                tickers = tuple(sorted({row["ticker"] for row in live_basis["holdings"]}))
+                tickers = tuple(
+                    sorted({row["ticker"] for row in live_basis["holdings"]})
+                )
                 if tickers:
                     quotes, quotes_at = _cached_live_quotes(tickers)
                 else:
@@ -498,7 +506,9 @@ with tabs[0]:
             else:
                 st.info("No synced holdings or snapshot found for live pricing.")
         except Exception as e:
-            st.warning(f"Live pricing unavailable — showing stored snapshot instead: {e}")
+            st.warning(
+                f"Live pricing unavailable — showing stored snapshot instead: {e}"
+            )
             live_result = None
 
     try:
@@ -587,9 +597,16 @@ with tabs[0]:
                 )
                 for _col in _pnl_columns:
                     _style_df[_col] = holdings_df[_col].map(live_quotes.pnl_color)
-                if "Live Price" in holdings_df.columns and "Day %" in holdings_df.columns:
-                    _style_df["Live Price"] = holdings_df["Day %"].map(live_quotes.pnl_color)
-                _styled_holdings = holdings_df.style.apply(lambda _: _style_df, axis=None)
+                if (
+                    "Live Price" in holdings_df.columns
+                    and "Day %" in holdings_df.columns
+                ):
+                    _style_df["Live Price"] = holdings_df["Day %"].map(
+                        live_quotes.pnl_color
+                    )
+                _styled_holdings = holdings_df.style.apply(
+                    lambda _: _style_df, axis=None
+                )
                 st.dataframe(
                     _styled_holdings,
                     use_container_width=True,
@@ -600,12 +617,18 @@ with tabs[0]:
                         "Live Price": st.column_config.NumberColumn(format="%,.2f"),
                         "Day %": st.column_config.NumberColumn(format="%+.2f%%"),
                         "Day P&L (CAD)": st.column_config.NumberColumn(format="%+,.2f"),
-                        "Market Value (CAD)": st.column_config.NumberColumn(format="%,.2f"),
-                        "Unrealized P&L (CAD)": st.column_config.NumberColumn(format="%+,.2f"),
+                        "Market Value (CAD)": st.column_config.NumberColumn(
+                            format="%,.2f"
+                        ),
+                        "Unrealized P&L (CAD)": st.column_config.NumberColumn(
+                            format="%+,.2f"
+                        ),
                         "Return %": st.column_config.NumberColumn(format="%+.2f%%"),
                         "52w Low": st.column_config.NumberColumn(format="%,.2f"),
                         "52w High": st.column_config.NumberColumn(format="%,.2f"),
-                        "% from 52w High": st.column_config.NumberColumn(format="%+.1f%%"),
+                        "% from 52w High": st.column_config.NumberColumn(
+                            format="%+.1f%%"
+                        ),
                         "52w Change %": st.column_config.NumberColumn(format="%+.1f%%"),
                         "P/E": st.column_config.NumberColumn(format="%.1f"),
                         "Fwd P/E": st.column_config.NumberColumn(format="%.1f"),
@@ -665,7 +688,9 @@ with tabs[0]:
 
         if len(snapshots_df) > 1:
             st.subheader("Net Worth Trend")
-            autoscale = st.checkbox("Autoscale Y-Axis (Zoom to Visible Range)", value=False)
+            autoscale = st.checkbox(
+                "Autoscale Y-Axis (Zoom to Visible Range)", value=False
+            )
 
             fig = go.Figure()
             df_plot = snapshots_df.sort_values("run_date")
@@ -698,7 +723,9 @@ with tabs[0]:
             if autoscale:
                 yaxis_config = {"autorange": True}
 
-            fig.update_layout(title="", height=400, yaxis=yaxis_config, uirevision="constant")
+            fig.update_layout(
+                title="", height=400, yaxis=yaxis_config, uirevision="constant"
+            )
             st.plotly_chart(fig, use_container_width=True)
     except Exception as e:
         st.warning(f"Portfolio data unavailable: {e}")
@@ -707,7 +734,9 @@ with tabs[1]:
     st.header("Performance Metrics")
     try:
         snapshots_df = pd.read_sql(
-            text("SELECT run_date, net_worth_cad FROM portfolio_snapshots ORDER BY run_date"),
+            text(
+                "SELECT run_date, net_worth_cad FROM portfolio_snapshots ORDER BY run_date"
+            ),
             engine,
         )
         if len(snapshots_df) >= 2:
@@ -728,7 +757,9 @@ with tabs[1]:
                 "Total Return",
                 f"{((values[-1] / values[0]) - 1):.2%}" if values[0] != 0 else "N/A",
             )
-            fig = px.histogram(x=daily_rets, nbins=30, title="Daily Returns Distribution")
+            fig = px.histogram(
+                x=daily_rets, nbins=30, title="Daily Returns Distribution"
+            )
             st.plotly_chart(fig, use_container_width=True)
         else:
             st.info("Need more history for performance metrics")
@@ -757,11 +788,18 @@ with tabs[2]:
             params={"d": f"{selected_date_str}%"},
         )
 
-        if not items_df.empty and selected_date_str in items_df["run_date"].astype(str).values:
-            day_items = items_df[items_df["run_date"].astype(str).str[:10] == selected_date_str]
+        if (
+            not items_df.empty
+            and selected_date_str in items_df["run_date"].astype(str).values
+        ):
+            day_items = items_df[
+                items_df["run_date"].astype(str).str[:10] == selected_date_str
+            ]
             if not day_items.empty:
                 cash_val = (
-                    float(snapshot_row.iloc[0]["cash_cad"]) if not snapshot_row.empty else 0.0
+                    float(snapshot_row.iloc[0]["cash_cad"])
+                    if not snapshot_row.empty
+                    else 0.0
                 )
 
                 col_a, col_b = st.columns(2)
@@ -926,7 +964,13 @@ with tabs[5]:
             else:
                 avg_score = picks_df["score"].fillna(0).mean()
                 avg_upside = picks_df["upside"].fillna(0).mean() * 100
-                strong = picks_df["verdict"].fillna("").str.lower().str.contains("strong").sum()
+                strong = (
+                    picks_df["verdict"]
+                    .fillna("")
+                    .str.lower()
+                    .str.contains("strong")
+                    .sum()
+                )
                 c1, c2, c3, c4 = st.columns(4)
                 c1.metric("Picks", len(picks_df))
                 c2.metric("Avg Score", f"{avg_score:.0f}/100")
@@ -1069,19 +1113,29 @@ with tabs[6]:
                 ath = rows_df["from_ath_pct"].dropna()
                 upside = rows_df["upside_pct"].dropna()
                 strong = (
-                    rows_df["consensus"].fillna("").str.lower().str.contains("strong").sum()
+                    rows_df["consensus"]
+                    .fillna("")
+                    .str.lower()
+                    .str.contains("strong")
+                    .sum()
                 )
                 c1, c2, c3, c4 = st.columns(4)
                 c1.metric("Names", len(rows_df))
                 c2.metric("Avg From ATH", f"{ath.mean():+.1f}%" if len(ath) else "—")
-                c3.metric("Avg Upside", f"{upside.mean():+.1f}%" if len(upside) else "—")
+                c3.metric(
+                    "Avg Upside", f"{upside.mean():+.1f}%" if len(upside) else "—"
+                )
                 c4.metric("Strong Buy", int(strong))
 
                 groups = [g for g in rows_df["group_name"].dropna().unique().tolist()]
                 choice = "All"
                 if len(groups) > 1:
                     choice = st.selectbox("Group", ["All", *groups])
-                view = rows_df if choice == "All" else rows_df[rows_df["group_name"] == choice]
+                view = (
+                    rows_df
+                    if choice == "All"
+                    else rows_df[rows_df["group_name"] == choice]
+                )
 
                 fig = px.bar(
                     view.sort_values("from_ath_pct", ascending=False),
@@ -1116,9 +1170,22 @@ with tabs[6]:
                     }
                 )
                 cols = [
-                    "Group", "#", "Ticker", "Company", "Cur", "Price", "Day %",
-                    "Mkt Cap", "P/E", "Fwd P/E", "Div %", "From ATH", "Target",
-                    "Upside", "Consensus", "Analysts",
+                    "Group",
+                    "#",
+                    "Ticker",
+                    "Company",
+                    "Cur",
+                    "Price",
+                    "Day %",
+                    "Mkt Cap",
+                    "P/E",
+                    "Fwd P/E",
+                    "Div %",
+                    "From ATH",
+                    "Target",
+                    "Upside",
+                    "Consensus",
+                    "Analysts",
                 ]
                 st.dataframe(
                     show[[c for c in cols if c in show.columns]],
@@ -1130,8 +1197,12 @@ with tabs[6]:
                     for _, p in view.iterrows():
                         target = p.get("target")
                         ath_price = p.get("ath")
-                        target_txt = f"${float(target):,.2f}" if pd.notna(target) else "—"
-                        ath_txt = f"${float(ath_price):,.2f}" if pd.notna(ath_price) else "—"
+                        target_txt = (
+                            f"${float(target):,.2f}" if pd.notna(target) else "—"
+                        )
+                        ath_txt = (
+                            f"${float(ath_price):,.2f}" if pd.notna(ath_price) else "—"
+                        )
                         st.markdown(
                             f"**{p['symbol']}** — {p.get('consensus') or 'N/A'} · "
                             f"{int(p.get('total_analysts') or 0)} analysts · "
@@ -1226,9 +1297,7 @@ with tabs[8]:
     st.header("Transactions")
     try:
         tx_accounts = pd.read_sql(
-            text(
-                "SELECT DISTINCT account FROM ledger_transactions ORDER BY account"
-            ),
+            text("SELECT DISTINCT account FROM ledger_transactions ORDER BY account"),
             engine,
         )["account"].tolist()
         tx_filters = st.columns([1, 1, 2])
@@ -1271,9 +1340,7 @@ with tabs[8]:
         if tx_df.empty:
             st.info("No ledger transactions mirrored yet.")
         else:
-            st.caption(
-                f"{len(tx_df)} transaction(s) on or before {selected_date_str}"
-            )
+            st.caption(f"{len(tx_df)} transaction(s) on or before {selected_date_str}")
             st.dataframe(
                 tx_df.rename(
                     columns={
@@ -1485,9 +1552,7 @@ with tabs[10]:
         else:
             if "status" not in outcomes_df.columns:
                 outcomes_df["status"] = "complete"
-            outcomes_df["status"] = (
-                outcomes_df["status"].fillna("complete").astype(str)
-            )
+            outcomes_df["status"] = outcomes_df["status"].fillna("complete").astype(str)
             if "direction" not in outcomes_df.columns:
                 outcomes_df["direction"] = None
             outcomes_df["action_label"] = (
@@ -1542,9 +1607,7 @@ with tabs[10]:
             if not outcomes:
                 st.info("No prediction outcomes match the selected filters.")
             else:
-                summary = progress_summary(
-                    outcomes, horizons=selected_h or horizons
-                )
+                summary = progress_summary(outcomes, horizons=selected_h or horizons)
                 overall = summary["overall"]
 
                 if "research" in set(filtered["tier_label"]):
@@ -1611,8 +1674,7 @@ with tabs[10]:
                         st.caption(" · ".join(extra))
                 if (
                     overall["complete"]
-                    and overall["directional_complete"]
-                    < MIN_DIRECTIONAL_OBSERVATIONS
+                    and overall["directional_complete"] < MIN_DIRECTIONAL_OBSERVATIONS
                 ):
                     st.caption(
                         f"⚠️ Only {overall['directional_complete']} matured "
@@ -1811,9 +1873,7 @@ with tabs[10]:
                             "In progress": row["pending"],
                             "Completion": _pct(row["completion_pct"]),
                             "Hit rate": _pct(row["hit_rate"]),
-                            "Directional cov.": _pct(
-                                row["directional_coverage_pct"]
-                            ),
+                            "Directional cov.": _pct(row["directional_coverage_pct"]),
                             "Mean excess": _signed_pct(row["mean_excess_pct"]),
                             "Strategy excess": _signed_pct(
                                 row["mean_strategy_excess_pct"]
@@ -1821,17 +1881,13 @@ with tabs[10]:
                             "Daily IC": _num(row["daily_ic"]),
                             "IC": _num(row["ic"]),
                             "Brier": (
-                                "—"
-                                if row["brier"] is None
-                                else f"{row['brier']:.4f}"
+                                "—" if row["brier"] is None else f"{row['brier']:.4f}"
                             ),
                         }
                         for row in predictor_rows
                     ]
                 )
-                st.dataframe(
-                    predictor_table, use_container_width=True, hide_index=True
-                )
+                st.dataframe(predictor_table, use_container_width=True, hide_index=True)
                 st.caption(
                     "Pending rows count toward Total and In progress only; they "
                     "never enter hit rate, coverage, IC or Brier. Pools across "
@@ -1865,9 +1921,7 @@ with tabs[10]:
                             for row in tier_rows
                         ]
                     )
-                    st.dataframe(
-                        tier_table, use_container_width=True, hide_index=True
-                    )
+                    st.dataframe(tier_table, use_container_width=True, hide_index=True)
 
                 matured_df = filtered[filtered["status"] == "complete"].copy()
                 matured_outcomes = [o for o in outcomes if o.is_complete]
@@ -1887,23 +1941,29 @@ with tabs[10]:
                         )
                         p_cols[1].metric(
                             "Brier score",
-                            "—"
-                            if overall_prob["brier"] is None
-                            else f"{overall_prob['brier']:.4f}",
+                            (
+                                "—"
+                                if overall_prob["brier"] is None
+                                else f"{overall_prob['brier']:.4f}"
+                            ),
                             help="Mean squared error of P(up) vs. the realized "
                             "up/down outcome. 0.25 is a coin flip.",
                         )
                         p_cols[2].metric(
                             "Mean P(up)",
-                            "—"
-                            if overall_prob["mean_probability"] is None
-                            else f"{overall_prob['mean_probability'] * 100:.1f}%",
+                            (
+                                "—"
+                                if overall_prob["mean_probability"] is None
+                                else f"{overall_prob['mean_probability'] * 100:.1f}%"
+                            ),
                         )
                         p_cols[3].metric(
                             "Realized up rate",
-                            "—"
-                            if overall_prob["observed_up_rate"] is None
-                            else f"{overall_prob['observed_up_rate']:.1f}%",
+                            (
+                                "—"
+                                if overall_prob["observed_up_rate"] is None
+                                else f"{overall_prob['observed_up_rate']:.1f}%"
+                            ),
                         )
                         bins = [
                             b
@@ -1979,9 +2039,7 @@ with tabs[10]:
                                     "Predictor": row["group"],
                                     "Matured": row["observations"],
                                     "Directional": row["directional_observations"],
-                                    "Coverage": _pct(
-                                        row["directional_coverage_pct"]
-                                    ),
+                                    "Coverage": _pct(row["directional_coverage_pct"]),
                                     "Hit rate": _pct(row["hit_rate"]),
                                     "Mean excess": _pct(row["mean_excess_pct"]),
                                     "Strategy excess": _pct(
@@ -2048,17 +2106,13 @@ with tabs[10]:
                         with st.expander("Best and worst matured calls"):
                             st.markdown("**Best calls**")
                             st.dataframe(
-                                ranked.nlargest(5, "excess_return_pct")[
-                                    display_cols
-                                ],
+                                ranked.nlargest(5, "excess_return_pct")[display_cols],
                                 use_container_width=True,
                                 hide_index=True,
                             )
                             st.markdown("**Worst calls**")
                             st.dataframe(
-                                ranked.nsmallest(5, "excess_return_pct")[
-                                    display_cols
-                                ],
+                                ranked.nsmallest(5, "excess_return_pct")[display_cols],
                                 use_container_width=True,
                                 hide_index=True,
                             )
@@ -2066,10 +2120,11 @@ with tabs[10]:
                 with st.expander("Diagnostics"):
                     latest_signal = filtered["run_date"].max()
                     matured_dates = matured_df["exit_date"].dropna()
-                    latest_exit = matured_dates.max() if not matured_dates.empty else None
+                    latest_exit = (
+                        matured_dates.max() if not matured_dates.empty else None
+                    )
                     model_ids = sorted(
-                        str(m)
-                        for m in filtered["model_id"].dropna().unique()
+                        str(m) for m in filtered["model_id"].dropna().unique()
                     )
                     st.write(
                         {

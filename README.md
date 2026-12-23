@@ -389,7 +389,7 @@ warning is shown whenever `tier="research"` rows are visible.
 3. `python main.py brief --persist` upserts into:
    - `brief_runs` — one row per `run_date` (weights used + ticker list)
    - `ticker_scores` — one row per (run, ticker) with composite + raw components + enrichment (`price`, `day_change_pct`, `top_headline`, `analyst_breakdown`, `signal_agreement`, `anomaly_detail`, `portfolio_weight`, `recommendation`)
-   - `market_overview` — one row per `run_date` (indices + top news snapshot)
+   - `market_overview` — one row per `run_date` (indices + top news snapshot). Each news item is normalized to `{title, publisher, link, summary, published_at, image, category, tickers}` by `src/news.py`; items are deduped and capped at 2 per publisher so the list stays diverse
    - `price_bars_daily` — daily OHLCV for the scored universe plus the track-record benchmarks (`SPY`, `XIU.TO`), so outcome evaluation and the dashboard share one stored history
    - `signal_outcomes` — one row per (signal date, ticker, horizon, predictor, benchmark): forward return, benchmark return, excess return, MAE, hit/miss, predictor/tier/probability/direction and component scores; rows are `pending` until the exit bar exists, with a `bars_elapsed` progress counter
    - `predictions` — durable source of truth for imported quant-alg predictions (run date, ticker, horizon, predictor, direction, `probability_up`, tier, model id, snapshot id); written by `sync-predictions` so pending horizons can mature in later ephemeral workflow runs
@@ -511,7 +511,7 @@ The dashboard is a pure read-only viewer over the Postgres history tables
 GitHub Actions nightly-brief workflow (see below):
 - Prev/◀/▶/next buttons + date slider to scrub through days
 - **Overview** tab defaults to **Live prices**: re-prices the latest synced holdings (`portfolio_holdings` / `portfolio_accounts`, falling back to the latest snapshot) with live Yahoo Finance quotes + FX, shows net worth / invested / cash / day change / all-time / peak, and a per-stock table with live price, day change, CAD value/P&L, 52-week range, P/E, dividend yield, market cap, beta and analyst target. Use the toggle to return to the stored snapshot for the selected date and the refresh button to bust the 60s quote cache. Live quotes and stats degrade to stored snapshot prices/cost basis when offline.
-- Market overview for the selected day: S&P 500 / NASDAQ / TSX 60 close + daily change, and top macro headlines
+- Market overview for the selected day: S&P 500 / NASDAQ / TSX 60 close + daily change, and an enriched **Market News** panel (up to 10 deduped headlines spread across publishers, each with a clickable link, publisher, relative timestamp, category badge, related-ticker chips and a summary). Older stored rows with only title/publisher/link still render cleanly.
 - Color-coded conviction table with per-component breakdown, anomaly flags, price, daily % change, Δ vs the previous run (color-coded), signal agreement, and action hint
 - Score distribution histogram and a Biggest Movers panel for the selected day
 - Per-ticker history line chart (composite + all 4 components over time), plus a component breakdown area chart

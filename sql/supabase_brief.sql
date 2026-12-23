@@ -50,6 +50,8 @@ create table if not exists watchlist (
 
 -- Non-stock market context stored per run: major index moves + top news,
 -- so the dashboard and webhook can recap the day beyond the tickers.
+-- news is a JSON array of normalized items:
+-- {title, publisher, link, summary, published_at, image, category, tickers}
 create table if not exists market_overview (
     run_date     date primary key,
     indices      jsonb not null,

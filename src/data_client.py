@@ -9,6 +9,7 @@ import httpx
 from tenacity import retry, stop_after_attempt, wait_exponential
 
 from src.database import init_db, cache_get, cache_set
+from src import news
 
 log = logging.getLogger(__name__)
 
@@ -263,43 +264,66 @@ def get_advanced_metrics(ticker: str) -> dict:
 # ---------------------------------------------------------------------------
 
 
-def get_macro_news() -> list:
-    """Fetches macro market news (Finnhub → NewsAPI → fallback)."""
-    cached = cache_get("macro_news", TTL_NEWS)
+MACRO_NEWS_LIMIT = 10
+_MACRO_NEWS_FALLBACK = (
+    "Markets await new data as volatility continues."
+)
+
+
+def _normalize_macro_news(raw_items, default_category: str, limit: int) -> list:
+    normalized = []
+    for raw in raw_items or []:
+        item = news.normalize_news_item(raw, default_category=default_category)
+        if item is not None:
+            normalized.append(item)
+    return news.dedupe_and_diversify(normalized, limit=limit)
+
+
+def get_macro_news(limit: int = MACRO_NEWS_LIMIT) -> list:
+    """Fetch normalized macro market news (Finnhub → NewsAPI → placeholder).
+
+    Every item has the shape documented in ``src/news.py`` (title, publisher,
+    link, summary, published_at, image, category, tickers). Items are deduped
+    and spread across publishers so one source cannot fill the whole list.
+    """
+    limit = max(1, int(limit))
+    cache_key = f"macro_news:{limit}"
+    cached = cache_get(cache_key, TTL_NEWS)
     if cached is not None:
         return cached
 
     result = None
     if FINNHUB_KEY:
         try:
-            res = _http.get(f"https://finnhub.io/api/v1/news?category=general&token={FINNHUB_KEY}")
+            res = _http.get(
+                f"https://finnhub.io/api/v1/news?category=general&token={FINNHUB_KEY}"
+            )
             data = res.json()
-            result = [
-                {
-                    "title": d.get("headline", ""),
-                    "publisher": d.get("source", ""),
-                    "link": d.get("url", ""),
-                }
-                for d in data[:5]
-            ]
+            result = _normalize_macro_news(data, "general", limit) if isinstance(data, list) else None
+            if not result:
+                result = None
         except Exception:
-            pass
+            result = None
 
     if result is None and NEWSAPI_KEY:
         try:
             res = _http.get(
-                f"https://newsapi.org/v2/top-headlines?category=business&apiKey={NEWSAPI_KEY}"
+                "https://newsapi.org/v2/top-headlines"
+                f"?category=business&pageSize={min(limit * 4, 100)}&apiKey={NEWSAPI_KEY}"
             )
-            result = res.json().get("articles", [])[:5]
+            articles = res.json().get("articles", [])
+            result = _normalize_macro_news(articles, "business", limit) or None
         except Exception:
-            pass
+            result = None
 
     if result is None:
-        result = [
-            {"title": "Markets await new data as volatility continues.", "publisher": "System"}
-        ]
+        result = _normalize_macro_news(
+            [{"title": _MACRO_NEWS_FALLBACK, "publisher": "System"}],
+            "general",
+            limit,
+        )
 
-    cache_set("macro_news", result)
+    cache_set(cache_key, result)
     return result
 
 

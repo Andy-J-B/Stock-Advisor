@@ -48,7 +48,7 @@ class YFinanceAdapter:
     def get_macro_news(self, limit: int = 5) -> List[Dict[str, Any]]:
         from src import data_client
 
-        return data_client.get_macro_news()
+        return data_client.get_macro_news(limit)
 
     def get_ticker_news(self, ticker: str, limit: int = 3) -> List[Dict[str, Any]]:
         from src import data_client

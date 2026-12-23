@@ -27,6 +27,7 @@ from email.mime.text import MIMEText
 from email.utils import formataddr, formatdate
 
 from src import brief, data_client, portfolio, screener, market_leaders, track_record, investment_plan
+from src import news as news_utils
 
 DEFAULT_RECIPIENT = "080.abae@gmail.com"
 
@@ -510,12 +511,23 @@ def render_email(
     h.append("</table>")
     news = mkt.get("news", [])
     if news:
+        normalized = [
+            item
+            for item in (
+                news_utils.normalize_news_item(a) for a in news if isinstance(a, dict)
+            )
+            if item is not None
+        ]
+        headlines = news_utils.dedupe_and_diversify(normalized, limit=6)
+    else:
+        headlines = []
+    if headlines:
         h.append(
             '<div class="ds" style="font-size:11px;font-weight:700;'
             'text-transform:uppercase;letter-spacing:.8px;margin:18px 0 4px;">'
             "Today\u2019s Headlines</div>"
         )
-        for a in news[:6]:
+        for a in headlines:
             title = a.get("title", "") or ""
             link = a.get("link", "")
             t = html_escape.escape(title)
@@ -525,10 +537,29 @@ def render_email(
                 if link
                 else t
             )
-            pub = f' <span class="dm" style="color:#9AA0A6;">— {html_escape.escape(a.get("publisher", ""))}</span>'
+            meta = [a.get("publisher", "")]
+            age = news_utils.format_news_time(a.get("published_at"))
+            if age:
+                meta.append(age)
+            meta_text = " \u00b7 ".join(m for m in meta if m)
+            pub = (
+                f' <span class="dm" style="color:#9AA0A6;">\u2014 '
+                f"{html_escape.escape(meta_text)}</span>"
+                if meta_text
+                else ""
+            )
+            summary = a.get("summary", "")
+            summary_html = (
+                f'<div class="dm" style="color:#5B616E;font-size:12px;'
+                f'line-height:17px;margin-top:2px;">'
+                f"{html_escape.escape(summary[:200])}</div>"
+                if summary
+                else ""
+            )
             h.append(
                 f'<div class="ds" style="padding:5px 0 5px 14px;font-size:13px;'
-                f'line-height:19px;border-left:2px solid #E6E8EB;">{body}{pub}</div>'
+                f'line-height:19px;border-left:2px solid #E6E8EB;">{body}{pub}'
+                f"{summary_html}</div>"
             )
     h.append("</td></tr>")
 

@@ -224,6 +224,37 @@ def test_render_email_contains_sections():
     assert "informational purposes only" in html
 
 
+def test_render_email_enriches_market_headlines():
+    run = _fake_run()
+    news_items = [
+        {
+            "title": "Chip & AI stocks rally",
+            "publisher": "Reuters",
+            "link": "https://example.com/chips",
+            "summary": "Semis led the <b>market</b> higher.",
+            "published_at": "2026-09-14T12:00:00Z",
+        }
+    ]
+    for publisher in ("Reuters", "Wire", "Other"):
+        for n in range(1, 4):
+            news_items.append(
+                {
+                    "title": f"{publisher} story {n}",
+                    "publisher": publisher,
+                    "link": f"https://example.com/{publisher.lower()}/{n}",
+                }
+            )
+    run.market["news"] = news_items
+    html = newsletter.render_email(run, _fake_snapshot(), _fake_funds())
+    assert "https://example.com/chips" in html
+    assert "Chip &amp; AI stocks rally" in html
+    assert "Semis led the market higher." in html
+    assert "Reuters" in html
+    assert "Wire story 1" in html
+    assert "Other story 1" in html
+    assert "Wire story 3" not in html  # 2 per publisher fills the 6-headline cap
+
+
 def test_render_email_empty_data():
     run = BriefRun(run_date=date(2026, 9, 14), generated_at=datetime.now(), weights_used={})
     snap = {k: v for k, v in _fake_snapshot().items()}

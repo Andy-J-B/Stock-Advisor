@@ -202,6 +202,65 @@ def dedupe_and_diversify(
     return chosen
 
 
+def news_item_html(item: dict, now: datetime | None = None) -> str:
+    """Render one news item as a compact HTML card (all fields escaped).
+
+    Used by the Streamlit dashboard via ``st.markdown(..., unsafe_allow_html=True)``.
+    Returns an empty string for items without a title or link.
+    """
+    normalized = normalize_news_item(item)
+    if normalized is None:
+        return ""
+    title = html.escape(normalized["title"])
+    link = normalized["link"]
+    if link:
+        headline = (
+            f'<a href="{html.escape(link, quote=True)}" target="_blank" '
+            'rel="noopener noreferrer" style="color:inherit;text-decoration:none;">'
+            f"{title}</a>"
+        )
+    else:
+        headline = title
+
+    meta_parts: list[str] = []
+    if normalized["publisher"]:
+        meta_parts.append(html.escape(normalized["publisher"]))
+    age = format_news_time(normalized["published_at"], now=now)
+    if age:
+        meta_parts.append(html.escape(age))
+    if normalized["category"] and normalized["category"] != "general":
+        meta_parts.append(html.escape(normalized["category"].upper()))
+    meta_html = ""
+    if meta_parts:
+        meta_html = (
+            '<div style="font-size:12px;opacity:.65;margin-top:3px;">'
+            + " &middot; ".join(meta_parts)
+            + "</div>"
+        )
+    tickers_html = ""
+    if normalized["tickers"]:
+        chips = " ".join(
+            '<span style="display:inline-block;font-size:11px;font-weight:600;'
+            'padding:1px 6px;margin:5px 4px 0 0;border-radius:4px;'
+            'background:rgba(0,82,255,0.12);color:#0052FF;">'
+            f"{html.escape(ticker)}</span>"
+            for ticker in normalized["tickers"]
+        )
+        tickers_html = f"<div>{chips}</div>"
+    summary_html = ""
+    if normalized["summary"]:
+        summary_html = (
+            '<div style="font-size:13px;line-height:1.4;margin-top:5px;opacity:.85;">'
+            f"{html.escape(normalized['summary'])}</div>"
+        )
+    return (
+        '<div style="border-left:3px solid #0052FF;padding:8px 12px;'
+        'margin-bottom:10px;border-radius:0 6px 6px 0;background:rgba(127,127,127,0.08);">'
+        f'<div style="font-size:14px;font-weight:600;line-height:1.35;">{headline}</div>'
+        f"{meta_html}{tickers_html}{summary_html}</div>"
+    )
+
+
 def format_news_time(value, now: datetime | None = None) -> str:
     """Human-friendly age for an ISO timestamp (e.g. ``3h ago``)."""
     if not value:

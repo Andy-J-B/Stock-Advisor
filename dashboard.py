@@ -17,6 +17,7 @@ import streamlit as st
 from sqlalchemy import create_engine, text
 
 from src import live_quotes
+from src import news as news_utils
 from src.github_dispatch import dispatch_repository_event, workflow_runs_url
 from src.prediction_progress import (
     MIN_DIRECTIONAL_OBSERVATIONS,
@@ -68,6 +69,28 @@ def _dashboard_secret(name: str, default: str = "") -> str:
     if secret is None:
         return default
     return str(secret).strip() or default
+
+
+def _render_market_news(news: list) -> None:
+    """Show enriched market news (falls back gracefully for legacy rows)."""
+    normalized = [news_utils.normalize_news_item(n) for n in news or [] if isinstance(n, dict)]
+    items = news_utils.dedupe_and_diversify(
+        [n for n in normalized if n],
+        limit=10,
+    )
+    if not items:
+        return
+    sources = {item["publisher"] for item in items if item.get("publisher")}
+    label = f"\U0001f4f0 Market News \u2014 {len(items)} stories"
+    if len(sources) > 1:
+        label += f" from {len(sources)} sources"
+    with st.expander(label, expanded=True):
+        cols = st.columns(2)
+        for idx, item in enumerate(items):
+            cols[idx % 2].markdown(
+                news_utils.news_item_html(item),
+                unsafe_allow_html=True,
+            )
 
 
 def _dispatch_config() -> dict:
@@ -414,10 +437,7 @@ with tabs[0]:
                     cols[i].metric(
                         name, f"{d.get('close', 0):,.2f}", f"{d.get('chg_pct', 0):+.2f}%"
                     )
-            if news:
-                with st.expander("Market News"):
-                    for n in news[:5]:
-                        st.markdown(f"**{n.get('title', '')}** - {n.get('publisher', '')}")
+            _render_market_news(news)
     except Exception as e:
         st.warning(f"Market data unavailable: {e}")
 

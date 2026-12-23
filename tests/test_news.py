@@ -111,6 +111,42 @@ class TestDedupeAndDiversify:
         assert news.dedupe_and_diversify(items, limit=0) == []
 
 
+class TestNewsItemHtml:
+    def test_renders_rich_card_and_escapes_html(self):
+        item = {
+            "title": "Stocks & rally on <script>alert(1)</script>",
+            "publisher": "R&D <News>",
+            "link": "https://example.com/a?x=1&y=2",
+            "summary": "Chips <b>surge</b>.",
+            "published_at": "2026-12-21T09:00:00Z",
+            "category": "technology",
+            "tickers": ["NVDA"],
+        }
+        now = datetime(2026, 12, 21, 12, 0, tzinfo=timezone.utc)
+        out = news.news_item_html(item, now=now)
+        assert "https://example.com/a?x=1&amp;y=2" in out
+        assert "<script>" not in out
+        assert "Stocks &amp; rally" in out
+        assert "R&amp;D" in out
+        assert "3h ago" in out
+        assert "TECHNOLOGY" in out
+        assert "NVDA" in out
+        assert "Chips surge." in out
+        assert 'rel="noopener noreferrer"' in out
+
+    def test_legacy_item_without_link_or_summary(self):
+        out = news.news_item_html({"title": "Old headline", "publisher": "System"})
+        assert "Old headline" in out
+        assert "<a " not in out
+        assert "System" in out
+        assert news.news_item_html({}) == ""
+
+    def test_drops_javascript_link(self):
+        out = news.news_item_html({"title": "Click", "link": "javascript:alert(1)"})
+        assert "javascript:" not in out
+        assert "<a " not in out
+
+
 class TestFormatTime:
     def test_relative_ages(self):
         now = datetime(2026, 12, 21, 12, 0, tzinfo=timezone.utc)

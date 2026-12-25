@@ -16,6 +16,7 @@ from rich.prompt import Confirm
 from src import setup, portfolio, advisor, config, data_client, __version__
 from src import risk, indicators, optimizer, features, ml_model, anomaly, ticker_map
 from src import screener, brief, newsletter, market_leaders, track_record, predictions
+from src import supabase_maintenance
 from src.database import (
     get_watchlist,
     add_to_watchlist,
@@ -1553,6 +1554,73 @@ def migrate_db(
         console.print(f"[green]Dropped {len(dropped)} legacy table(s).[/green]")
     else:
         console.print("[yellow]No legacy tables found.[/yellow]")
+
+
+@app.command("purge-date")
+def purge_date(
+    target: str = typer.Argument(..., help="Run date (YYYY-MM-DD) to remove from Supabase."),
+    dry_run: bool = typer.Option(
+        False, "--dry-run", help="Show row counts that would be deleted and exit."
+    ),
+    yes: bool = typer.Option(
+        False, "--yes", "-y", help="Skip the confirmation prompt (for CI)."
+    ),
+):
+    """Delete every date-keyed Supabase row written for one run date.
+
+    Removes brief runs, scores, recommendations, market overview, portfolio
+    snapshots/items, top-buys, stock-status, predictions, signal outcomes,
+    price bars and position performance for TARGET.  Current-state mirrors
+    (holdings, accounts, ledger, watchlist) are left untouched.
+    """
+    try:
+        day = date.fromisoformat(target)
+    except ValueError:
+        console.print(f"[red]Invalid date '{target}' — use YYYY-MM-DD.[/red]")
+        raise typer.Exit(code=1)
+
+    try:
+        with console.status("[bold yellow]Counting Supabase rows...[/bold yellow]"):
+            preview = supabase_maintenance.purge_run_date(day, dry_run=True)
+    except supabase_maintenance.SupabaseMaintenanceError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=1)
+
+    table = Table(
+        title=f"[bold]Supabase rows for {day.isoformat()}[/bold]",
+        border_style="bright_blue",
+    )
+    table.add_column("Table", style="bold cyan")
+    table.add_column("Rows", justify="right")
+    for name, count in preview.items():
+        table.add_row(name, str(count))
+    total = sum(preview.values())
+    table.add_row("[bold]Total[/bold]", f"[bold]{total}[/bold]")
+    console.print(table)
+
+    if dry_run:
+        console.print("[dim]Dry run — nothing deleted.[/dim]")
+        return
+    if total == 0:
+        console.print("[yellow]Nothing to delete for that date.[/yellow]")
+        return
+    if not yes and not _confirm(
+        f"Delete {total} Supabase row(s) for {day.isoformat()}? This cannot be undone."
+    ):
+        console.print("[yellow]Aborted.[/yellow]")
+        raise typer.Exit()
+
+    try:
+        with console.status("[bold red]Deleting Supabase rows...[/bold red]"):
+            deleted = supabase_maintenance.purge_run_date(day, dry_run=False)
+    except supabase_maintenance.SupabaseMaintenanceError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=1)
+
+    removed = sum(deleted.values())
+    console.print(
+        f"[green]Deleted {removed} Supabase row(s) for {day.isoformat()}.[/green]"
+    )
 
 
 @app.command("import-csv")

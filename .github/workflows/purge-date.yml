@@ -1,0 +1,66 @@
+name: Purge Supabase Run Date
+
+on:
+  workflow_dispatch:
+    inputs:
+      date:
+        description: "Run date (YYYY-MM-DD) to delete from Supabase history tables"
+        required: true
+        type: string
+      dry_run:
+        description: "Only show row counts that would be deleted"
+        required: false
+        type: boolean
+        default: false
+  repository_dispatch:
+    types: [purge-date]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: purge-supabase-date
+  cancel-in-progress: false
+
+jobs:
+  purge:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Purge date from Supabase
+        env:
+          DATABASE_URL: ${{ secrets.SUPABASE_DB_URL }}
+          NOTIFY_WEBHOOK_URL: ${{ secrets.NOTIFY_WEBHOOK_URL }}
+          TARGET_DATE: ${{ inputs.date || github.event.client_payload.date }}
+          DRY_RUN: ${{ inputs.dry_run || github.event.client_payload.dry_run || 'false' }}
+        run: |
+          if [ -z "$TARGET_DATE" ]; then
+            echo "Missing date (use workflow_dispatch input 'date' or payload.date)" >&2
+            exit 1
+          fi
+          args=("$TARGET_DATE" --yes)
+          if [ "$DRY_RUN" = "true" ]; then
+            args+=(--dry-run)
+          fi
+          python main.py purge-date "${args[@]}"
+
+      - name: Notify on failure
+        if: failure()
+        run: |
+          curl -s -X POST \
+            -H "Content-Type: application/json" \
+            -d '{"content":"Supabase date purge failed — check Actions log"}' \
+            "$NOTIFY_WEBHOOK_URL" || true
+        env:
+          NOTIFY_WEBHOOK_URL: ${{ secrets.NOTIFY_WEBHOOK_URL }}

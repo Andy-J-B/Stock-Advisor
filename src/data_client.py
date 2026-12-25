@@ -28,6 +28,7 @@ TTL_NEWS = 3600  # 1 h – news headlines
 TTL_INFO = 86400  # 24 h – ticker fundamentals
 TTL_METRICS = 86400  # 24 h – advanced metrics
 TTL_HISTORY = 3600  # 1 h – daily OHLCV bars
+TTL_EARNINGS = 6 * 3600  # 6 h – next earnings date
 
 
 # ---------------------------------------------------------------------------
@@ -189,6 +190,76 @@ def get_close_prices(tickers: list[str], period: str = "1y", min_rows: int = 1) 
     if not frames:
         return pd.DataFrame()
     return pd.concat(frames, axis=1).dropna()
+
+
+def get_next_earnings_date(ticker: str) -> str | None:
+    """Return the next earnings date (``YYYY-MM-DD``) or ``None`` if unknown.
+
+    Best-effort: yfinance's ``calendar`` first, then the earnings timestamp in
+    ``info``.  Cached for 6 hours; every failure returns ``None``.
+    """
+    from datetime import date as _date
+    from datetime import datetime as _datetime
+    from datetime import timezone as _timezone
+
+    cache_key = f"earnings:{ticker}"
+    cached = cache_get(cache_key, TTL_EARNINGS)
+    if cached is not None:
+        return cached.get("date") if isinstance(cached, dict) else cached or None
+
+    today = _date.today()
+    candidates: list[_date] = []
+
+    def _add(value) -> None:
+        if value is None:
+            return
+        try:
+            if isinstance(value, _datetime):
+                candidates.append(value.date())
+            elif isinstance(value, _date):
+                candidates.append(value)
+            else:
+                text = str(value).strip()
+                if not text:
+                    return
+                candidates.append(_date.fromisoformat(text[:10]))
+        except (TypeError, ValueError):
+            return
+
+    try:
+        stock = yf.Ticker(ticker)
+        calendar = stock.calendar
+        if isinstance(calendar, dict):
+            raw = calendar.get("Earnings Date") or calendar.get("Earnings Date ")
+            if raw is not None:
+                if isinstance(raw, (list, tuple, set)):
+                    for item in raw:
+                        _add(item)
+                else:
+                    _add(raw)
+        elif calendar is not None and hasattr(calendar, "itertuples"):
+            for row in calendar.itertuples(index=False):
+                for item in row:
+                    if isinstance(item, (_date, _datetime)):
+                        _add(item)
+    except Exception as exc:  # network / parser failure
+        log.debug("Earnings calendar failed for %s: %s", ticker, exc)
+
+    if not candidates:
+        try:
+            info = get_ticker_info(ticker) or {}
+            for key in ("earningsTimestampStart", "earningsTimestamp"):
+                ts = info.get(key)
+                if ts:
+                    _add(_datetime.fromtimestamp(float(ts), tz=_timezone.utc))
+                    break
+        except Exception:
+            pass
+
+    future = sorted(d for d in candidates if d >= today)
+    result = future[0].isoformat() if future else None
+    cache_set(cache_key, {"date": result})
+    return result
 
 
 # ---------------------------------------------------------------------------

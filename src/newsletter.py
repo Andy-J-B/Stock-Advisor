@@ -479,6 +479,7 @@ def render_email(
     track_record_summary: dict | None = None,
     investment_plan_markdown: str | None = None,
     trade_plans: list | None = None,
+    performance_summary: dict | None = None,
 ) -> str:
     """Build the full HTML newsletter body (table layout, email-client safe)."""
     mkt = run.market or {}
@@ -681,6 +682,10 @@ def render_email(
     # ---- Deterministic trade plans (entry/stop/target/size) ----
     if trade_plans:
         h.append(_trade_plan_section(trade_plans))
+
+    # ---- Performance vs benchmark (XIRR / true TWR) ----
+    if performance_summary:
+        h.append(_performance_section(performance_summary))
 
     # ---- Top stocks to consider ----
     if buckets["buys"]:
@@ -893,6 +898,69 @@ def _clean_md(text: str) -> str:
     text = re.sub(r"^\s*[-*]\s+", "• ", text, flags=re.MULTILINE)
     text = text.replace("**", "").replace("__", "")
     return text.strip()
+
+
+def _performance_section(summary: dict) -> str:
+    """Render compact money-weighted / time-weighted performance vs benchmark."""
+    if not summary:
+        return ""
+    start = str(summary.get("start") or "")
+    end = str(summary.get("end") or "")
+    label = str(summary.get("benchmark_label") or "Benchmark")
+    twr = summary.get("twr")
+    xirr = summary.get("xirr")
+    bench = summary.get("benchmark_return")
+    excess = summary.get("excess_return")
+    mdd = summary.get("max_drawdown")
+
+    def _pct(value) -> str:
+        if value is None:
+            return "—"
+        return _chg(float(value) * 100.0, pct=True)
+
+    out = [
+        '<tr><td class="sec" style="padding:24px 34px 26px;'
+        'border-top:1px solid #EEF0F3;">'
+        '<div class="sec-t" style="font-size:11px;font-weight:700;'
+        'letter-spacing:1.5px;text-transform:uppercase;color:#0052FF;">'
+        "Performance vs Benchmark</div>"
+        f'<div class="ds" style="font-size:13px;margin-top:6px;">'
+        f"{html_escape.escape(start)} to {html_escape.escape(end)} · "
+        "deposits and withdrawals excluded from TWR"
+        f"{' · benchmark in CAD' if summary.get('currency_adjusted') else ''}"
+        "</div>"
+    ]
+    stats = [
+        ("TWR (time-weighted)", _pct(twr)),
+        ("XIRR (money-weighted)", _pct(xirr)),
+        (f"Benchmark {label}", _pct(bench)),
+        ("Excess vs benchmark", _pct(excess)),
+        ("Max drawdown", _pct(mdd)),
+    ]
+    out.append(
+        '<table role="presentation" cellspacing="0" cellpadding="0" border="0" '
+        'width="100%" style="margin-top:12px;"><tr>'
+    )
+    for i, (stat_label, value) in enumerate(stats):
+        style = "padding:2px 0 2px 18px;border-left:1px solid #EEF0F3;"
+        if i == 0:
+            style = "padding:2px 0;"
+        out.append(
+            f'<td style="{style}">'
+            f'<div class="ds" style="font-size:10px;font-weight:600;'
+            f'text-transform:uppercase;letter-spacing:.3px;">'
+            f"{html_escape.escape(stat_label)}</div>"
+            f'<div class="di" style="font-size:16px;font-weight:700;'
+            f'margin-top:3px;">{value}</div></td>'
+        )
+    out.append("</tr></table>")
+    out.append(
+        '<div class="ds" style="font-size:11px;margin-top:12px;color:#9AA0A6;">'
+        "TWR compounds daily returns around external cash flows; XIRR is the "
+        "annualized return on the cash you actually invested.</div>"
+    )
+    out.append("</td></tr>")
+    return "".join(out)
 
 
 def _track_record_section(summary: dict) -> str:
@@ -1302,6 +1370,33 @@ def run_newsletter(send: bool = True, preview: bool = False, include_plan: bool 
     except Exception as exc:  # a plan failure must never block the email
         print(f"[yellow]Trade plans unavailable: {exc}[/yellow]")
 
+    performance_summary = None
+    try:
+        from src.database import PortfolioSnapshot
+        from src.performance_report import build_performance_report
+
+        snapshot_count = (
+            PortfolioSnapshot.select()
+            .where(PortfolioSnapshot.account.is_null(True))
+            .count()
+        )
+        if snapshot_count >= 2:
+            perf_report = build_performance_report(snap=snap)
+            benchmark = perf_report.get("benchmark") or {}
+            performance_summary = {
+                "start": perf_report.get("start"),
+                "end": perf_report.get("end"),
+                "twr": perf_report.get("twr"),
+                "xirr": perf_report.get("xirr"),
+                "max_drawdown": perf_report.get("max_drawdown"),
+                "benchmark_label": benchmark.get("label"),
+                "benchmark_return": benchmark.get("total_return"),
+                "excess_return": benchmark.get("excess_return"),
+                "currency_adjusted": benchmark.get("currency_adjusted"),
+            }
+    except Exception as exc:
+        print(f"[yellow]Performance summary unavailable: {exc}[/yellow]")
+
     body = render_email(
         run,
         snap,
@@ -1312,6 +1407,7 @@ def run_newsletter(send: bool = True, preview: bool = False, include_plan: bool 
         track_record_summary=track_summary,
         investment_plan_markdown=plan_markdown,
         trade_plans=trade_plans,
+        performance_summary=performance_summary,
     )
 
     if not send or not is_smtp_configured():

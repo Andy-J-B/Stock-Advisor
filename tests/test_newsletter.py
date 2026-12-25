@@ -575,3 +575,109 @@ def test_run_newsletter_preview(monkeypatch, tmp_path):
     assert "Investment Plan — AI Allocation" in text
     assert "Action Plan — Entry, Stop" in text
     assert "Market Read" in text
+
+
+def _fake_performance_summary():
+    return {
+        "start": "2026-01-02",
+        "end": "2026-09-14",
+        "twr": 0.1032,
+        "xirr": 0.1415,
+        "max_drawdown": -0.0725,
+        "benchmark_label": "SPY",
+        "benchmark_return": 0.081,
+        "excess_return": 0.0222,
+        "currency_adjusted": True,
+    }
+
+
+def test_render_email_includes_performance_section():
+    html = newsletter.render_email(
+        _fake_run(),
+        _fake_snapshot(),
+        _fake_funds(),
+        performance_summary=_fake_performance_summary(),
+    )
+    assert "Performance vs Benchmark" in html
+    assert "+10.32%" in html
+    assert "+14.15%" in html
+    assert "SPY" in html
+    assert "+2.22%" in html
+    assert "−7.25%" in html
+    assert "benchmark in CAD" in html
+
+
+def test_render_email_omits_performance_section_when_empty():
+    html = newsletter.render_email(_fake_run(), _fake_snapshot(), _fake_funds())
+    assert "Performance vs Benchmark" not in html
+
+
+def test_run_newsletter_includes_performance_when_snapshots_exist(monkeypatch, tmp_path):
+    from src import performance_report
+    from src.database import PortfolioSnapshot
+
+    PortfolioSnapshot.create(
+        snapshot_date="2026-01-02",
+        account=None,
+        net_worth_cents=100_000,
+        invested_cents=100_000,
+        cash_cents=0,
+        cost_basis_cents=100_000,
+    )
+    PortfolioSnapshot.create(
+        snapshot_date="2026-01-03",
+        account=None,
+        net_worth_cents=110_000,
+        invested_cents=110_000,
+        cash_cents=0,
+        cost_basis_cents=100_000,
+    )
+    monkeypatch.setattr(newsletter.brief, "run_brief", lambda fetch_market=False: _fake_run())
+    monkeypatch.setattr(newsletter.brief, "fetch_remote_portfolio_snapshot", lambda: None)
+    monkeypatch.setattr(
+        newsletter.portfolio, "snapshot", lambda: {k: v for k, v in _fake_snapshot().items()}
+    )
+    monkeypatch.setattr(newsletter.data_client, "get_ticker_info", lambda t: {})
+    monkeypatch.setattr(newsletter.data_client, "get_ticker_news_batch", lambda t, limit=3: {})
+    monkeypatch.setattr(newsletter.screener, "fetch_screen", lambda run_date=None: None)
+    monkeypatch.setattr(
+        newsletter.market_leaders, "fetch_snapshot", lambda run_date=None: None
+    )
+    monkeypatch.setattr(
+        newsletter.investment_plan, "fetch_live_status", lambda **kwargs: None
+    )
+    monkeypatch.setattr(
+        newsletter.investment_plan, "_gemini_or_none", lambda prompt: None
+    )
+    monkeypatch.setattr(
+        newsletter.planning, "plans_for_brief", lambda run, limit=5: []
+    )
+    seen = {}
+
+    def fake_report(**kwargs):
+        seen.update(kwargs)
+        return {
+            "start": "2026-01-02",
+            "end": "2026-01-03",
+            "twr": 0.10,
+            "xirr": 0.10,
+            "max_drawdown": 0.0,
+            "benchmark": {
+                "label": "XIU.TO",
+                "total_return": 0.05,
+                "excess_return": 0.05,
+                "currency_adjusted": True,
+            },
+        }
+
+    monkeypatch.setattr(performance_report, "build_performance_report", fake_report)
+    monkeypatch.chdir(tmp_path)
+
+    assert newsletter.run_newsletter(send=False) is False
+    previews = list(tmp_path.glob("data/newsletter_*.html"))
+    assert len(previews) == 1
+    text = previews[0].read_text()
+    assert "Performance vs Benchmark" in text
+    assert "XIU.TO" in text
+    assert "+5.00%" in text
+    assert "snap" in seen

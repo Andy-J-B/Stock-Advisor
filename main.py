@@ -938,8 +938,28 @@ def settings(
     aggressive: int = typer.Option(
         None, "--aggressive", "-a", help="Percentage of high-growth assets"
     ),
+    risk_per_trade: float = typer.Option(
+        None,
+        "--risk-per-trade",
+        help="Max % of net worth risked per trade plan (default 1.0).",
+    ),
+    max_position: float = typer.Option(
+        None,
+        "--max-position",
+        help="Max % of net worth in a single position (default 10).",
+    ),
+    max_sector: float = typer.Option(
+        None,
+        "--max-sector",
+        help="Max % of net worth in one sector (default 25).",
+    ),
+    min_cash: float = typer.Option(
+        None,
+        "--min-cash",
+        help="Minimum % of net worth kept in cash (default 5).",
+    ),
 ):
-    """View or update your advisor risk allocation."""
+    """View or update your advisor risk allocation and trade-plan risk limits."""
     current = config.load_settings()
     current_alloc = current.get("risk_allocation", {})
 
@@ -994,6 +1014,32 @@ def settings(
     table.add_row("Aggressive", f"{alloc.get('aggressive', 0)}%")
 
     console.print(table)
+
+    risk_updates = {
+        "risk_per_trade_pct": risk_per_trade,
+        "max_position_pct": max_position,
+        "max_sector_pct": max_sector,
+        "min_cash_pct": min_cash,
+    }
+    risk_updates = {k: v for k, v in risk_updates.items() if v is not None}
+    if risk_updates:
+        try:
+            config.update_risk_settings(risk_updates)
+        except ValueError as exc:
+            console.print(f"[red]{exc}[/red]")
+            raise typer.Exit(code=1)
+        console.print("[bold green]Risk limits updated.[/bold green]")
+
+    limits = config.load_risk_settings()
+    risk_table = Table(title="Trade Plan Risk Limits")
+    risk_table.add_column("Setting", style="cyan")
+    risk_table.add_column("Value", justify="right", style="green")
+    risk_table.add_row("Risk per trade", f"{limits['risk_per_trade_pct']:g}% of net worth")
+    risk_table.add_row("Max single position", f"{limits['max_position_pct']:g}% of net worth")
+    risk_table.add_row("Max sector", f"{limits['max_sector_pct']:g}% of net worth")
+    risk_table.add_row("Min cash reserve", f"{limits['min_cash_pct']:g}% of net worth")
+    risk_table.add_row("Min reward:risk", f"{limits['min_rr']:g}:1")
+    console.print(risk_table)
 
 
 @app.command()

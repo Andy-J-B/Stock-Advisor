@@ -73,3 +73,31 @@ def test_load_brief_weights_normalizes():
     assert w["sentiment"] == w["technical"]
     assert abs(sum(w.values()) - 1.0) < 1e-9
     assert abs(w["sentiment"] - 0.5 / 1.55) < 1e-9
+
+
+def test_load_risk_settings_defaults():
+    limits = config.load_risk_settings()
+    assert limits["risk_per_trade_pct"] == 1.0
+    assert limits["max_position_pct"] == 10.0
+    assert limits["max_sector_pct"] == 25.0
+    assert limits["min_cash_pct"] == 5.0
+    assert limits["min_rr"] == 2.0
+
+
+def test_update_risk_settings_merges_and_persists():
+    limits = config.update_risk_settings(
+        {"risk_per_trade_pct": 0.5, "max_position_pct": 8}
+    )
+    assert limits["risk_per_trade_pct"] == 0.5
+    assert limits["max_position_pct"] == 8.0
+    assert limits["max_sector_pct"] == 25.0
+    assert config.load_risk_settings()["max_position_pct"] == 8.0
+
+
+def test_update_risk_settings_rejects_invalid_values():
+    with pytest.raises(ValueError, match="positive"):
+        config.update_risk_settings({"risk_per_trade_pct": 0})
+    with pytest.raises(ValueError, match="between 0 and 100"):
+        config.update_risk_settings({"max_position_pct": 120})
+    with pytest.raises(ValueError, match="Unknown"):
+        config.update_risk_settings({"nope": 1})

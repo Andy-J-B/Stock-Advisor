@@ -16,7 +16,7 @@ from rich.prompt import Confirm
 from src import setup, portfolio, advisor, config, data_client, __version__
 from src import risk, indicators, optimizer, features, ml_model, anomaly, ticker_map
 from src import screener, brief, newsletter, market_leaders, track_record, predictions
-from src import supabase_maintenance
+from src import supabase_maintenance, market_calendar
 from src.database import (
     get_watchlist,
     add_to_watchlist,
@@ -82,6 +82,28 @@ def _pct_str(pct: float) -> str:
 
 def _dol_str(val: float) -> str:
     return f"${val:,.2f}"
+
+
+def _require_trading_day_for_persist(force: bool) -> None:
+    """Block Supabase persists on days when NYSE or TSX is closed."""
+    if force:
+        return
+    try:
+        status = market_calendar.market_day_status()
+    except market_calendar.MarketCalendarError as exc:
+        console.print(f"[red]Trading-day guard failed: {exc}[/red]")
+        raise typer.Exit(code=1)
+    if status.trading_day:
+        return
+    console.print(
+        f"[red]Refusing to persist for {status.day.isoformat()}: "
+        f"{status.reason}.[/red]"
+    )
+    console.print(
+        "[dim]A non-trading day would write stale holiday data to Supabase. "
+        "Re-run with --force to override (not recommended).[/dim]"
+    )
+    raise typer.Exit(code=1)
 
 
 def _colorize(val: float, fmt: str) -> str:
@@ -1803,6 +1825,11 @@ def top_buys(
         "-p",
         help="Persist the screen to Supabase (requires DATABASE_REST_URL + SUPABASE_PUBLISHABLE_KEY).",
     ),
+    force: bool = typer.Option(
+        False,
+        "--force",
+        help="Persist even if NYSE or TSX is closed today (not recommended).",
+    ),
 ):
     """Investigate buy candidates on quality, valuation, growth, momentum and risk.
 
@@ -1812,6 +1839,8 @@ def top_buys(
     """
     # Ensure the local cache tables exist on a fresh runner before screening.
     init_db()
+    if persist:
+        _require_trading_day_for_persist(force)
 
     with console.status("[bold green]Fetching universe and analyst coverage...[/bold green]"):
         try:
@@ -1969,9 +1998,16 @@ def stock_status(
         "-p",
         help="Persist the snapshot to Supabase (requires DATABASE_REST_URL + SUPABASE_PUBLISHABLE_KEY).",
     ),
+    force: bool = typer.Option(
+        False,
+        "--force",
+        help="Persist even if NYSE or TSX is closed today (not recommended).",
+    ),
 ):
     """Top market-cap companies: price, all-time high, distance from ATH, analyst opinions."""
     init_db()
+    if persist:
+        _require_trading_day_for_persist(force)
     custom = tickers.replace(" ", ",").split(",") if tickers else None
 
     with console.status("[bold green]Ranking market leaders and pulling data...[/bold green]"):
@@ -2234,12 +2270,19 @@ def brief_cmd(
         "-w",
         help="Parallel scoring threads.",
     ),
+    force: bool = typer.Option(
+        False,
+        "--force",
+        help="Persist even if NYSE or TSX is closed today (not recommended).",
+    ),
 ):
     """Score every holding/watchlist ticker with a conviction score [-100, +100]."""
     source = source.lower()
     if source not in ("auto", "supabase", "local"):
         console.print("[red]--source must be auto, supabase, or local.[/red]")
         raise typer.Exit(code=1)
+    if persist:
+        _require_trading_day_for_persist(force)
     tickers_list = None
     if tickers:
         tickers_list = [t.strip().upper() for t in tickers.split(",") if t.strip()]

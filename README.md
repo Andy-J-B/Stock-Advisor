@@ -270,6 +270,7 @@ python main.py brief --tickers MSFT,NVDA      # override ticker list
 python main.py brief --persist                # write scores + market snapshot to Supabase Postgres
 python main.py brief --persist --notify       # + post summary to Discord/Slack webhook
 python main.py brief --persist --notify --evaluate  # + score prior signals against stored prices
+# persist refuses non-trading days unless --force is passed
 
 # outcome tracking / track record
 python main.py track-record --since 2026-01-01 --horizon 5,20,60
@@ -420,18 +421,49 @@ warning is shown whenever `tier="research"` rows are visible.
 ### Automated nightly runs
 
 `.github/workflows/nightly-brief.yml` runs `brief --persist --notify --evaluate`
-on a cron (weekdays 21:53 UTC = 14:53 PDT, after US close) and posts a failure
-alert to your webhook. The `--evaluate` step stores price bars and forward
+on a cron (weekdays 21:53 UTC = 14:53 PDT / 13:53 PST, after US/TSX close) and
+posts a failure alert to your webhook. A fast `guard` job checks the NYSE and
+TSX calendars (`src/market_calendar.py`, via `exchange_calendars`) and skips
+every nightly job on weekends and exchange holidays (Christmas, Good Friday,
+Thanksgiving, Canada Day, Boxing Day, etc.) so a stale-price brief is never
+persisted. Manual `workflow_dispatch` runs accept `force: true` to bypass the
+guard; the CLI `--persist` commands also refuse non-trading days unless
+`--force` is passed. The `--evaluate` step stores price bars and forward
 outcomes for the track record. A follow-up `top-buys` job runs `python main.py
 top-buys --limit 10 --persist`, a `stock-status` job runs `python main.py
 stock-status --us 30 --ca 5 --persist`, and the `newsletter` job runs after all
 of them (it still sends if either enrichment job fails). (`.gitlab-ci.yml`
-provides the same jobs for running it on GitLab schedules instead.) Add the API
-keys + `DATABASE_URL`/`DATABASE_REST_URL`/`SUPABASE_PUBLISHABLE_KEY`/
+provides the same dispatch for running it on GitLab schedules instead.) Add the
+API keys + `DATABASE_URL`/`DATABASE_REST_URL`/`SUPABASE_PUBLISHABLE_KEY`/
 `NOTIFY_WEBHOOK_URL` as repo Actions secrets (or GitLab project CI/CD variables).
 Run `sql/supabase_brief.sql` once before the first nightly run so the enrichment
 jobs can persist to the `top_buys_*`, `stock_status_*`, `price_bars_daily` and
 `signal_outcomes` tables, and `predictions` for imported quant-alg rows.
+
+### Purging a bad run date
+
+If a bad nightly run lands in Supabase (for example a holiday dispatch created
+a duplicate snapshot, scores and pending outcomes), remove every date-keyed row
+for that run date in one transaction:
+
+```bash
+python main.py purge-date 2026-12-25 --dry-run   # show row counts per table
+python main.py purge-date 2026-12-25             # confirm, then delete
+python main.py purge-date 2026-12-25 --yes       # non-interactive / CI
+```
+
+It uses `DATABASE_URL` (or `SUPABASE_DB_URL`) and deletes `brief_runs`,
+`ticker_scores`, `recommendations`, `market_overview`, `portfolio_snapshots`
+(and items), `top_buys_runs` (and picks), `stock_status_runs` (and rows),
+`signal_outcomes`, `predictions`, `price_bars_daily` and
+`position_performance_daily` rows scoped to that date. Current-state mirrors
+(`portfolio_holdings`, `portfolio_accounts`, `ledger_*`, `watchlist`) are
+intentionally untouched. The same operation is available from Actions via
+`.github/workflows/purge-date.yml` (`workflow_dispatch` input `date`, optional
+`dry_run`; or a `repository_dispatch` event `purge-date` with
+`{"date": "YYYY-MM-DD"}`). Purge by `run_date`: data synced for a valid prior
+run date (for example quant-alg predictions for Dec 24 synced early on Dec 25)
+is not removed by purging Dec 25.
 
 ### Prediction snapshot sync workflow
 

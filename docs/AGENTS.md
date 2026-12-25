@@ -71,6 +71,8 @@ Never edit committed runtime data under `data/`.
 | `src/newsletter.py` | HTML daily newsletter rendering and SMTP send. |
 | `src/investment_plan.py` | AI buy-plan prompt (portfolio + cash + headlines + ATH data) and rules-based fallback. |
 | `src/github_dispatch.py` | `repository_dispatch` helper used by the dashboard's nightly-brief button. |
+| `src/market_calendar.py` | NYSE/TSX trading-day guard used by CI and `--persist` commands. |
+| `src/supabase_maintenance.py` | Transactional date purge for bad Supabase runs (`main.py purge-date`). |
 | `src/market_leaders.py` | `stock-status` market-cap leaders snapshot. |
 | `src/predictions.py`, `src/track_record.py` | Prediction import/evaluation and track-record analytics. |
 | `src/repositories/`, `src/services/` | Thin data-access and read-model layers used by brief/dashboard. |
@@ -215,6 +217,15 @@ When adding a command:
   reference implementation.
 - Canadian tickers: `.TO` is TSX (CAD), `.NE` is a CDR (CAD). Use
   `ticker_map.py` rather than ad-hoc suffix stripping.
+- Holiday guard: nightly jobs and the CLI `--persist` commands are gated on
+  both NYSE and TSX being open (`src/market_calendar.py`). Manual bypass is
+  `--force` (CLI) or `force: true` (`workflow_dispatch`).
+- Bad run cleanup: `python main.py purge-date YYYY-MM-DD [--dry-run] [--yes]`
+  deletes date-keyed Supabase rows in one Postgres transaction
+  (`src/supabase_maintenance.py`); current-state mirrors are untouched.
+- Cron is `53 21 * * 1-5` (21:53 UTC) in `.github/workflows/nightly-brief.yml`.
+- Supabase history tables are keyed by `run_date`; do not purge by `created_at`
+  (prediction sync for a prior trading day may run after midnight UTC).
 
 ## Useful references
 

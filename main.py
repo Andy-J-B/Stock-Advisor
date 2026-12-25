@@ -3265,6 +3265,383 @@ def track_record_cmd(
 
 
 # ---------------------------------------------------------------------------
+# Commands – Performance & Attribution
+# ---------------------------------------------------------------------------
+
+
+def _fmt_signed_pct(value: float | None, digits: int = 2) -> str:
+    if value is None:
+        return "[dim]—[/dim]"
+    color = "green" if value >= 0 else "red"
+    return f"[{color}]{value:+.{digits}f}%[/{color}]"
+
+
+def _fmt_money(value: float | None, digits: int = 2) -> str:
+    if value is None:
+        return "[dim]—[/dim]"
+    sign = "-" if value < 0 else ""
+    return f"{sign}${abs(value):,.{digits}f}"
+
+
+@app.command("performance")
+def performance_cmd(
+    since: str = typer.Option(
+        None,
+        "--since",
+        help="ISO start date (inclusive), e.g. 2026-01-01.",
+    ),
+    period: str = typer.Option(
+        None,
+        "--period",
+        "-p",
+        help="Lookback window: 30d, 6m, 1y, ytd or max (default: all history).",
+    ),
+    benchmark: str = typer.Option(
+        None,
+        "--benchmark",
+        "-b",
+        help=(
+            "Benchmark ticker (SPY, VFV.TO, XIU.TO, XIC.TO, ...). Default: "
+            "blend of US and Canadian benchmarks weighted by currency exposure."
+        ),
+    ),
+    until: str = typer.Option(
+        None,
+        "--until",
+        help="ISO end date (inclusive).",
+    ),
+    as_json: bool = typer.Option(
+        False, "--json", help="Emit machine-readable JSON."
+    ),
+):
+    """Portfolio XIRR, true TWR and currency-adjusted benchmark comparison.
+
+    Deposits and withdrawals are treated as external cash flows: they do not
+    inflate TWR, while XIRR reflects the money-weighted return of the invested
+    cash. P&L is decomposed into realized + unrealized + dividends - fees and
+    reconciled to the ledger.
+    """
+    from src import performance_report
+
+    since_date = None
+    until_date = None
+    try:
+        if since:
+            since_date = date.fromisoformat(since)
+        if until:
+            until_date = date.fromisoformat(until)
+    except ValueError:
+        console.print(
+            "[red]Invalid date. Use ISO format (YYYY-MM-DD).[/red]"
+        )
+        raise typer.Exit(code=1)
+
+    if period:
+        try:
+            performance_report.parse_period(period)
+        except ValueError as exc:
+            console.print(f"[red]{exc}[/red]")
+            raise typer.Exit(code=1)
+
+    with console.status("[bold cyan]Computing performance...[/bold cyan]"):
+        report = performance_report.build_performance_report(
+            since=since_date,
+            period=period,
+            benchmark=benchmark,
+            until=until_date,
+        )
+
+    if as_json:
+        typer.echo(json.dumps(report, indent=2, default=str))
+        return
+
+    curve = report.get("equity_curve") or []
+    final_value = curve[-1]["net_worth_cad"] if curve else None
+    bench = report.get("benchmark") or {}
+    bench_label = bench.get("label") or "—"
+    if bench.get("symbols"):
+        bench_label += f" ({', '.join(bench['symbols'])})"
+    if bench.get("blended"):
+        bench_label += " · blended by currency exposure"
+    if bench.get("currency_adjusted"):
+        bench_label += " · CAD-adjusted"
+
+    table = Table(
+        title=f"Performance — {report['start']} to {report['end']}",
+        border_style="bright_blue",
+    )
+    table.add_column("Metric", style="bold cyan")
+    table.add_column("Value", justify="right")
+    table.add_row("Portfolio value (CAD)", _fmt_money(final_value))
+    table.add_row("Window (days)", str(report.get("days", 0)))
+    table.add_row(
+        "XIRR (money-weighted, annualized)",
+        _fmt_signed_pct(
+            report["xirr"] * 100.0 if report.get("xirr") is not None else None
+        ),
+    )
+    table.add_row(
+        "TWR (time-weighted, cumulative)",
+        _fmt_signed_pct(report["twr"] * 100.0),
+    )
+    table.add_row(
+        "TWR annualized",
+        _fmt_signed_pct(
+            report["twr_annualized"] * 100.0
+            if report.get("twr_annualized") is not None
+            else None
+        ),
+    )
+    table.add_row(
+        "Max drawdown (TWR)",
+        _fmt_signed_pct(report["max_drawdown"] * 100.0),
+    )
+    table.add_row(f"Benchmark — {bench_label}", "")
+    table.add_row(
+        "Benchmark return (CAD)",
+        _fmt_signed_pct(
+            bench["total_return"] * 100.0
+            if bench.get("total_return") is not None
+            else None
+        ),
+    )
+    table.add_row(
+        "Excess return vs benchmark",
+        _fmt_signed_pct(
+            bench["excess_return"] * 100.0
+            if bench.get("excess_return") is not None
+            else None
+        ),
+    )
+    table.add_row(
+        "Benchmark max drawdown",
+        _fmt_signed_pct(
+            bench["max_drawdown"] * 100.0
+            if bench.get("max_drawdown") is not None
+            else None
+        ),
+    )
+    console.print(table)
+
+    exposure = report.get("exposure_weights") or {}
+    if exposure:
+        parts = [
+            f"{currency} {weight * 100:.1f}%"
+            for currency, weight in sorted(exposure.items())
+        ]
+        console.print(
+            "[dim]Currency exposure used for benchmark blend: "
+            + ", ".join(parts)
+            + "[/dim]"
+        )
+
+    pnl = report.get("pnl") or {}
+    if pnl and "error" not in pnl:
+        pnl_table = Table(
+            title="P&L decomposition (CAD)",
+            border_style="bright_blue",
+        )
+        pnl_table.add_column("Component", style="bold cyan")
+        pnl_table.add_column("Amount", justify="right")
+        pnl_table.add_row(
+            "Realized P&L (gross)",
+            _fmt_money(pnl.get("gross_realized_pnl_cad", pnl.get("realized_pnl_cad"))),
+        )
+        pnl_table.add_row(
+            "Unrealized P&L (gross)",
+            _fmt_money(
+                pnl.get("gross_unrealized_pnl_cad", pnl.get("unrealized_pnl_cad"))
+            ),
+        )
+        pnl_table.add_row("Dividends (net)", _fmt_money(pnl.get("dividends_cad")))
+        pnl_table.add_row("Fees", _fmt_money(-(pnl.get("fees_cad") or 0.0)))
+        pnl_table.add_row("Total P&L", _fmt_money(pnl.get("total_pnl_cad")))
+        reconcile = (
+            "[green]reconciles[/green]"
+            if pnl.get("reconciles")
+            else "[yellow]check[/yellow]"
+        )
+        pnl_table.add_row(
+            f"Reconciles to ledger ({pnl.get('difference_cad', 0.0):+.2f})",
+            reconcile,
+        )
+        console.print(pnl_table)
+
+    for warning in report.get("warnings") or []:
+        console.print(f"[yellow]! {warning}[/yellow]")
+
+
+@app.command("attribution")
+def attribution_cmd(
+    period: str = typer.Option(
+        "1y",
+        "--period",
+        "-p",
+        help="Lookback window: 30d, 6m, 1y, ytd or max (default: 1y).",
+    ),
+    since: str = typer.Option(
+        None,
+        "--since",
+        help="Explicit ISO start date (overrides --period).",
+    ),
+    benchmark: str = typer.Option(
+        None,
+        "--benchmark",
+        "-b",
+        help="Benchmark ticker; default blends US/CA benchmarks by currency exposure.",
+    ),
+    until: str = typer.Option(
+        None,
+        "--until",
+        help="ISO end date (inclusive).",
+    ),
+    as_json: bool = typer.Option(
+        False, "--json", help="Emit machine-readable JSON."
+    ),
+):
+    """Attribute returns by holding, sector, FX and cash drag."""
+    from src import performance_report
+
+    since_date = None
+    until_date = None
+    try:
+        if since:
+            since_date = date.fromisoformat(since)
+        if until:
+            until_date = date.fromisoformat(until)
+    except ValueError:
+        console.print(
+            "[red]Invalid date. Use ISO format (YYYY-MM-DD).[/red]"
+        )
+        raise typer.Exit(code=1)
+    if not since:
+        try:
+            performance_report.parse_period(period)
+        except ValueError as exc:
+            console.print(f"[red]{exc}[/red]")
+            raise typer.Exit(code=1)
+
+    with console.status("[bold cyan]Computing attribution...[/bold cyan]"):
+        report = performance_report.build_attribution_report(
+            since=since_date,
+            period=None if since else period,
+            benchmark=benchmark,
+            until=until_date,
+        )
+
+    if as_json:
+        typer.echo(json.dumps(report, indent=2, default=str))
+        return
+
+    console.print(
+        f"[bold]Attribution — {report['start']} to {report['end']}[/bold]"
+    )
+    summary = Table(
+        title="Summary",
+        border_style="bright_blue",
+    )
+    summary.add_column("Metric", style="bold cyan")
+    summary.add_column("Value", justify="right")
+    basis = report.get("return_basis", "")
+    summary.add_row(
+        f"Total return ({basis})",
+        _fmt_signed_pct(report.get("total_return_pct")),
+    )
+    summary.add_row(
+        "Benchmark return (CAD)",
+        _fmt_signed_pct(report.get("benchmark_return_pct")),
+    )
+    summary.add_row(
+        "Excess return", _fmt_signed_pct(report.get("excess_return_pct"))
+    )
+    bench_label = (report.get("benchmark") or {}).get("label") or "—"
+    summary.add_row("Benchmark", bench_label)
+    console.print(summary)
+
+    holdings = report.get("holdings") or []
+    if holdings:
+        h_table = Table(
+            title="Contribution by holding",
+            border_style="bright_blue",
+        )
+        h_table.add_column("Ticker", style="bold")
+        h_table.add_column("Weight", justify="right")
+        h_table.add_column("Return", justify="right")
+        h_table.add_column("Contribution", justify="right")
+        for row in holdings:
+            h_table.add_row(
+                row["ticker"],
+                f"{row.get('weight_pct', 0.0):.1f}%",
+                _fmt_signed_pct(row.get("return_pct")),
+                _fmt_signed_pct(row.get("contribution_pct")),
+            )
+        console.print(h_table)
+
+    sectors = report.get("sectors") or {}
+    s_rows = sectors.get("contributions") or []
+    if s_rows:
+        s_table = Table(
+            title="Contribution by sector",
+            border_style="bright_blue",
+        )
+        s_table.add_column("Sector", style="bold")
+        s_table.add_column("Weight", justify="right")
+        s_table.add_column("Return", justify="right")
+        s_table.add_column("Contribution", justify="right")
+        for row in s_rows:
+            s_table.add_row(
+                row["sector"],
+                f"{row.get('weight_pct', 0.0):.1f}%",
+                _fmt_signed_pct(row.get("return_pct")),
+                _fmt_signed_pct(row.get("contribution_pct")),
+            )
+        console.print(s_table)
+
+    if (
+        sectors.get("allocation") is not None
+        or sectors.get("selection") is not None
+    ):
+        console.print(
+            Panel(
+                f"[green]Allocation[/green] {_fmt_signed_pct(sectors.get('allocation'))}   "
+                f"[green]Selection[/green] {_fmt_signed_pct(sectors.get('selection'))}   "
+                f"[green]Interaction[/green] {_fmt_signed_pct(sectors.get('interaction'))}\n"
+                f"[dim]{sectors.get('note', '')}[/dim]",
+                title="Brinson sector attribution",
+                border_style="bright_blue",
+            )
+        )
+
+    currency = report.get("currency") or {}
+    cash = report.get("cash") or {}
+    if currency or cash:
+        extra = Table(title="FX and cash effects", border_style="bright_blue")
+        extra.add_column("Factor", style="bold cyan")
+        extra.add_column("Value", justify="right")
+        extra.add_row(
+            "USD exposure",
+            f"{currency.get('usd_exposure_pct', 0.0):.1f}%",
+        )
+        extra.add_row(
+            "FX return (USD/CAD)",
+            _fmt_signed_pct(currency.get("fx_return_pct")),
+        )
+        extra.add_row(
+            "FX contribution",
+            _fmt_signed_pct(currency.get("contribution_pct")),
+        )
+        extra.add_row(
+            "Average cash weight",
+            f"{cash.get('cash_weight_pct', 0.0):.1f}%",
+        )
+        extra.add_row("Cash drag", _fmt_signed_pct(cash.get("drag_pct")))
+        console.print(extra)
+
+    for warning in report.get("warnings") or []:
+        console.print(f"[yellow]! {warning}[/yellow]")
+
+
+# ---------------------------------------------------------------------------
 # Commands – Email Newsletter
 # ---------------------------------------------------------------------------
 

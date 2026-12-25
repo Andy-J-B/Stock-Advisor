@@ -2,13 +2,51 @@ name: Nightly Brief
 
 on:
   schedule:
-    - cron: "53 19 * * 1-5" # 14:53 PDT (21:53 UTC) — weekdays only
+    - cron: "53 21 * * 1-5" # 21:53 UTC = 14:53 PDT / 13:53 PST — after US/TSX close, weekdays only
   repository_dispatch:
     types: [nightly-brief]
-  workflow_dispatch: {} # manual trigger for testing
+  workflow_dispatch: # manual trigger for testing
+    inputs:
+      force:
+        description: "Run even if NYSE or TSX is closed (holiday guard bypass)"
+        required: false
+        type: boolean
+        default: false
 
 jobs:
+  guard:
+    runs-on: ubuntu-latest
+    outputs:
+      should_run: ${{ steps.check.outputs.should_run }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install market calendar
+        run: pip install exchange-calendars==4.13.4
+
+      - name: Check NYSE/TSX trading day
+        id: check
+        env:
+          FORCE_RUN: ${{ inputs.force || github.event.client_payload.force || 'false' }}
+        run: python -m src.market_calendar --github-output
+
+      - name: Notify on failure
+        if: failure()
+        run: |
+          curl -s -X POST \
+            -H "Content-Type: application/json" \
+            -d '{"content":"Nightly brief trading-day guard failed — check Actions log"}' \
+            "$NOTIFY_WEBHOOK_URL" || true
+        env:
+          NOTIFY_WEBHOOK_URL: ${{ secrets.NOTIFY_WEBHOOK_URL }}
+
   brief:
+    needs: guard
+    if: needs.guard.outputs.should_run == 'true'
     runs-on: ubuntu-latest
 
     steps:
@@ -46,7 +84,8 @@ jobs:
           NOTIFY_WEBHOOK_URL: ${{ secrets.NOTIFY_WEBHOOK_URL }}
 
   top-buys:
-    needs: brief
+    needs: [guard, brief]
+    if: ${{ needs.guard.outputs.should_run == 'true' && needs.brief.result == 'success' }}
     runs-on: ubuntu-latest
     # Optional enrichment: a failed screen must not block the newsletter.
     continue-on-error: true
@@ -87,7 +126,8 @@ jobs:
           NOTIFY_WEBHOOK_URL: ${{ secrets.NOTIFY_WEBHOOK_URL }}
 
   stock-status:
-    needs: brief
+    needs: [guard, brief]
+    if: ${{ needs.guard.outputs.should_run == 'true' && needs.brief.result == 'success' }}
     runs-on: ubuntu-latest
     # Optional enrichment: a failed snapshot must not block the newsletter.
     continue-on-error: true
@@ -128,9 +168,9 @@ jobs:
           NOTIFY_WEBHOOK_URL: ${{ secrets.NOTIFY_WEBHOOK_URL }}
 
   newsletter:
-    needs: [brief, top-buys, stock-status]
+    needs: [guard, brief, top-buys, stock-status]
     # Still send the email if the optional enrichment jobs failed.
-    if: ${{ !cancelled() && needs.brief.result == 'success' }}
+    if: ${{ !cancelled() && needs.guard.outputs.should_run == 'true' && needs.brief.result == 'success' }}
     runs-on: ubuntu-latest
 
     steps:

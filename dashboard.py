@@ -8,7 +8,7 @@ from __future__ import annotations
 import html as html_escape
 import json
 import os
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import pandas as pd
 import plotly.express as px
@@ -405,6 +405,7 @@ tabs = st.tabs(
     [
         "Overview",
         "Performance",
+        "Performance vs Benchmark",
         "Risk & Attribution",
         "Allocation",
         "Conviction",
@@ -767,6 +768,394 @@ with tabs[1]:
         st.warning(f"Performance calculation error: {e}")
 
 with tabs[2]:
+    st.header("Performance vs Benchmark")
+    try:
+        import calendar as _calendar
+
+        from src.instruments import infer_currency
+        from src.performance_report import choose_benchmarks
+        from src.services import performance as perf
+
+        snap_df = pd.read_sql(
+            text(
+                "SELECT run_date, net_worth_cad, cash_cad, fx_usd_cad "
+                "FROM portfolio_snapshots ORDER BY run_date"
+            ),
+            engine,
+        )
+        if len(snap_df) < 2:
+            st.info(
+                "Need at least two daily portfolio snapshots to chart performance "
+                "vs a benchmark."
+            )
+        else:
+            snap_df["run_date"] = pd.to_datetime(snap_df["run_date"]).dt.date
+            curve = [
+                (row.run_date, float(row.net_worth_cad or 0.0))
+                for row in snap_df.itertuples()
+            ]
+            fx_points = sorted(
+                (row.run_date, float(row.fx_usd_cad))
+                for row in snap_df.itertuples()
+                if row.fx_usd_cad and float(row.fx_usd_cad) > 0
+            )
+
+            def _fx_at(when):
+                rate = fx_points[0][1] if fx_points else 1.0
+                for d, value in fx_points:
+                    if d <= when:
+                        rate = value
+                    else:
+                        break
+                return rate
+
+            flows: list[tuple] = []
+            try:
+                flows_df = pd.read_sql(
+                    text(
+                        "SELECT trade_date, account, type, cash_delta "
+                        "FROM ledger_transactions "
+                        "WHERE type IN ('deposit', 'withdrawal', 'opening') "
+                        "ORDER BY trade_date, ledger_id"
+                    ),
+                    engine,
+                )
+            except Exception:
+                flows_df = pd.DataFrame()
+            for row in flows_df.itertuples():
+                when = pd.to_datetime(row.trade_date).date()
+                amount = float(row.cash_delta or 0.0)
+                if str(row.account or "").strip().upper() == "USD":
+                    amount *= _fx_at(when)
+                if amount:
+                    flows.append((when, amount))
+
+            twr_points = perf.twr_series(curve, flows)
+            twr_map = dict(twr_points)
+            twr_total = twr_points[-1][1] - 1.0 if len(twr_points) >= 2 else 0.0
+            start_date, start_value = curve[0]
+            end_date, end_value = curve[-1]
+            drawdowns = perf.drawdown_series([v for _, v in twr_points])
+            max_dd = min(drawdowns) if drawdowns else 0.0
+
+            xirr_flows = [
+                (when, -amount)
+                for when, amount in flows
+                if when <= end_date
+            ]
+            if not xirr_flows and start_value > 0:
+                xirr_flows.append((start_date, -start_value))
+            if end_value > 0:
+                xirr_flows.append((end_date, end_value))
+            xirr_val = perf.xirr(xirr_flows)
+
+            latest = snap_df.iloc[-1]
+            latest_fx = float(latest.fx_usd_cad or _fx_at(end_date))
+            try:
+                item_df = pd.read_sql(
+                    text(
+                        "SELECT psi.ticker, SUM(psi.value_cad) AS value_cad, "
+                        "SUM(psi.return_cad) AS return_cad "
+                        "FROM portfolio_snapshot_items psi "
+                        "JOIN portfolio_snapshots ps ON ps.id = psi.snapshot_id "
+                        "WHERE ps.run_date = "
+                        "(SELECT MAX(run_date) FROM portfolio_snapshots) "
+                        "GROUP BY psi.ticker"
+                    ),
+                    engine,
+                )
+            except Exception:
+                item_df = pd.DataFrame()
+
+            usd_value = 0.0
+            cad_value = float(latest.cash_cad or 0.0)
+            for row in item_df.itertuples():
+                value = float(row.value_cad or 0.0)
+                if infer_currency(str(row.ticker or "")) == "USD":
+                    usd_value += value
+                else:
+                    cad_value += value
+            exposed = usd_value + cad_value
+            exposure = (
+                {"USD": usd_value / exposed, "CAD": cad_value / exposed}
+                if exposed > 0 else {"CAD": 1.0}
+            )
+
+            choice = choose_benchmarks(None, exposure)
+            bench_weights = dict(choice["weights"])
+            symbols = list(bench_weights.keys())
+            fetch_tickers = list(dict.fromkeys(symbols + ["CAD=X"]))
+            start_fetch = start_date - timedelta(days=14)
+            placeholders = ", ".join(f":t{i}" for i in range(len(fetch_tickers)))
+            params = {f"t{i}": t for i, t in enumerate(fetch_tickers)}
+            params["start"] = start_fetch.isoformat()
+            params["end"] = end_date.isoformat()
+            try:
+                bars_df = pd.read_sql(
+                    text(
+                        "SELECT ticker, date, close FROM price_bars_daily "
+                        f"WHERE ticker IN ({placeholders}) "
+                        "AND date >= CAST(:start AS date) "
+                        "AND date <= CAST(:end AS date) "
+                        "ORDER BY ticker, date"
+                    ),
+                    engine,
+                    params=params,
+                )
+            except Exception:
+                bars_df = pd.DataFrame()
+            series_by_ticker: dict = {}
+            for row in bars_df.itertuples():
+                close = row.close
+                if close is None or float(close) <= 0:
+                    continue
+                when = pd.to_datetime(row.date).date()
+                series_by_ticker.setdefault(str(row.ticker).upper(), []).append(
+                    (when, float(close))
+                )
+            fx_series = series_by_ticker.get("CAD=X") or fx_points
+
+            curves: dict = {}
+            for symbol in symbols:
+                raw = series_by_ticker.get(symbol.upper(), [])
+                if not raw:
+                    continue
+                if infer_currency(symbol) == "USD":
+                    raw, _adjusted = perf.convert_prices_to_cad(
+                        raw, fx_series, "USD"
+                    )
+                clean = perf._clean_series(raw)
+                base = None
+                for when, value in clean:
+                    if when <= start_date:
+                        base = value
+                if base is None:
+                    for when, value in clean:
+                        if when >= start_date:
+                            base = value
+                            break
+                if not base:
+                    continue
+                curves[symbol] = [(start_date, float(base))] + [
+                    (when, value) for when, value in clean if when > start_date
+                ]
+
+            bench_series: list = []
+            norm_weights: dict = {}
+            if curves:
+                active_weight = sum(bench_weights[s] for s in curves)
+                norm_weights = {
+                    s: bench_weights[s] / active_weight for s in curves
+                }
+                if len(curves) == 1:
+                    only = next(iter(curves.values()))
+                    base = only[0][1]
+                    bench_series = [(d, v / base) for d, v in only]
+                else:
+                    bench_series = perf.blend_benchmark_series(
+                        curves, norm_weights
+                    )
+            if not bench_series:
+                st.warning(
+                    "No benchmark price history found in price_bars_daily for "
+                    f"{', '.join(symbols)}; showing portfolio TWR only."
+                )
+            bench_aligned = (
+                perf.align_series_on_or_before(
+                    bench_series, [d for d, _ in curve]
+                )
+                if bench_series else {}
+            )
+            bench_total = (
+                bench_series[-1][1] - 1.0 if len(bench_series) >= 2 else None
+            )
+            bench_label = choice["label"]
+            if choice["blended"] and norm_weights:
+                bench_label = "Blended (" + ", ".join(
+                    f"{s} {norm_weights[s]:.0%}" for s in norm_weights
+                ) + ")"
+
+            m1, m2, m3, m4, m5 = st.columns(5)
+            m1.metric(
+                "XIRR (annualized)",
+                f"{xirr_val:.2%}" if xirr_val is not None else "N/A",
+            )
+            m2.metric("TWR (cumulative)", f"{twr_total:.2%}")
+            m3.metric(
+                f"Benchmark ({bench_label})",
+                f"{bench_total:.2%}" if bench_total is not None else "N/A",
+            )
+            m4.metric(
+                "Excess vs benchmark",
+                f"{twr_total - bench_total:+.2%}"
+                if bench_total is not None else "N/A",
+            )
+            m5.metric("Max drawdown", f"{max_dd:.2%}")
+
+            chart_rows = []
+            for when, _nw in curve:
+                twr_idx = twr_map.get(when, 1.0)
+                bench_idx = bench_aligned.get(when)
+                chart_rows.append(
+                    {
+                        "Date": pd.Timestamp(when),
+                        "Portfolio (TWR)": (twr_idx - 1.0) * 100.0,
+                        "Benchmark": (
+                            (bench_idx - 1.0) * 100.0
+                            if bench_idx is not None else None
+                        ),
+                    }
+                )
+            chart_df = pd.DataFrame(chart_rows)
+            fig = go.Figure()
+            fig.add_trace(
+                go.Scatter(
+                    x=chart_df["Date"],
+                    y=chart_df["Portfolio (TWR)"],
+                    mode="lines",
+                    name="Portfolio (TWR)",
+                )
+            )
+            if chart_df["Benchmark"].notna().any():
+                fig.add_trace(
+                    go.Scatter(
+                        x=chart_df["Date"],
+                        y=chart_df["Benchmark"],
+                        mode="lines",
+                        name=f"Benchmark: {bench_label}",
+                    )
+                )
+            fig.update_layout(
+                title="Cumulative return vs benchmark (%)",
+                yaxis_title="Return (%)",
+                hovermode="x unified",
+                height=400,
+            )
+            st.plotly_chart(fig, use_container_width=True)
+
+            dd_df = pd.DataFrame(
+                {
+                    "Date": chart_df["Date"],
+                    "Drawdown %": [d * 100.0 for d in drawdowns],
+                }
+            )
+            dd_fig = px.area(
+                dd_df,
+                x="Date",
+                y="Drawdown %",
+                title="Drawdown from running peak (TWR)",
+            )
+            dd_fig.update_layout(height=300)
+            st.plotly_chart(dd_fig, use_container_width=True)
+
+            monthly = perf.monthly_returns(curve, flows)
+            if monthly:
+                mdf = pd.DataFrame(monthly)
+                mdf["Year"] = mdf["month"].str[:4]
+                mdf["MonthNum"] = mdf["month"].str[5:7].astype(int)
+                month_order = [
+                    _calendar.month_abbr[i] for i in range(1, 13)
+                ]
+                mdf["Month"] = mdf["MonthNum"].map(
+                    lambda m: _calendar.month_abbr[m]
+                )
+                pivot = mdf.pivot(
+                    index="Year", columns="Month", values="return"
+                ).reindex(columns=month_order)
+                pivot = pivot.reindex(sorted(pivot.index, reverse=True))
+                values = (pivot * 100.0).to_numpy(dtype=float)
+                finite = values[~pd.isna(values)]
+                limit = (
+                    float(max(abs(finite.min()), abs(finite.max())))
+                    if finite.size else 1.0
+                )
+                limit = max(limit, 0.1)
+                heat_fig = px.imshow(
+                    pivot * 100.0,
+                    text_auto=".1f",
+                    aspect="auto",
+                    color_continuous_scale="RdYlGn",
+                    zmin=-limit,
+                    zmax=limit,
+                    title="Monthly returns heatmap — portfolio TWR (%)",
+                )
+                heat_fig.update_layout(height=260)
+                st.plotly_chart(heat_fig, use_container_width=True)
+
+            contrib: dict = {}
+            for row in item_df.itertuples():
+                ticker = str(row.ticker or "").upper()
+                if not ticker:
+                    continue
+                contrib[ticker] = contrib.get(ticker, 0.0) + float(
+                    row.return_cad or 0.0
+                )
+            try:
+                realized_df = pd.read_sql(
+                    text(
+                        "SELECT ticker, account, SUM(realized_pnl) AS pnl "
+                        "FROM ledger_disposals GROUP BY ticker, account"
+                    ),
+                    engine,
+                )
+            except Exception:
+                realized_df = pd.DataFrame()
+            for row in realized_df.itertuples():
+                ticker = str(row.ticker or "").upper()
+                if not ticker:
+                    continue
+                amount = float(row.pnl or 0.0)
+                if str(row.account or "").strip().upper() == "USD":
+                    amount *= latest_fx
+                contrib[ticker] = contrib.get(ticker, 0.0) + amount
+            try:
+                div_df = pd.read_sql(
+                    text(
+                        "SELECT ticker, account, SUM(net) AS net "
+                        "FROM ledger_dividends GROUP BY ticker, account"
+                    ),
+                    engine,
+                )
+            except Exception:
+                div_df = pd.DataFrame()
+            for row in div_df.itertuples():
+                ticker = str(row.ticker or "").upper()
+                if not ticker:
+                    continue
+                amount = float(row.net or 0.0)
+                if str(row.account or "").strip().upper() == "USD":
+                    amount *= latest_fx
+                contrib[ticker] = contrib.get(ticker, 0.0) + amount
+
+            if contrib:
+                contrib_df = pd.DataFrame(
+                    [{"Ticker": t, "P&L (CAD)": v} for t, v in contrib.items()]
+                ).sort_values("P&L (CAD)")
+                colors = [
+                    "#2ca02c" if v >= 0 else "#d62728"
+                    for v in contrib_df["P&L (CAD)"]
+                ]
+                bar_fig = go.Figure(
+                    go.Bar(
+                        x=contrib_df["Ticker"],
+                        y=contrib_df["P&L (CAD)"],
+                        marker_color=colors,
+                        hovertemplate="%{x}: %{y:,.2f} CAD<extra></extra>",
+                    )
+                )
+                bar_fig.update_layout(
+                    title=(
+                        "P&L contribution by holding (CAD, net of fees) — "
+                        "realized + unrealized + dividends"
+                    ),
+                    yaxis_title="CAD",
+                    height=350,
+                )
+                st.plotly_chart(bar_fig, use_container_width=True)
+    except Exception as e:
+        st.warning(f"Performance vs benchmark error: {e}")
+
+with tabs[3]:
     st.header("Risk & Attribution")
     try:
         items_df = pd.read_sql(
@@ -864,7 +1253,7 @@ with tabs[2]:
     except Exception as e:
         st.warning(f"Attribution error: {e}")
 
-with tabs[3]:
+with tabs[4]:
     st.header("Allocation Over Time")
     try:
         items_df = pd.read_sql(
@@ -887,7 +1276,7 @@ with tabs[3]:
     except Exception as e:
         st.warning(f"Allocation error: {e}")
 
-with tabs[4]:
+with tabs[5]:
     st.header(f"Conviction Scores - {selected_date_str}")
     try:
         day_df = pd.read_sql(
@@ -918,7 +1307,7 @@ with tabs[4]:
     except Exception as e:
         st.warning(f"Conviction data error: {e}")
 
-with tabs[5]:
+with tabs[6]:
     st.header("Top Buys — Multi-Factor Screen")
     try:
         runs_df = pd.read_sql(
@@ -1065,7 +1454,7 @@ with tabs[5]:
             "the `top_buys_runs` / `top_buys_picks` tables."
         )
 
-with tabs[6]:
+with tabs[7]:
     st.header("Stock Status — Market Leaders")
     try:
         runs_df = pd.read_sql(
@@ -1223,7 +1612,7 @@ with tabs[6]:
             "create the `stock_status_runs` / `stock_status_rows` tables."
         )
 
-with tabs[7]:
+with tabs[8]:
     st.header("Ticker Deep Dive")
     try:
         day_df = pd.read_sql(
@@ -1293,7 +1682,7 @@ with tabs[7]:
     except Exception as e:
         st.warning(f"Deep dive error: {e}")
 
-with tabs[8]:
+with tabs[9]:
     st.header("Transactions")
     try:
         tx_accounts = pd.read_sql(
@@ -1366,7 +1755,7 @@ with tabs[8]:
             "create the `ledger_transactions` table."
         )
 
-with tabs[9]:
+with tabs[10]:
     st.header("Tax Lots")
     try:
         lot_accounts = pd.read_sql(
@@ -1445,7 +1834,7 @@ with tabs[9]:
             "create the `ledger_lots` table."
         )
 
-with tabs[10]:
+with tabs[11]:
     st.header("Track Record — Prediction Progress")
     st.caption(
         "Two states are kept separate: **in progress** predictions have not "

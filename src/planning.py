@@ -691,9 +691,22 @@ def build_context(
 ) -> PlanContext:
     """Build portfolio context (net worth, cash, holdings, sector exposure)."""
     if snap is None:
-        from src import portfolio
+        from src.database import Account, init_db
 
-        snap = portfolio.snapshot()
+        init_db()
+        if Account.select().count() == 0:
+            # Empty local portfolio: avoid a network snapshot just to learn
+            # that there is nothing to size against.
+            snap = {
+                "net_worth": 0.0,
+                "cash": 0.0,
+                "fx_usd_cad": 1.35,
+                "rows": [],
+            }
+        else:
+            from src import portfolio
+
+            snap = portfolio.snapshot()
     fx = _positive(snap.get("fx_usd_cad")) or 1.35
     net_worth = float(snap.get("net_worth") or 0.0)
     cash = float(snap.get("cash") or 0.0)
@@ -933,6 +946,10 @@ def plans_for_brief(run: Any, *, limit: int = 5) -> list[TradePlan]:
         ctx = build_context()
     except Exception as exc:
         log.warning("Portfolio context unavailable for trade plans: %s", exc)
+        return []
+    if not ctx.holdings and ctx.net_worth_cad <= 0 and ctx.cash_cad <= 0:
+        # No portfolio of record (e.g. a fresh CI runner): skip plans rather
+        # than fetching a network price/history for every ticker.
         return []
 
     plans: list[TradePlan] = []

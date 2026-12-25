@@ -16,7 +16,7 @@ from rich.prompt import Confirm
 from src import setup, portfolio, advisor, config, data_client, __version__
 from src import risk, indicators, optimizer, features, ml_model, anomaly, ticker_map
 from src import screener, brief, newsletter, market_leaders, track_record, predictions
-from src import supabase_maintenance, market_calendar
+from src import supabase_maintenance, market_calendar, planning
 from src.database import (
     get_watchlist,
     add_to_watchlist,
@@ -599,6 +599,181 @@ def analyze():
         for s in sigs:
             sig_table.add_row(s["name"], s["value"], s["signal"])
         console.print(sig_table)
+
+
+def _plan_action_style(action: str) -> str:
+    return {
+        planning.BUY: "bold green",
+        planning.ADD: "green",
+        planning.TRIM: "bold red",
+        planning.AVOID: "bold red",
+        planning.WATCH: "yellow",
+        planning.HOLD: "cyan",
+    }.get(action, "white")
+
+
+def _plan_currency(plan: planning.TradePlan) -> str:
+    return plan.currency or "USD"
+
+
+def _render_plan_table(plans: list[planning.TradePlan]) -> None:
+    table = Table(title="Trade Plans", border_style="bright_blue")
+    table.add_column("Ticker", style="bold cyan")
+    table.add_column("Action")
+    table.add_column("Price", justify="right")
+    table.add_column("Entry zone", justify="right")
+    table.add_column("Stop", justify="right")
+    table.add_column("Targets", justify="right")
+    table.add_column("Shares", justify="right")
+    table.add_column("Size (CAD)", justify="right")
+    table.add_column("Risk (CAD)", justify="right")
+    table.add_column("R:R", justify="right")
+    for p in plans:
+        cur = _plan_currency(p)
+        style = _plan_action_style(p.action)
+        table.add_row(
+            p.ticker,
+            f"[{style}]{p.action}[/{style}]",
+            f"{p.price:,.2f} {cur}",
+            f"{p.entry_low:,.2f}-{p.entry_high:,.2f}",
+            f"{p.stop:,.2f}",
+            f"{p.target_1:,.2f} / {p.target_2:,.2f}",
+            f"{p.suggested_shares}",
+            f"${p.suggested_value_cad:,.0f}",
+            f"${p.risk_cad:,.0f}",
+            f"{p.rr:.2f}:1",
+        )
+    console.print(table)
+
+
+def _render_plan_detail(plan: planning.TradePlan) -> None:
+    cur = _plan_currency(plan)
+    style = _plan_action_style(plan.action)
+    lines = [
+        f"[{style}]{plan.action}[/{style}] [bold cyan]{plan.ticker}[/bold cyan] "
+        f"@ {plan.price:,.2f} {cur}  (position {plan.current_weight_pct:.1f}% of net worth)",
+        "",
+        f"[bold]Entry zone:[/bold] {plan.entry_low:,.2f} - {plan.entry_high:,.2f} {cur}",
+        f"[bold]Stop:[/bold] {plan.stop:,.2f} {cur} ({plan.stop_basis})",
+        f"[bold]Targets:[/bold] {plan.target_1:,.2f} / {plan.target_2:,.2f} {cur} "
+        f"({plan.target_basis})",
+        f"[bold]Risk/share:[/bold] {plan.risk_per_share:,.2f} {cur}  "
+        f"[bold]R:R:[/bold] {plan.rr:.2f}:1  "
+        f"[bold]Accepted:[/bold] {'yes' if plan.accepted else 'no'}",
+        "",
+        f"[bold]Suggested trade:[/bold] {plan.suggested_shares} shares "
+        f"(${plan.suggested_value_cad:,.2f} CAD; risk ${plan.risk_cad:,.2f} CAD, "
+        f"budget ${plan.risk_budget_cad:,.2f} CAD)",
+        f"[bold]Sector:[/bold] {plan.sector or 'unknown'}"
+        + (f" ({plan.sector_exposure_pct:.1f}% exposure)" if plan.sector else ""),
+    ]
+    if plan.conviction is not None:
+        lines.append(f"[bold]Conviction:[/bold] {plan.conviction:+.1f}")
+    if plan.earnings_date:
+        lines.append(
+            f"[bold]Earnings:[/bold] {plan.earnings_date}"
+            + (
+                f" (in {plan.earnings_in_days}d)"
+                if plan.earnings_in_days is not None
+                else ""
+            )
+        )
+    lines.extend(
+        [
+            "",
+            f"[bold]Invalidation:[/bold] {plan.invalidation}",
+            f"[bold]Tax note:[/bold] {plan.tax_note}",
+        ]
+    )
+    if plan.data_warning:
+        lines.append(f"[yellow]Data warning:[/yellow] {plan.data_warning}")
+    for warning in plan.warnings:
+        lines.append(f"[yellow]! {warning}[/yellow]")
+    for note in plan.notes:
+        lines.append(f"[dim]· {note}[/dim]")
+    console.print(Panel("\n".join(lines), title=f"Trade plan — {plan.ticker}", border_style="bright_blue"))
+
+
+@app.command()
+def plan(
+    ticker: Optional[str] = typer.Argument(
+        None, help="Ticker to plan (e.g., NVDA or VFV.TO)."
+    ),
+    portfolio_flag: bool = typer.Option(
+        False, "--portfolio", help="Plan every current holding."
+    ),
+    watchlist_flag: bool = typer.Option(
+        False, "--watchlist", help="Plan every watchlist ticker."
+    ),
+    as_json: bool = typer.Option(
+        False, "--json", help="Emit machine-readable JSON."
+    ),
+):
+    """Build an actionable trade plan: entry, stop, targets, size, R:R, risk."""
+    if ticker:
+        tickers = [ticker.strip().upper()]
+    elif portfolio_flag:
+        tickers = []
+    elif watchlist_flag:
+        tickers = []
+    else:
+        console.print(
+            "[red]Provide a TICKER, or use --portfolio / --watchlist.[/red]"
+        )
+        raise typer.Exit(code=1)
+
+    try:
+        ctx = planning.build_context()
+    except Exception as exc:
+        console.print(f"[yellow]Portfolio context unavailable: {exc}[/yellow]")
+        ctx = planning.PlanContext(risk=config.load_risk_settings())
+
+    plans: list[planning.TradePlan] = []
+    if ticker:
+        try:
+            plans = [planning.plan_ticker(tickers[0], context=ctx)]
+        except ValueError as exc:
+            console.print(f"[red]{exc}[/red]")
+            raise typer.Exit(code=1)
+    elif portfolio_flag:
+        tickers = list(ctx.holdings.keys())
+        if not tickers:
+            console.print("[yellow]No holdings to plan.[/yellow]")
+            return
+        plans = planning.plan_tickers(tickers, context=ctx)
+    else:
+        from src.database import get_watchlist
+
+        tickers = get_watchlist()
+        if not tickers:
+            console.print(
+                "[yellow]Watchlist is empty. Use 'watchlist add --ticker AAPL'.[/yellow]"
+            )
+            return
+        plans = planning.plan_tickers(tickers, context=ctx)
+
+    if not plans:
+        console.print("[red]Could not build a plan (missing price or history data).[/red]")
+        raise typer.Exit(code=1)
+
+    if as_json:
+        console.print_json(json.dumps([p.to_dict() for p in plans]))
+        return
+
+    if len(plans) == 1 and ticker:
+        _render_plan_detail(plans[0])
+        return
+
+    _render_plan_table(plans)
+    for p in plans:
+        for warning in p.warnings:
+            console.print(f"[yellow]{p.ticker}: {warning}[/yellow]")
+        for note in p.notes:
+            console.print(f"[dim]{p.ticker}: {note}[/dim]")
+    console.print(
+        "[dim]Plans are deterministic rules using ATR/EMA/support levels and "
+        "your risk limits, not financial advice.[/dim]"
+    )
 
 
 @app.command("optimize-portfolio")
@@ -2468,6 +2643,19 @@ def brief_cmd(
             f"ML {ml}/{n} · analyst {ana}/{n} · anomalies "
             f"{sum(s.anomaly_flag for s in run.scores)}[/dim]"
         )
+
+    # Compact trade-plan block: entry / stop / target / size for the most
+    # actionable names. Best-effort; a missing price never blocks the brief.
+    try:
+        plans = planning.plans_for_brief(run, limit=5)
+    except Exception as exc:  # noqa: BLE001
+        console.print(f"[dim]Trade plans unavailable: {exc}[/dim]")
+        plans = []
+    if plans:
+        _render_plan_table(plans)
+        for p in plans:
+            for warning in p.warnings:
+                console.print(f"[yellow]{p.ticker}: {warning}[/yellow]")
 
     # Persist
     if persist:

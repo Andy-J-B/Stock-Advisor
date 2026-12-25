@@ -223,7 +223,9 @@ When adding a command:
 - Bad run cleanup: `python main.py purge-date YYYY-MM-DD [--dry-run] [--yes]`
   deletes date-keyed Supabase rows in one Postgres transaction
   (`src/supabase_maintenance.py`); current-state mirrors are untouched.
-- Cron is `53 21 * * 1-5` (21:53 UTC) in `.github/workflows/nightly-brief.yml`.
+- Cron is `53 19 * * 1-5` (19:53 UTC) in `.github/workflows/nightly-brief.yml` —
+  intentionally early to absorb GitHub Actions cron delays so runs land after
+  US/TSX close.
 - Supabase history tables are keyed by `run_date`; do not purge by `created_at`
   (prediction sync for a prior trading day may run after midnight UTC).
 

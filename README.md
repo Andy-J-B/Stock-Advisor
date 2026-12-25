@@ -421,8 +421,9 @@ warning is shown whenever `tier="research"` rows are visible.
 ### Automated nightly runs
 
 `.github/workflows/nightly-brief.yml` runs `brief --persist --notify --evaluate`
-on a cron (weekdays 21:53 UTC = 14:53 PDT / 13:53 PST, after US/TSX close) and
-posts a failure alert to your webhook. A fast `guard` job checks the NYSE and
+on a cron (weekdays 19:53 UTC — intentionally early to absorb GitHub Actions
+scheduling delays so runs land after US/TSX close) and posts a failure alert
+to your webhook. A fast `guard` job checks the NYSE and
 TSX calendars (`src/market_calendar.py`, via `exchange_calendars`) and skips
 every nightly job on weekends and exchange holidays (Christmas, Good Friday,
 Thanksgiving, Canada Day, Boxing Day, etc.) so a stale-price brief is never

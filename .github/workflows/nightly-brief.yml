@@ -2,7 +2,7 @@ name: Nightly Brief
 
 on:
   schedule:
-    - cron: "53 21 * * 1-5" # 21:53 UTC = 14:53 PDT / 13:53 PST — after US/TSX close, weekdays only
+    - cron: "53 19 * * 1-5" # 19:53 UTC — intentionally early to absorb GitHub Actions cron delays so runs land after US/TSX close
   repository_dispatch:
     types: [nightly-brief]
   workflow_dispatch: # manual trigger for testing

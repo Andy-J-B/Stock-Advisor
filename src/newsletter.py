@@ -26,7 +26,7 @@ from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from email.utils import formataddr, formatdate
 
-from src import brief, data_client, portfolio, screener, market_leaders, track_record, investment_plan
+from src import brief, data_client, portfolio, screener, market_leaders, track_record, investment_plan, planning
 from src import news as news_utils
 
 DEFAULT_RECIPIENT = "080.abae@gmail.com"
@@ -398,6 +398,77 @@ def _investment_plan_section(plan_markdown: str) -> str:
     )
 
 
+def _trade_plan_section(plans: list) -> str:
+    """Render deterministic entry/stop/target/size plans compactly."""
+    usable = [p for p in (plans or []) if getattr(p, "ticker", None)]
+    if not usable:
+        return ""
+    rows = [
+        '<tr><td class="sec" style="padding:24px 34px 26px;'
+        'border-top:1px solid #EEF0F3;">'
+        '<div class="sec-t" style="font-size:11px;font-weight:700;'
+        'letter-spacing:1.5px;text-transform:uppercase;color:#0052FF;">'
+        "Action Plan — Entry, Stop &amp; Position Size</div>"
+        '<div class="ds" style="font-size:12px;line-height:18px;margin-top:6px;'
+        'color:#5B616E;">Rule-based levels from ATR/EMA/support and your risk '
+        "limits. Suggested sizes are capped by risk budget, max weight, sector "
+        "limit and cash reserve.</div>"
+        '<table role="presentation" cellspacing="0" cellpadding="0" border="0" '
+        'width="100%" class="tbl" style="margin-top:12px;">',
+        _thead(
+            ["Ticker", "Action", "Entry zone", "Stop", "Targets", "Shares", "Size (CAD)", "R:R"],
+            right={2, 3, 4, 5, 6, 7},
+        ),
+    ]
+    for p in usable[:5]:
+        cur = p.currency or ""
+        action_cls = (
+            "pos" if p.action in (planning.BUY, planning.ADD)
+            else "neg" if p.action in (planning.TRIM, planning.AVOID)
+            else "muted"
+        )
+        shares_label = (
+            f"{p.suggested_shares}"
+            if p.suggested_shares
+            else "—"
+        )
+        rows.append(
+            _trow(
+                [
+                    f"{_ticker_cell(p.ticker)} "
+                    f'<span class="dm" style="color:#9AA0A6;font-size:11px;">'
+                    f"{html_escape.escape(cur)}</span>",
+                    f'<span class="pill {action_cls}">'
+                    f"{html_escape.escape(p.action)}</span>",
+                    f"{p.entry_low:,.2f}–{p.entry_high:,.2f}",
+                    f"{p.stop:,.2f}",
+                    f"{p.target_1:,.2f} / {p.target_2:,.2f}",
+                    shares_label,
+                    _money(p.suggested_value_cad) if p.suggested_shares else "—",
+                    f"{p.rr:.2f}:1",
+                ],
+                right={2, 3, 4, 5, 6, 7},
+            )
+        )
+    rows.append("</table>")
+    flagged = []
+    for p in usable[:5]:
+        for w in p.warnings:
+            flagged.append(f"<b>{html_escape.escape(p.ticker)}</b>: {html_escape.escape(w)}")
+    if flagged:
+        rows.append(
+            '<div class="ds" style="font-size:12px;line-height:18px;margin-top:10px;'
+            'color:#B26A00;">' + "<br>".join(dict.fromkeys(flagged)) + "</div>"
+        )
+    rows.append(
+        '<div class="ds" style="font-size:11px;line-height:17px;margin-top:12px;'
+        'color:#9AA0A6;">Invalidation is a close below the stop; these plans are '
+        "deterministic rules, not personalised financial advice.</div>"
+        "</td></tr>"
+    )
+    return "".join(rows)
+
+
 def render_email(
     run: brief.BriefRun,
     snap: dict,
@@ -407,6 +478,7 @@ def render_email(
     stock_status: dict | None = None,
     track_record_summary: dict | None = None,
     investment_plan_markdown: str | None = None,
+    trade_plans: list | None = None,
 ) -> str:
     """Build the full HTML newsletter body (table layout, email-client safe)."""
     mkt = run.market or {}
@@ -605,6 +677,10 @@ def render_email(
     # ---- AI / rules-based investment plan ----
     if investment_plan_markdown:
         h.append(_investment_plan_section(investment_plan_markdown))
+
+    # ---- Deterministic trade plans (entry/stop/target/size) ----
+    if trade_plans:
+        h.append(_trade_plan_section(trade_plans))
 
     # ---- Top stocks to consider ----
     if buckets["buys"]:
@@ -1220,6 +1296,12 @@ def run_newsletter(send: bool = True, preview: bool = False, include_plan: bool 
     except Exception as exc:
         print(f"[yellow]Track record unavailable: {exc}[/yellow]")
 
+    trade_plans = []
+    try:
+        trade_plans = planning.plans_for_brief(run, limit=5)
+    except Exception as exc:  # a plan failure must never block the email
+        print(f"[yellow]Trade plans unavailable: {exc}[/yellow]")
+
     body = render_email(
         run,
         snap,
@@ -1229,6 +1311,7 @@ def run_newsletter(send: bool = True, preview: bool = False, include_plan: bool 
         stock_status=stock_status,
         track_record_summary=track_summary,
         investment_plan_markdown=plan_markdown,
+        trade_plans=trade_plans,
     )
 
     if not send or not is_smtp_configured():

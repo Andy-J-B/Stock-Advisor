@@ -494,6 +494,54 @@ def test_send_email_not_configured(monkeypatch):
     assert newsletter.send_email("<html></html>") is False
 
 
+def _fake_plan(ticker: str = "MSFT"):
+    import pandas as pd
+
+    from src import planning
+
+    dates = pd.date_range("2026-01-02", periods=30, freq="B")
+    history = pd.DataFrame(
+        {
+            "Open": [400.0] * 30,
+            "High": [402.0] * 30,
+            "Low": [398.0] * 30,
+            "Close": [400.0] * 30,
+            "Volume": [1_000_000] * 30,
+        },
+        index=dates,
+    )
+    return planning.build_trade_plan(
+        ticker,
+        price=400.0,
+        history=history,
+        currency="USD",
+        fx_to_cad=1.35,
+        net_worth_cad=50_000.0,
+        cash_cad=10_000.0,
+        conviction=40.0,
+        risk={"risk_per_trade_pct": 1.0, "max_position_pct": 10.0, "min_cash_pct": 5.0},
+        today=date(2026, 9, 14),
+    )
+
+
+def test_render_email_includes_trade_plan_section():
+    html = newsletter.render_email(
+        _fake_run(),
+        _fake_snapshot(),
+        _fake_funds(),
+        trade_plans=[_fake_plan("MSFT")],
+    )
+    assert "Action Plan — Entry, Stop" in html
+    assert "MSFT" in html
+    assert "R:R" in html
+    assert "Entry zone" in html
+
+
+def test_render_email_omits_trade_plan_section_when_empty():
+    html = newsletter.render_email(_fake_run(), _fake_snapshot(), _fake_funds())
+    assert "Action Plan — Entry, Stop" not in html
+
+
 def test_run_newsletter_preview(monkeypatch, tmp_path):
     monkeypatch.setattr(newsletter.brief, "run_brief", lambda fetch_market=False: _fake_run())
     monkeypatch.setattr(newsletter.brief, "fetch_remote_portfolio_snapshot", lambda: None)
@@ -513,6 +561,9 @@ def test_run_newsletter_preview(monkeypatch, tmp_path):
     monkeypatch.setattr(
         newsletter.investment_plan, "_gemini_or_none", lambda prompt: None
     )
+    monkeypatch.setattr(
+        newsletter.planning, "plans_for_brief", lambda run, limit=5: [_fake_plan("MSFT")]
+    )
     monkeypatch.chdir(tmp_path)
 
     ok = newsletter.run_newsletter(send=False)
@@ -522,4 +573,5 @@ def test_run_newsletter_preview(monkeypatch, tmp_path):
     text = previews[0].read_text()
     assert "Executive Summary" in text
     assert "Investment Plan — AI Allocation" in text
+    assert "Action Plan — Entry, Stop" in text
     assert "Market Read" in text

@@ -126,9 +126,10 @@ def test_pnl_components_date_filter():
     assert pnl["reconciles"] is True
 
 
-def test_load_external_flows_signs_and_currency():
+def test_load_external_flows_signs_currency_and_excludes_opening():
     ledger = Ledger()
     cad = ledger.ensure_account("CAD", "CAD")
+    # Opening cash is a migrated ledger baseline, not an external contribution.
     ledger.record_opening(cad, 500, trade_date=date(2026, 1, 2))
     ledger.record_deposit(cad, 250, "CAD", trade_date=date(2026, 1, 3))
     ledger.record_withdrawal(cad, 100, "CAD", trade_date=date(2026, 1, 4))
@@ -138,10 +139,18 @@ def test_load_external_flows_signs_and_currency():
 
     flows = report.load_external_flows(fx_lookup=lambda d: 1.4)
     by_type = [(f["type"], round(f["amount_cad"], 2)) for f in flows]
-    assert ("opening", 500.0) in by_type
+    assert ("opening", 500.0) not in by_type
     assert ("deposit", 250.0) in by_type
     assert ("withdrawal", -100.0) in by_type
     assert ("deposit", 140.0) in by_type
+    # Callers that supply already-loaded flows also drop opening baselines.
+    normalized = report._normalize_flows(
+        [
+            {"date": date(2026, 1, 2), "amount_cad": 500.0, "type": "opening"},
+            {"date": date(2026, 1, 3), "amount_cad": 250.0, "type": "deposit"},
+        ]
+    )
+    assert [row["type"] for row in normalized] == ["deposit"]
 
 
 def _seed_snapshot(when: str, net_worth: float, cash: float = 0.0) -> None:
@@ -214,6 +223,56 @@ def test_performance_report_deposit_does_not_inflate_twr_and_fx_adjusts_benchmar
         expected_bench * 100
     )
     assert [row["month"] for row in result["monthly_returns"]] == ["2026-01"]
+
+
+def test_migration_opening_baseline_does_not_distort_twr_or_xirr():
+    ledger = Ledger()
+    cad = ledger.ensure_account("CAD", "CAD")
+    usd = ledger.ensure_account("USD", "USD")
+    # Legacy migration seeds opening cash on a date well after snapshot history
+    # began.  It must not be treated as a new external contribution.
+    ledger.record_opening(cad, 23_835.44, trade_date=date(2026, 11, 26))
+    ledger.record_opening(usd, 85.62, trade_date=date(2026, 11, 26))
+
+    _seed_snapshot("2026-11-24", 64_275.13)
+    _seed_snapshot("2026-11-26", 64_351.56)
+    _seed_snapshot("2026-11-27", 65_000.00)
+    _seed_snapshot("2026-12-24", 65_835.88)
+
+    def price_loader(ticker, start, end):
+        assert ticker == "XIU.TO"
+        return [
+            (date(2026, 11, 24), 53.0),
+            (date(2026, 12, 24), 54.0),
+        ]
+
+    result = report.build_performance_report(
+        since=date(2026, 11, 24),
+        until=date(2026, 12, 24),
+        benchmark="XIU.TO",
+        components={
+            "realized_pnl_cad": 0.0,
+            "unrealized_pnl_cad": 0.0,
+            "dividends_cad": 0.0,
+            "fees_cad": 0.0,
+            "total_pnl_cad": 0.0,
+        },
+        snap={"rows": [], "net_worth": 65_835.88, "cash": 0.0, "fx_usd_cad": 1.4},
+        exposure_weights={"CAD": 1.0},
+        price_loader=price_loader,
+        fx_loader=lambda s, e: [],
+        today=date(2026, 12, 24),
+    )
+
+    assert result["cash_flows"] == []
+    expected_twr = 65_835.88 / 64_275.13 - 1.0
+    assert result["twr"] == pytest.approx(expected_twr)
+    assert result["max_drawdown"] == 0.0
+    nov26 = next(row for row in result["equity_curve"] if row["date"] == "2026-11-26")
+    assert nov26["twr_return_pct"] == pytest.approx((64_351.56 / 64_275.13 - 1.0) * 100)
+    assert result["xirr"] == pytest.approx(
+        (65_835.88 / 64_275.13) ** (365.0 / 30.0) - 1.0
+    )
 
 
 def test_performance_report_since_uses_initial_value_as_xirr_outflow():

@@ -816,7 +816,7 @@ with tabs[2]:
                     text(
                         "SELECT trade_date, account, type, cash_delta "
                         "FROM ledger_transactions "
-                        "WHERE type IN ('deposit', 'withdrawal', 'opening') "
+                        "WHERE type IN ('deposit', 'withdrawal') "
                         "ORDER BY trade_date, ledger_id"
                     ),
                     engine,
@@ -839,15 +839,7 @@ with tabs[2]:
             drawdowns = perf.drawdown_series([v for _, v in twr_points])
             max_dd = min(drawdowns) if drawdowns else 0.0
 
-            xirr_flows = [
-                (when, -amount)
-                for when, amount in flows
-                if when <= end_date
-            ]
-            if not xirr_flows and start_value > 0:
-                xirr_flows.append((start_date, -start_value))
-            if end_value > 0:
-                xirr_flows.append((end_date, end_value))
+            xirr_flows = perf.xirr_flows_from_valuation(curve, flows)
             xirr_val = perf.xirr(xirr_flows)
 
             latest = snap_df.iloc[-1]

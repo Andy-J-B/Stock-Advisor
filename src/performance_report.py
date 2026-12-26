@@ -165,10 +165,13 @@ def load_external_flows(
     *,
     fx_lookup: Callable[[Any], float] | None = None,
 ) -> list[dict[str, Any]]:
-    """Investor cash flows (deposits/withdrawals/opening) converted to CAD.
+    """Investor cash flows (deposits/withdrawals) converted to CAD.
 
     ``amount_cad`` is positive for money contributed to the portfolio and
-    negative for money withdrawn.
+    negative for money withdrawn.  ``opening`` transactions are ledger
+    baselines (migration/current-balance seeds), not external contributions:
+    the opening cash does not represent migrated holdings, and snapshot
+    valuations already include it.
     """
     from src.database import Account, Transaction, init_db
     from src.money import from_cents
@@ -179,7 +182,7 @@ def load_external_flows(
     query = (
         Transaction.select(Transaction, Account)
         .join(Account)
-        .where(Transaction.type.in_(["deposit", "withdrawal", "opening"]))
+        .where(Transaction.type.in_(["deposit", "withdrawal"]))
     )
     if start:
         query = query.where(Transaction.trade_date >= start.isoformat())
@@ -215,6 +218,8 @@ def _normalize_flows(
         else:
             when, amount = item
             kind, account = "flow", None
+        if str(kind or "").lower() == "opening":
+            continue
         if not amount:
             continue
         out.append(
@@ -873,7 +878,9 @@ def build_performance_report(
 
     # --- XIRR (investor perspective) ---
     xirr_flows: list[tuple[date, float]] = []
-    if requested_start is not None and curve_effective:
+    if len(curve_effective) >= 2:
+        xirr_flows = perf.xirr_flows_from_valuation(curve_effective, flow_tuples)
+    elif requested_start is not None and curve_effective:
         first_value = curve_effective[0][1]
         if first_value > 0:
             xirr_flows.append((effective_start, -first_value))

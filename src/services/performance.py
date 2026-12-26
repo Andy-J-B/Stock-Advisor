@@ -169,6 +169,36 @@ def xnpv(rate: float, cash_flows: Iterable[tuple[Any, Any]]) -> float:
     return total
 
 
+def xirr_flows_from_valuation(
+    equity_curve: Iterable[tuple[Any, Any]],
+    external_flows: Iterable[tuple[Any, Any]] | Mapping[Any, Any] | None = None,
+) -> list[tuple[date, float]]:
+    """Investor-perspective XIRR flows anchored on dated portfolio valuations.
+
+    The first valuation is the initial capital outflow, deposits/withdrawals
+    strictly after it become investor flows (TWR sign convention: positive
+    contribution -> negative XIRR flow), and the last valuation is the terminal
+    inflow.  Anchoring on valuations avoids double-counting flows that happened
+    before the window started and keeps XIRR well-defined when ledger history
+    begins mid-history (for example after a legacy migration).
+    """
+    points = _clean_series(equity_curve)
+    if len(points) < 2:
+        return []
+    start_date, start_value = points[0]
+    end_date, end_value = points[-1]
+    flows = _flows_by_date(external_flows)
+    out: list[tuple[date, float]] = []
+    if start_value > 0:
+        out.append((start_date, -float(start_value)))
+    for when, amount in flows:
+        if start_date < when <= end_date:
+            out.append((when, -float(amount)))
+    if end_value > 0:
+        out.append((end_date, float(end_value)))
+    return out
+
+
 def _xnpv_and_derivative(
     rate: float, flows: Sequence[tuple[date, float]]
 ) -> tuple[float, float]:

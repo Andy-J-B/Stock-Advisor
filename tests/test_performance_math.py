@@ -46,6 +46,32 @@ def test_xirr_negative_return_and_invalid_inputs():
     assert perf.xirr([]) is None
 
 
+def test_xirr_flows_from_valuation_anchor_on_start_and_end_values():
+    curve = [
+        (date(2026, 1, 1), 1000.0),
+        (date(2026, 1, 2), 1500.0),
+        (date(2026, 1, 3), 1500.0),
+    ]
+    flows = [
+        (date(2025, 12, 31), 999.0),  # before the window: already in start value
+        (date(2026, 1, 1), 50.0),  # on start date: already in start value
+        (date(2026, 1, 2), 500.0),  # contribution -> negative XIRR flow
+        (date(2026, 1, 3), -100.0),  # withdrawal -> positive XIRR flow
+        (date(2026, 1, 4), 300.0),  # after the window: ignored
+    ]
+    out = perf.xirr_flows_from_valuation(curve, flows)
+    assert out == [
+        (date(2026, 1, 1), -1000.0),
+        (date(2026, 1, 2), -500.0),
+        (date(2026, 1, 3), 100.0),
+        (date(2026, 1, 3), 1500.0),
+    ]
+    assert perf.xirr_flows_from_valuation([(date(2026, 1, 1), 1000.0)], flows) == []
+    rate = perf.xirr(out)
+    assert rate is not None
+    assert abs(perf.xnpv(rate, out)) < 1e-6
+
+
 def test_true_twr_ignores_deposit_size():
     # Start with 100, gain 10%, deposit 900 at end of day 2, then gain 10%.
     # Naive net worth return would be huge; true TWR should be 1.1 * 1.1 - 1.

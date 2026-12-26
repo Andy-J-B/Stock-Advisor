@@ -839,7 +839,21 @@ with tabs[2]:
             drawdowns = perf.drawdown_series([v for _, v in twr_points])
             max_dd = min(drawdowns) if drawdowns else 0.0
 
-            xirr_flows = perf.xirr_flows_from_valuation(curve, flows)
+            # Newer performance module exposes this helper.  Keep an inline
+            # fallback because long-lived Streamlit processes can cache an
+            # older imported module across script reloads.
+            xirr_helper = getattr(perf, "xirr_flows_from_valuation", None)
+            if xirr_helper is not None:
+                xirr_flows = xirr_helper(curve, flows)
+            else:
+                xirr_flows = []
+                if start_value > 0:
+                    xirr_flows.append((start_date, -float(start_value)))
+                for when, amount in flows:
+                    if start_date < when <= end_date and amount:
+                        xirr_flows.append((when, -float(amount)))
+                if end_value > 0:
+                    xirr_flows.append((end_date, float(end_value)))
             xirr_val = perf.xirr(xirr_flows)
 
             latest = snap_df.iloc[-1]

@@ -387,10 +387,10 @@ def get_account_holdings(account: str) -> dict:
     }
 
 
-def log_net_worth():
+def log_net_worth(snap: dict | None = None):
     """Write an aggregate + per-account + per-position daily snapshot."""
     init_db()
-    snap = snapshot()
+    snap = snap if snap is not None else snapshot()
     today = date.today().isoformat()
     ledger = _ledger()
     fx = snap["fx_usd_cad"]
@@ -465,6 +465,24 @@ def log_net_worth():
             pos_snap.unrealized_pnl_cents = to_cents(value_cad - cost_cad)
             pos_snap.weight_e6 = int(round(value_cad / total_value * 1_000_000))
             pos_snap.save()
+
+
+def log_daily_snapshot() -> dict | None:
+    """Log today's snapshot when the local ledger has anything to track.
+
+    Called automatically from the nightly brief (and newsletter) so the
+    ``portfolio_snapshot`` history used by TWR/XIRR grows every trading day.
+    Returns ``None`` without writing when the local database is empty (e.g. a
+    fresh CI runner), avoiding meaningless $0 snapshots.
+    """
+    init_db()
+    if not Account.select().count():
+        return None
+    snap = snapshot()
+    if not snap["rows"] and float(snap.get("net_worth") or 0.0) <= 0:
+        return None
+    log_net_worth(snap)
+    return snap
 
 
 def get_history() -> dict:

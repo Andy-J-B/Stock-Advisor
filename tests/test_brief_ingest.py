@@ -2,11 +2,28 @@
 
 from datetime import date, datetime
 
+import pytest
 from typer.testing import CliRunner
 
 from main import app, console
 from src.brief import BriefRun, TickerScore
+from src.database import ALL_MODELS, db, init_db
 from src.predictions import ImportResult
+
+
+@pytest.fixture(autouse=True)
+def memory_db(monkeypatch):
+    if not db.is_closed():
+        db.close()
+    original = db.database
+    db.init(":memory:")
+    db.connect()
+    init_db(skip_migration=True)
+    monkeypatch.setattr(console, "_width", 200)
+    yield
+    db.drop_tables(list(reversed(ALL_MODELS)), safe=True)
+    db.close()
+    db.init(original)
 
 
 def _run_with_one_score() -> BriefRun:
@@ -89,3 +106,33 @@ def test_successful_ingest_evaluates_the_imported_window(monkeypatch):
     assert calls[1]["signals"] is signals
     assert calls[1]["since"] == date(2026, 1, 2)
     assert calls[1].get("until") is None
+
+
+def test_brief_logs_daily_snapshot_automatically(monkeypatch):
+    seen = []
+    monkeypatch.setattr(
+        "main.portfolio.log_daily_snapshot",
+        lambda: seen.append(True) or {"net_worth": 1234.5},
+    )
+    monkeypatch.setattr("src.brief.run_brief", lambda **_: _run_with_one_score())
+
+    result = CliRunner().invoke(app, ["brief"])
+
+    assert result.exit_code == 0
+    assert seen == [True]
+    assert "Daily snapshot logged" in result.output
+    assert "1,234.50" in result.output
+
+
+def test_brief_snapshot_failure_does_not_block(monkeypatch):
+    def explode():
+        raise RuntimeError("prices unavailable")
+
+    monkeypatch.setattr("main.portfolio.log_daily_snapshot", explode)
+    monkeypatch.setattr("src.brief.run_brief", lambda **_: _run_with_one_score())
+
+    result = CliRunner().invoke(app, ["brief"])
+
+    assert result.exit_code == 0
+    assert "Daily snapshot not logged: prices unavailable" in result.output
+    assert "AAPL" in result.output

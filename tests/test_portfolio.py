@@ -439,5 +439,33 @@ def test_log_net_worth_writes_account_rows():
     assert PortfolioSnapshot.select().where(PortfolioSnapshot.account.is_null(False)).count() == 1
 
 
+def test_log_daily_snapshot_skips_without_accounts():
+    assert portfolio.log_daily_snapshot() is None
+    assert PortfolioSnapshot.select().count() == 0
+
+
+def test_log_daily_snapshot_skips_zero_value_account():
+    Ledger().ensure_account("CAD", "CAD")
+    assert portfolio.log_daily_snapshot() is None
+    assert PortfolioSnapshot.select().count() == 0
+
+
+def test_log_daily_snapshot_logs_once_per_day():
+    portfolio.add_position("CAD", "VFV.TO", 10, 50.0)
+
+    def _seq_batch(tickers):
+        return {t: (60.0, 59.0) for t in tickers}
+
+    with patch("src.data_client.get_current_prices_batch", side_effect=_seq_batch):
+        first = portfolio.log_daily_snapshot()
+        second = portfolio.log_daily_snapshot()
+    assert first is not None
+    assert first["net_worth"] > 0
+    assert second is not None
+    assert PortfolioSnapshot.select().where(
+        PortfolioSnapshot.account.is_null(True)
+    ).count() == 1
+
+
 def test_get_history_empty():
     assert portfolio.get_history() == {}

@@ -1335,6 +1335,10 @@ def run_newsletter(send: bool = True, preview: bool = False, include_plan: bool 
     """Orchestrate building + sending the daily newsletter."""
     run = brief.run_brief(fetch_market=True)
     snap = portfolio_snapshot()
+    try:
+        portfolio.log_daily_snapshot()
+    except Exception as exc:  # snapshot logging must never block the email
+        print(f"[yellow]Daily portfolio snapshot not logged: {exc}[/yellow]")
     tickers = [r["ticker"] for r in snap["rows"]]
     tickers += [s.ticker for s in run.scores]
     tickers = list(dict.fromkeys(tickers))

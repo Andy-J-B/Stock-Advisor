@@ -543,6 +543,12 @@ def test_render_email_omits_trade_plan_section_when_empty():
 
 
 def test_run_newsletter_preview(monkeypatch, tmp_path):
+    snapshot_calls = []
+    monkeypatch.setattr(
+        newsletter.portfolio,
+        "log_daily_snapshot",
+        lambda: snapshot_calls.append(True),
+    )
     monkeypatch.setattr(newsletter.brief, "run_brief", lambda fetch_market=False: _fake_run())
     monkeypatch.setattr(newsletter.brief, "fetch_remote_portfolio_snapshot", lambda: None)
     monkeypatch.setattr(
@@ -568,6 +574,7 @@ def test_run_newsletter_preview(monkeypatch, tmp_path):
 
     ok = newsletter.run_newsletter(send=False)
     assert ok is False  # preview-only path
+    assert snapshot_calls == [True]
     previews = list(tmp_path.glob("data/newsletter_*.html"))
     assert len(previews) == 1
     text = previews[0].read_text()

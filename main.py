@@ -2511,6 +2511,19 @@ def brief_cmd(
     with console.status("[bold cyan]Running nightly brief...[/bold cyan]"):
         run = brief.run_brief(tickers=tickers_list, workers=workers, fetch_market=True)
 
+    # Log today's local snapshot automatically so performance history (TWR /
+    # XIRR curves) grows from the daily brief alone.  Skipped on empty CI
+    # databases; failures never block the brief.
+    try:
+        logged = portfolio.log_daily_snapshot()
+        if logged:
+            console.print(
+                f"[dim]Daily snapshot logged: CAD ${logged['net_worth']:,.2f} "
+                f"({date.today().isoformat()}).[/dim]"
+            )
+    except Exception as exc:  # noqa: BLE001
+        console.print(f"[dim]Daily snapshot not logged: {exc}[/dim]")
+
     if not run.scores:
         console.print("[yellow]No tickers to score.[/yellow]")
         return

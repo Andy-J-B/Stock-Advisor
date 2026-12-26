@@ -911,11 +911,18 @@ def plan_tickers(
     return plans
 
 
-def plans_for_brief(run: Any, *, limit: int = 5) -> list[TradePlan]:
+def plans_for_brief(
+    run: Any,
+    *,
+    limit: int = 5,
+    context: PlanContext | None = None,
+) -> list[TradePlan]:
     """Pick the most actionable scores from a BriefRun and build compact plans.
 
     Selection: holdings that are overexposed or have negative conviction, then
-    the highest-conviction names.  Every network/ledger failure is isolated so
+    the highest-conviction names.  Pass *context* when the portfolio snapshot
+    came from somewhere other than the local ledger (e.g. the CI persist path
+    rebuilding it from Supabase).  Every network/ledger failure is isolated so
     the brief still renders when plans are unavailable.
     """
     scores = list(getattr(run, "scores", []) or [])
@@ -929,9 +936,38 @@ def plans_for_brief(run: Any, *, limit: int = 5) -> list[TradePlan]:
         if symbol and symbol in by_ticker and symbol not in selected:
             selected.append(symbol)
 
-    held = [s for s in scores if getattr(s, "portfolio_weight", 0)]
+    try:
+        ctx = context or build_context()
+    except Exception as exc:
+        log.warning("Portfolio context unavailable for trade plans: %s", exc)
+        return []
+    if not ctx.holdings and ctx.net_worth_cad <= 0 and ctx.cash_cad <= 0:
+        # No portfolio of record (e.g. a fresh CI runner): skip plans rather
+        # than fetching a network price/history for every ticker.
+        return []
+
+    max_position_pct = float(
+        (ctx.risk or {}).get(
+            "max_position_pct", DEFAULT_RISK_SETTINGS["max_position_pct"]
+        )
+    )
+
+    def _is_held(score: Any) -> bool:
+        symbol = str(score.ticker).upper()
+        return bool(getattr(score, "portfolio_weight", 0) or symbol in ctx.holdings)
+
+    def _is_overexposed(score: Any) -> bool:
+        if getattr(score, "overexposed", False):
+            return True
+        holding = ctx.holdings.get(str(score.ticker).upper())
+        if not holding or ctx.net_worth_cad <= 0:
+            return False
+        weight_pct = float(holding.get("value_cad") or 0.0) / ctx.net_worth_cad * 100
+        return weight_pct > max_position_pct + 1e-9
+
+    held = [s for s in scores if _is_held(s)]
     for s in held:
-        if getattr(s, "overexposed", False) or s.composite <= -25:
+        if _is_overexposed(s) or s.composite <= -25:
             _add(s.ticker)
     for s in scores:
         if s.composite >= 25 or not held:
@@ -941,16 +977,6 @@ def plans_for_brief(run: Any, *, limit: int = 5) -> list[TradePlan]:
         if len(selected) >= limit:
             break
     selected = selected[: max(1, int(limit))]
-
-    try:
-        ctx = build_context()
-    except Exception as exc:
-        log.warning("Portfolio context unavailable for trade plans: %s", exc)
-        return []
-    if not ctx.holdings and ctx.net_worth_cad <= 0 and ctx.cash_cad <= 0:
-        # No portfolio of record (e.g. a fresh CI runner): skip plans rather
-        # than fetching a network price/history for every ticker.
-        return []
 
     plans: list[TradePlan] = []
     for symbol in selected:

@@ -490,6 +490,240 @@ def test_persist_portfolio_snapshot_payloads():
     assert any("snapshot_id=eq.7&ticker=not.in.(MU.NE,MSFT.NE)" in url for _, url, _ in deletes)
 
 
+def test_persist_trade_plans_upserts_and_prunes():
+    from datetime import date, datetime
+
+    client = _CapClient()
+    run = brief.BriefRun(
+        run_date=date(2026, 9, 22),
+        generated_at=datetime(2026, 9, 22, 21, 0),
+        weights_used={},
+    )
+    plans = [
+        {
+            "ticker": "nvda",
+            "action": "Buy",
+            "price": "100.50",
+            "currency": "USD",
+            "entry_low": 98.0,
+            "entry_high": 100.0,
+            "stop": 95.0,
+            "target_1": 110.0,
+            "target_2": 115.0,
+            "rr": 2.0,
+            "suggested_shares": 12,
+            "suggested_value_cad": 1688.4,
+            "risk_cad": 84.0,
+            "risk_budget_cad": 1000.0,
+            "warnings": ["Earnings in 3d"],
+            "notes": ["Size capped by max position."],
+        },
+        {"ticker": "MSFT", "action": "Trim", "suggested_shares": 5},
+    ]
+    brief._persist_trade_plans(
+        client, "https://db.example/rest/v1", {"apikey": "k"}, run, 9, plans
+    )
+    posts = [c for c in client.calls if c[0] == "post"]
+    deletes = [c for c in client.calls if c[0] == "delete"]
+
+    assert len(posts) == 1
+    assert posts[0][1].endswith("/trade_plans?on_conflict=run_id,ticker")
+    payloads = posts[0][2]
+    assert [p["ticker"] for p in payloads] == ["NVDA", "MSFT"]
+    assert [p["rank"] for p in payloads] == [1, 2]
+    assert payloads[0]["run_id"] == 9
+    assert payloads[0]["run_date"] == "2026-09-22"
+    assert payloads[0]["price"] == 100.5
+    assert payloads[0]["suggested_shares"] == 12
+    assert payloads[0]["suggested_value_cad"] == 1688.4
+    assert payloads[0]["warnings"] == ["Earnings in 3d"]
+    assert payloads[0]["notes"] == ["Size capped by max position."]
+    assert payloads[1]["suggested_value_cad"] == 0.0
+    assert any(
+        "trade_plans?run_id=eq.9&ticker=not.in.(NVDA,MSFT)" in url
+        for _, url, _ in deletes
+    )
+
+
+def test_persist_trade_plans_clears_when_empty():
+    from datetime import date, datetime
+
+    client = _CapClient()
+    run = brief.BriefRun(
+        run_date=date(2026, 9, 22),
+        generated_at=datetime(2026, 9, 22, 21, 0),
+        weights_used={},
+    )
+    brief._persist_trade_plans(
+        client, "https://db.example/rest/v1", {"apikey": "k"}, run, 9, []
+    )
+    assert not [c for c in client.calls if c[0] == "post"]
+    deletes = [c for c in client.calls if c[0] == "delete"]
+    assert len(deletes) == 1
+    assert deletes[0][1].endswith("/trade_plans?run_id=eq.9")
+
+
+def test_persist_to_supabase_isolates_trade_plan_failure(monkeypatch, memory_db):
+    from datetime import date, datetime
+
+    run = brief.BriefRun(
+        run_date=date(2026, 9, 22),
+        generated_at=datetime(2026, 9, 22, 21, 0),
+        weights_used={},
+    )
+    monkeypatch.setenv("DATABASE_URL", "postgresql://example/db")
+    monkeypatch.setattr(
+        brief,
+        "_supabase_rest_config",
+        lambda: ("https://db.example/rest/v1", "k"),
+    )
+    monkeypatch.setattr(brief, "_load_portfolio_snapshot", lambda *a: _fake_snap())
+    monkeypatch.setattr(brief, "_persist_portfolio_snapshot", lambda *a, **k: None)
+    monkeypatch.setattr(
+        brief, "persist_price_bars_to_supabase", lambda *a, **k: 0
+    )
+    monkeypatch.setattr(
+        brief,
+        "_persist_trade_plans",
+        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("missing table")),
+    )
+
+    class Client:
+        def __init__(self, *a, **k):
+            self.calls = []
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def post(self, url, json=None, headers=None):
+            self.calls.append(("post", url, json))
+            if url.endswith("/brief_runs?on_conflict=run_date"):
+                return _CapResp([{"id": 42}])
+            return _CapResp([])
+
+        def get(self, url, headers=None):
+            return _CapResp([])
+
+        def delete(self, url, headers=None):
+            self.calls.append(("delete", url, None))
+            return _CapResp([])
+
+    import sys
+    import types
+
+    fake_httpx = types.ModuleType("httpx")
+    fake_httpx.Client = lambda *a, **k: Client()
+    monkeypatch.setitem(sys.modules, "httpx", fake_httpx)
+
+    assert brief.persist_to_supabase(run, plans=[{"ticker": "NVDA"}]) is True
+
+
+def test_build_plans_for_snapshot_uses_snapshot_context(monkeypatch):
+    from src import planning
+
+    snap = {
+        "net_worth": 100_000.0,
+        "cash": 50_000.0,
+        "fx_usd_cad": 1.35,
+        "rows": [],
+    }
+    ctx = planning.PlanContext(net_worth_cad=100_000.0, cash_cad=50_000.0)
+    seen = {}
+
+    def fake_build_context(given, **kwargs):
+        seen["snap"] = given
+        return ctx
+
+    def fake_plans(run, *, limit=5, context=None):
+        seen["run"] = run
+        seen["limit"] = limit
+        seen["context"] = context
+        return ["plan-1"]
+
+    monkeypatch.setattr(planning, "build_context", fake_build_context)
+    monkeypatch.setattr(planning, "plans_for_brief", fake_plans)
+
+    from datetime import date, datetime
+
+    run = brief.BriefRun(
+        run_date=date(2026, 9, 22),
+        generated_at=datetime(2026, 9, 22, 21, 0),
+        weights_used={},
+    )
+    plans = brief._build_plans_for_snapshot(run, snap)
+    assert plans == ["plan-1"]
+    assert seen["snap"] is snap
+    assert seen["run"] is run
+    assert seen["limit"] == 5
+    assert seen["context"] is ctx
+
+
+def test_persist_to_supabase_writes_trade_plans(monkeypatch, memory_db):
+    from datetime import date, datetime
+
+    run = brief.BriefRun(
+        run_date=date(2026, 9, 22),
+        generated_at=datetime(2026, 9, 22, 21, 0),
+        weights_used={},
+    )
+    monkeypatch.setenv("DATABASE_URL", "postgresql://example/db")
+    monkeypatch.setattr(
+        brief,
+        "_supabase_rest_config",
+        lambda: ("https://db.example/rest/v1", "k"),
+    )
+    monkeypatch.setattr(brief, "_load_portfolio_snapshot", lambda *a: _fake_snap())
+    monkeypatch.setattr(brief, "_persist_portfolio_snapshot", lambda *a, **k: None)
+    monkeypatch.setattr(
+        brief, "persist_price_bars_to_supabase", lambda *a, **k: 0
+    )
+
+    class Client:
+        def __init__(self, *a, **k):
+            self.calls = []
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def post(self, url, json=None, headers=None):
+            self.calls.append(("post", url, json))
+            if url.endswith("/brief_runs?on_conflict=run_date"):
+                return _CapResp([{"id": 42}])
+            return _CapResp([])
+
+        def get(self, url, headers=None):
+            return _CapResp([])
+
+        def delete(self, url, headers=None):
+            self.calls.append(("delete", url, None))
+            return _CapResp([])
+
+    client = Client()
+    import sys
+    import types
+
+    fake_httpx = types.ModuleType("httpx")
+    fake_httpx.Client = lambda *a, **k: client
+    monkeypatch.setitem(sys.modules, "httpx", fake_httpx)
+
+    plans = [{"ticker": "NVDA", "action": "Buy", "suggested_shares": 3}]
+    assert brief.persist_to_supabase(run, plans=plans) is True
+    posts = [c for c in client.calls if c[0] == "post"]
+    plan_posts = [c for c in posts if "trade_plans?on_conflict=run_id,ticker" in c[1]]
+    assert len(plan_posts) == 1
+    payload = plan_posts[0][2][0]
+    assert payload["run_id"] == 42
+    assert payload["ticker"] == "NVDA"
+    assert payload["rank"] == 1
+    assert any("trade_plans?run_id=eq.42" in c[1] for c in client.calls if c[0] == "delete")
+
+
 def test_upsert_holdings_prunes_sold(monkeypatch, memory_db):
     from src.ledger import Ledger
 

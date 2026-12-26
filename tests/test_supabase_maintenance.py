@@ -51,10 +51,12 @@ def test_purge_plan_orders_children_before_parents():
     assert tables.index("portfolio_snapshots") < tables.index("brief_runs")
     assert tables.index("ticker_scores") < tables.index("brief_runs")
     assert tables.index("recommendations") < tables.index("brief_runs")
+    assert tables.index("trade_plans") < tables.index("brief_runs")
     assert tables.index("top_buys_picks") < tables.index("top_buys_runs")
     assert tables.index("stock_status_rows") < tables.index("stock_status_runs")
     for table in (
         "brief_runs",
+        "trade_plans",
         "market_overview",
         "signal_outcomes",
         "predictions",

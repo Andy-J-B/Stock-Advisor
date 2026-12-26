@@ -721,6 +721,7 @@ _SUPABASE_TABLE_WATCHLIST = "watchlist"
 _SUPABASE_TABLE_MARKET = "market_overview"
 _SUPABASE_TABLE_PORTFOLIO = "portfolio_snapshots"
 _SUPABASE_TABLE_PORTFOLIO_ITEMS = "portfolio_snapshot_items"
+_SUPABASE_TABLE_TRADE_PLANS = "trade_plans"
 _SUPABASE_TABLE_HOLDINGS = "portfolio_holdings"
 _SUPABASE_TABLE_ACCOUNTS = "portfolio_accounts"
 _SUPABASE_TABLE_TXN = "ledger_transactions"
@@ -870,8 +871,12 @@ def sync_watchlist_to_supabase(tickers: list[str] | None = None) -> bool:
         return False
 
 
-def persist_to_supabase(run: BriefRun) -> bool:
+def persist_to_supabase(run: BriefRun, plans: list | None = None) -> bool:
     """Write a BriefRun to Supabase Postgres via REST API.
+
+    *plans* are the TradePlan objects (or dicts) to persist for the dashboard's
+    Trade Plans tab.  When omitted they are rebuilt from the persisted snapshot
+    context, which also covers CI runs with an empty local ledger.
 
     Returns True on success. Falls back gracefully if DATABASE_URL is missing.
     """
@@ -1024,6 +1029,7 @@ def persist_to_supabase(run: BriefRun) -> bool:
             # the real allocation and break the newsletter/email (see 2026-09-25
             # zero snapshot). Seed once from your machine after adding holdings:
             #   python main.py brief --persist
+            snap_for_plans = None
             try:
                 snap = _load_portfolio_snapshot(client, rest_url, headers)
                 if snap is None:
@@ -1036,8 +1042,25 @@ def persist_to_supabase(run: BriefRun) -> bool:
                     )
                 else:
                     _persist_portfolio_snapshot(client, rest_url, headers, run_id, run, snap)
+                    snap_for_plans = snap
             except Exception as exc:
                 log.warning("Could not persist portfolio snapshot: %s", exc)
+
+            # Persist the day's compact trade plans (entry/stop/targets/size)
+            # so the dashboard can show P0.2 by run_date.  Best-effort: a plan
+            # or table failure must never fail the brief persist itself.
+            if snap_for_plans is not None:
+                try:
+                    plan_list = (
+                        list(plans)
+                        if plans is not None
+                        else _build_plans_for_snapshot(run, snap_for_plans)
+                    )
+                    _persist_trade_plans(
+                        client, rest_url, headers, run, run_id, plan_list
+                    )
+                except Exception as exc:
+                    log.warning("Could not persist trade plans: %s", exc)
 
             # Mirror daily price bars so outcome evaluation and the dashboard
             # share one stored history (previously price_bars_daily was never
@@ -1065,6 +1088,132 @@ def _persist_portfolio_snapshot(client, rest_url, headers, run_id, run, snap: di
     _upsert_portfolio_snapshot_row(client, rest_url, headers, run_id, run, snap)
     _upsert_portfolio_holdings(client, rest_url, headers, snap)
     _upsert_ledger(client, rest_url, headers, snap)
+
+
+def _build_plans_for_snapshot(run: BriefRun, snap: dict) -> list:
+    """Build the day's brief trade plans against a persisted snapshot context."""
+    try:
+        from src import planning
+
+        ctx = planning.build_context(snap)
+        return planning.plans_for_brief(run, limit=5, context=ctx)
+    except Exception as exc:
+        log.warning("Could not build trade plans for persist: %s", exc)
+        return []
+
+
+def _trade_plan_payload(plan, run: BriefRun, run_id: int, rank: int) -> dict:
+    """Serialize one TradePlan (or mapping) for the Supabase trade_plans row."""
+    data = plan.to_dict() if hasattr(plan, "to_dict") else dict(plan)
+
+    def _num(key: str):
+        value = data.get(key)
+        if value is None or value == "":
+            return None
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            return None
+
+    def _int(key: str):
+        value = data.get(key)
+        if value is None or value == "":
+            return None
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return None
+
+    def _json_list(key: str) -> list:
+        value = data.get(key)
+        if value is None:
+            return []
+        if isinstance(value, list):
+            return [str(v) for v in value]
+        if isinstance(value, str):
+            return [value] if value.strip() else []
+        return [str(value)]
+
+    return {
+        "run_id": run_id,
+        "run_date": run.run_date.isoformat(),
+        "rank": rank,
+        "ticker": str(data.get("ticker") or "").upper(),
+        "action": data.get("action"),
+        "price": _num("price"),
+        "currency": data.get("currency"),
+        "entry_low": _num("entry_low"),
+        "entry_high": _num("entry_high"),
+        "stop": _num("stop"),
+        "stop_basis": data.get("stop_basis"),
+        "target_1": _num("target_1"),
+        "target_2": _num("target_2"),
+        "target_basis": data.get("target_basis"),
+        "risk_per_share": _num("risk_per_share"),
+        "rr": _num("rr"),
+        "suggested_shares": _int("suggested_shares") or 0,
+        "suggested_value_cad": _num("suggested_value_cad") or 0.0,
+        "risk_cad": _num("risk_cad") or 0.0,
+        "risk_budget_cad": _num("risk_budget_cad") or 0.0,
+        "current_shares": _num("current_shares") or 0.0,
+        "current_value_cad": _num("current_value_cad") or 0.0,
+        "current_weight_pct": _num("current_weight_pct") or 0.0,
+        "sector": data.get("sector") or None,
+        "sector_exposure_pct": _num("sector_exposure_pct") or 0.0,
+        "conviction": _num("conviction"),
+        "earnings_date": data.get("earnings_date") or None,
+        "earnings_in_days": _int("earnings_in_days"),
+        "reason": data.get("reason") or None,
+        "invalidation": data.get("invalidation") or None,
+        "tax_note": data.get("tax_note") or None,
+        "warnings": _json_list("warnings"),
+        "notes": _json_list("notes"),
+        "accepted": bool(data.get("accepted", True)),
+        "data_warning": data.get("data_warning") or None,
+        "generated_at": run.generated_at.isoformat(),
+    }
+
+
+def _persist_trade_plans(
+    client,
+    rest_url: str,
+    headers: dict,
+    run: BriefRun,
+    run_id: int,
+    plans: list,
+) -> None:
+    """Upsert the day's trade plans and prune tickers no longer planned."""
+    payloads = []
+    for rank, plan in enumerate(plans or [], 1):
+        payload = _trade_plan_payload(plan, run, run_id, rank)
+        if payload["ticker"]:
+            payloads.append(payload)
+    if not payloads:
+        # A same-day rerun that yields no plans must not leave yesterday's
+        # stale plan set behind for this run.
+        resp = client.delete(
+            f"{rest_url}/{_SUPABASE_TABLE_TRADE_PLANS}?run_id=eq.{run_id}",
+            headers=headers,
+        )
+        resp.raise_for_status()
+        log.info("No trade plans to persist for %s.", run.run_date)
+        return
+    upsert_headers = {**headers, "Prefer": "resolution=merge-duplicates"}
+    for i in range(0, len(payloads), 50):
+        batch = payloads[i : i + 50]
+        resp = client.post(
+            f"{rest_url}/{_SUPABASE_TABLE_TRADE_PLANS}?on_conflict=run_id,ticker",
+            json=batch,
+            headers=upsert_headers,
+        )
+        resp.raise_for_status()
+    kept = ",".join(p["ticker"] for p in payloads)
+    resp = client.delete(
+        f"{rest_url}/{_SUPABASE_TABLE_TRADE_PLANS}"
+        f"?run_id=eq.{run_id}&ticker=not.in.({kept})",
+        headers=headers,
+    )
+    resp.raise_for_status()
 
 
 def _load_portfolio_snapshot(client, rest_url, headers) -> dict | None:

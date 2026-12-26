@@ -397,6 +397,7 @@ warning is shown whenever `tier="research"` rows are visible.
    - `signal_outcomes` — one row per (signal date, ticker, horizon, predictor, benchmark): forward return, benchmark return, excess return, MAE, hit/miss, predictor/tier/probability/direction and component scores; rows are `pending` until the exit bar exists, with a `bars_elapsed` progress counter
    - `predictions` — durable source of truth for imported quant-alg predictions (run date, ticker, horizon, predictor, direction, `probability_up`, tier, model id, snapshot id); written by `sync-predictions` so pending horizons can mature in later ephemeral workflow runs
    - `recommendations` — one row per (run, ticker) with the action and score; the track record fills `outcome_1d/7d/30d` on these rows
+   - `trade_plans` — the day's compact action plans (entry zone, stop, targets, suggested shares/size, risk, R:R, warnings/notes) keyed by `(run_id, ticker)` so the dashboard can show them by date
    - `watchlist` — the current watchlist, synced after any change and after a `--persist`
    - Portfolio (normalized, mirroring the local SQLite DB):
      - `portfolio_snapshots` — one aggregate row per `run_date` (all metrics in CAD); re-running the same day overwrites it in place instead of adding a second entry
@@ -440,8 +441,8 @@ provides the same dispatch for running it on GitLab schedules instead.) Add the
 API keys + `DATABASE_URL`/`DATABASE_REST_URL`/`SUPABASE_PUBLISHABLE_KEY`/
 `NOTIFY_WEBHOOK_URL` as repo Actions secrets (or GitLab project CI/CD variables).
 Run `sql/supabase_brief.sql` once before the first nightly run so the enrichment
-jobs can persist to the `top_buys_*`, `stock_status_*`, `price_bars_daily` and
-`signal_outcomes` tables, and `predictions` for imported quant-alg rows.
+jobs can persist to the `top_buys_*`, `stock_status_*`, `price_bars_daily`,
+`signal_outcomes`, `trade_plans` and `predictions` tables.
 
 ### Purging a bad run date
 
@@ -456,7 +457,7 @@ python main.py purge-date 2026-12-25 --yes       # non-interactive / CI
 ```
 
 It uses `DATABASE_URL` (or `SUPABASE_DB_URL`) and deletes `brief_runs`,
-`ticker_scores`, `recommendations`, `market_overview`, `portfolio_snapshots`
+`ticker_scores`, `recommendations`, `trade_plans`, `market_overview`, `portfolio_snapshots`
 (and items), `top_buys_runs` (and picks), `stock_status_runs` (and rows),
 `signal_outcomes`, `predictions`, `price_bars_daily` and
 `position_performance_daily` rows scoped to that date. Current-state mirrors
@@ -550,6 +551,7 @@ GitHub Actions nightly-brief workflow (see below):
 - Color-coded conviction table with per-component breakdown, anomaly flags, price, daily % change, Δ vs the previous run (color-coded), signal agreement, and action hint
 - Score distribution histogram and a Biggest Movers panel for the selected day
 - Per-ticker history line chart (composite + all 4 components over time), plus a component breakdown area chart
+- **Trade Plans** tab: the selected day's persisted P0.2 action plans — summary metrics (plans, buy/add, trim/avoid, suggested size), ranked table (action, entry zone, stop, targets, suggested shares/size, risk, R:R, warnings) and expandable plan details (basis, conviction, earnings, thesis, invalidation, tax note and data warnings). Shows a hint to rerun `sql/supabase_brief.sql` if the table is missing.
 - **Top Buys** tab: the selected day's multi-factor screen — summary metrics, score bar chart, ranked table (pillar scores, upside, coverage, risk penalty), expandable score drivers/risk flags, and the AI investment case. Falls back to the latest saved screen when the selected date has none.
 - **Stock Status** tab: the selected day's market-leaders snapshot — summary metrics (names, average distance from ATH/upside, Strong Buy count), group filter, distance-from-ATH bar chart, ranked table (market cap, P/E, 52-week range, ATH, consensus, upside), and expandable analyst breakdowns. Falls back to the latest saved snapshot when the selected date has none.
 - **Transactions** tab: mirrored ledger rows up to the selected day, filterable by account/ticker, with quantity, price, fee, cash delta, currency and FX rate.

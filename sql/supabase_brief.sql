@@ -678,3 +678,60 @@ create policy "allow update" on predictions
     for update using (true) with check (true);
 create policy "allow delete" on predictions
     for delete using (true);
+
+-- ---------------------------------------------------------------------------
+-- Trade plans by day (P0.2; written by `main.py brief --persist`)
+-- ---------------------------------------------------------------------------
+
+create table if not exists trade_plans (
+    id                   bigserial primary key,
+    run_id               bigint not null references brief_runs(id) on delete cascade,
+    run_date             date not null,
+    rank                 integer not null default 1,
+    ticker               text not null,
+    action               text,
+    price                numeric,
+    currency             text,
+    entry_low            numeric,
+    entry_high           numeric,
+    stop                 numeric,
+    stop_basis           text,
+    target_1             numeric,
+    target_2             numeric,
+    target_basis         text,
+    risk_per_share       numeric,
+    rr                   numeric,
+    suggested_shares     integer default 0,
+    suggested_value_cad  numeric default 0,
+    risk_cad             numeric default 0,
+    risk_budget_cad      numeric default 0,
+    current_shares       numeric default 0,
+    current_value_cad    numeric default 0,
+    current_weight_pct   numeric default 0,
+    sector               text,
+    sector_exposure_pct  numeric default 0,
+    conviction           numeric,
+    earnings_date        date,
+    earnings_in_days     integer,
+    reason               text,
+    invalidation         text,
+    tax_note             text,
+    warnings             jsonb not null default '[]'::jsonb,
+    notes                jsonb not null default '[]'::jsonb,
+    accepted             boolean not null default true,
+    data_warning         text,
+    generated_at         timestamptz not null default now(),
+    unique (run_id, ticker)
+);
+create index if not exists idx_trade_plans_run_date on trade_plans (run_date);
+create index if not exists idx_trade_plans_run_rank on trade_plans (run_id, rank);
+
+alter table trade_plans enable row level security;
+
+create policy "allow read" on trade_plans for select using (true);
+create policy "allow write" on trade_plans
+    for insert with check (true);
+create policy "allow update" on trade_plans
+    for update using (true) with check (true);
+create policy "allow delete" on trade_plans
+    for delete using (true);

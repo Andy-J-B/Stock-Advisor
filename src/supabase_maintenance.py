@@ -47,6 +47,7 @@ _PURGE_OPERATIONS: tuple[tuple[str, str], ...] = (
         "recommendations",
         "run_id IN (SELECT id FROM brief_runs WHERE run_date = %s)",
     ),
+    ("trade_plans", "run_date = %s"),
     ("brief_runs", "run_date = %s"),
     ("market_overview", "run_date = %s"),
     ("signal_outcomes", "run_date = %s"),

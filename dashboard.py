@@ -409,6 +409,7 @@ tabs = st.tabs(
         "Risk & Attribution",
         "Allocation",
         "Conviction",
+        "Trade Plans",
         "Top Buys",
         "Stock Status",
         "Ticker Deep Dive",
@@ -1308,6 +1309,180 @@ with tabs[5]:
         st.warning(f"Conviction data error: {e}")
 
 with tabs[6]:
+    st.header(f"Trade Plans — {selected_date_str}")
+    plans_df = pd.DataFrame()
+    plans_error = ""
+    try:
+        plans_df = pd.read_sql(
+            text(
+                "SELECT * FROM trade_plans WHERE run_date = :d "
+                "ORDER BY rank, ticker"
+            ),
+            engine,
+            params={"d": selected_date_str},
+        )
+    except Exception as e:
+        plans_error = str(e)
+
+    if plans_error:
+        st.info(
+            f"Trade-plan data unavailable: {plans_error}. Run "
+            "`sql/supabase_brief.sql` to create the `trade_plans` table."
+        )
+    elif plans_df.empty:
+        st.info(
+            f"No trade plans saved for {selected_date_str}. Plans are persisted "
+            "by `python main.py brief --persist` (and the nightly workflow)."
+        )
+    else:
+        def _as_list(value):
+            if isinstance(value, list):
+                return value
+            if isinstance(value, str):
+                if not value.strip():
+                    return []
+                try:
+                    parsed = json.loads(value)
+                except Exception:
+                    return [value]
+                if isinstance(parsed, list):
+                    return parsed
+                return [str(parsed)]
+            if value is None:
+                return []
+            try:
+                if pd.isna(value):
+                    return []
+            except (TypeError, ValueError):
+                pass
+            return [str(value)]
+
+        def _num(value):
+            try:
+                number = float(value)
+            except (TypeError, ValueError):
+                return None
+            if pd.isna(number):
+                return None
+            return number
+
+        def _fmt(value, digits=2):
+            number = _num(value)
+            if number is None:
+                return "—"
+            return f"{number:,.{digits}f}"
+
+        actions = plans_df["action"].fillna("").astype(str).str.lower()
+        buy_like = int(actions.isin(["buy", "add"]).sum())
+        trim_like = int(actions.isin(["trim", "avoid"]).sum())
+        sized = pd.to_numeric(
+            plans_df.get("suggested_value_cad", pd.Series(dtype=float)),
+            errors="coerce",
+        ).fillna(0).sum()
+        c1, c2, c3, c4 = st.columns(4)
+        c1.metric("Plans", len(plans_df))
+        c2.metric("Buy / Add", buy_like)
+        c3.metric("Trim / Avoid", trim_like)
+        c4.metric("Suggested Size", f"${sized:,.0f} CAD")
+        st.caption(
+            "Top action plans generated from the selected day's brief. "
+            "Deterministic levels and position sizing — not financial advice."
+        )
+
+        rows = []
+        for _, row in plans_df.iterrows():
+            warnings = _as_list(row.get("warnings"))
+            currency = str(row.get("currency") or "")
+            price = _fmt(row.get("price"))
+            rows.append(
+                {
+                    "Ticker": row.get("ticker"),
+                    "Action": row.get("action"),
+                    "Price": f"{price} {currency}".strip(),
+                    "Entry Zone": (
+                        f"{_fmt(row.get('entry_low'))} – {_fmt(row.get('entry_high'))}"
+                    ),
+                    "Stop": _fmt(row.get("stop")),
+                    "Targets": (
+                        f"{_fmt(row.get('target_1'))} / {_fmt(row.get('target_2'))}"
+                    ),
+                    "Shares": int(_num(row.get("suggested_shares")) or 0),
+                    "Size (CAD)": _num(row.get("suggested_value_cad")) or 0.0,
+                    "Risk (CAD)": _num(row.get("risk_cad")) or 0.0,
+                    "R:R": _fmt(row.get("rr")),
+                    "Accepted": "Yes" if bool(row.get("accepted")) else "No",
+                    "Warnings": "; ".join(str(w) for w in warnings),
+                }
+            )
+        st.dataframe(
+            pd.DataFrame(rows),
+            use_container_width=True,
+            hide_index=True,
+        )
+
+        st.subheader("Plan details")
+        for _, row in plans_df.iterrows():
+            warnings = _as_list(row.get("warnings"))
+            notes = _as_list(row.get("notes"))
+            currency = str(row.get("currency") or "")
+            with st.expander(
+                f"{row.get('ticker')} — {row.get('action') or '—'} · "
+                f"entry {_fmt(row.get('entry_low'))}–{_fmt(row.get('entry_high'))} · "
+                f"stop {_fmt(row.get('stop'))} · "
+                f"targets {_fmt(row.get('target_1'))} / {_fmt(row.get('target_2'))}",
+                expanded=False,
+            ):
+                st.markdown(
+                    f"**Entry zone:** {_fmt(row.get('entry_low'))} – "
+                    f"{_fmt(row.get('entry_high'))} {currency}  \n"
+                    f"**Stop:** {_fmt(row.get('stop'))} {currency} "
+                    f"({row.get('stop_basis') or 'n/a'})  \n"
+                    f"**Targets:** {_fmt(row.get('target_1'))} / "
+                    f"{_fmt(row.get('target_2'))} {currency} "
+                    f"({row.get('target_basis') or 'n/a'})  \n"
+                    f"**Risk/share:** {_fmt(row.get('risk_per_share'))} {currency} · "
+                    f"**R:R:** {_fmt(row.get('rr'))}:1 · "
+                    f"**Accepted:** {'yes' if bool(row.get('accepted')) else 'no'}"
+                )
+                st.markdown(
+                    f"**Suggested trade:** "
+                    f"{int(_num(row.get('suggested_shares')) or 0)} shares "
+                    f"(${_fmt(row.get('suggested_value_cad'))} CAD; "
+                    f"risk ${_fmt(row.get('risk_cad'))} CAD, "
+                    f"budget ${_fmt(row.get('risk_budget_cad'))} CAD)  \n"
+                    f"**Current position:** {_fmt(row.get('current_shares'))} shares / "
+                    f"${_fmt(row.get('current_value_cad'))} CAD "
+                    f"({_fmt(row.get('current_weight_pct'))}% of net worth)  \n"
+                    f"**Sector:** {row.get('sector') or 'unknown'}"
+                    + (
+                        f" ({_fmt(row.get('sector_exposure_pct'))}% exposure)"
+                        if _num(row.get("sector_exposure_pct")) is not None
+                        else ""
+                    )
+                )
+                conviction = _num(row.get("conviction"))
+                if conviction is not None:
+                    st.markdown(f"**Conviction:** {conviction:+.1f}")
+                if row.get("earnings_date"):
+                    earnings = str(row.get("earnings_date"))[:10]
+                    days = _num(row.get("earnings_in_days"))
+                    if days is not None:
+                        earnings += f" (in {int(days)}d)"
+                    st.markdown(f"**Earnings:** {earnings}")
+                if row.get("reason"):
+                    st.markdown(f"**Reason:** {row.get('reason')}")
+                if row.get("invalidation"):
+                    st.markdown(f"**Invalidation:** {row.get('invalidation')}")
+                if row.get("tax_note"):
+                    st.markdown(f"**Tax note:** {row.get('tax_note')}")
+                if row.get("data_warning"):
+                    st.warning(str(row.get("data_warning")))
+                for warning in warnings:
+                    st.warning(str(warning))
+                for note in notes:
+                    st.caption(f"· {note}")
+
+with tabs[7]:
     st.header("Top Buys — Multi-Factor Screen")
     try:
         runs_df = pd.read_sql(
@@ -1454,7 +1629,7 @@ with tabs[6]:
             "the `top_buys_runs` / `top_buys_picks` tables."
         )
 
-with tabs[7]:
+with tabs[8]:
     st.header("Stock Status — Market Leaders")
     try:
         runs_df = pd.read_sql(
@@ -1612,7 +1787,7 @@ with tabs[7]:
             "create the `stock_status_runs` / `stock_status_rows` tables."
         )
 
-with tabs[8]:
+with tabs[9]:
     st.header("Ticker Deep Dive")
     try:
         day_df = pd.read_sql(
@@ -1682,7 +1857,7 @@ with tabs[8]:
     except Exception as e:
         st.warning(f"Deep dive error: {e}")
 
-with tabs[9]:
+with tabs[10]:
     st.header("Transactions")
     try:
         tx_accounts = pd.read_sql(
@@ -1755,7 +1930,7 @@ with tabs[9]:
             "create the `ledger_transactions` table."
         )
 
-with tabs[10]:
+with tabs[11]:
     st.header("Tax Lots")
     try:
         lot_accounts = pd.read_sql(
@@ -1834,7 +2009,7 @@ with tabs[10]:
             "create the `ledger_lots` table."
         )
 
-with tabs[11]:
+with tabs[12]:
     st.header("Track Record — Prediction Progress")
     st.caption(
         "Two states are kept separate: **in progress** predictions have not "

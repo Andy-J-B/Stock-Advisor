@@ -2673,7 +2673,7 @@ def brief_cmd(
     # Persist
     if persist:
         with console.status("[bold green]Persisting to Supabase...[/bold green]"):
-            ok = brief.persist_to_supabase(run)
+            ok = brief.persist_to_supabase(run, plans=plans or None)
         if ok:
             console.print("[green]Brief persisted to Supabase.[/green]")
             brief.sync_watchlist_to_supabase()

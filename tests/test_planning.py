@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import date, timedelta
+from types import SimpleNamespace
 
 import pandas as pd
 import pytest
@@ -325,6 +326,55 @@ def test_plan_tickers_skips_failures(monkeypatch):
     monkeypatch.setattr(planning, "plan_ticker", fake_plan)
     plans = planning.plan_tickers(["GOOD", "BAD", "GOOD"], context=ctx)
     assert [p.ticker for p in plans] == ["GOOD"]
+
+
+def test_plans_for_brief_uses_explicit_context_for_ci_holdings(monkeypatch):
+    ctx = planning.PlanContext(
+        net_worth_cad=100_000.0,
+        cash_cad=50_000.0,
+        fx_usd_cad=1.35,
+        holdings={"AAA": {"shares": 10.0, "value_cad": 1_000.0, "cost_cad": 900.0}},
+        risk=_limits(),
+    )
+    run = SimpleNamespace(
+        scores=[
+            SimpleNamespace(
+                ticker="AAA",
+                composite=-40.0,
+                price=100.0,
+                recommendation="Reduce / consider trimming",
+                portfolio_weight=0.0,
+                overexposed=False,
+            ),
+            SimpleNamespace(
+                ticker="BBB",
+                composite=30.0,
+                price=50.0,
+                recommendation="Add / accumulate",
+                portfolio_weight=0.0,
+                overexposed=False,
+            ),
+        ]
+    )
+    monkeypatch.setattr(
+        planning,
+        "build_context",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("local context used")),
+    )
+    seen = []
+
+    def fake_plan_ticker(ticker, **kwargs):
+        seen.append((ticker, kwargs["context"]))
+        return SimpleNamespace(ticker=ticker)
+
+    monkeypatch.setattr(planning, "plan_ticker", fake_plan_ticker)
+
+    plans = planning.plans_for_brief(run, limit=5, context=ctx)
+
+    # The held name is picked first even though its portfolio_weight was not
+    # enriched on a fresh CI runner; the context carries the holdings.
+    assert [p.ticker for p in plans] == ["AAA", "BBB"]
+    assert all(context is ctx for _, context in seen)
 
 
 def test_get_next_earnings_date_reads_calendar_and_caches(monkeypatch):

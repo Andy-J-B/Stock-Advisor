@@ -1957,10 +1957,13 @@ def persist_price_bars(tickers: list[str], period: str = "1y") -> int:
         return 0
 
 
-# Benchmarks the track record needs in Supabase even when they are not part of
-# the user's holdings/watchlist.  Keeping their bars current means outcome
-# evaluation never has to hit a live provider.
-TRACK_RECORD_BENCHMARKS = ("SPY", "XIU.TO")
+# Benchmarks kept current even when they are not part of the user's
+# holdings/watchlist.  SPY is the track-record US benchmark; VFV.TO is the
+# default US benchmark for the performance report/dashboard (CAD-listed S&P
+# 500, chosen over SPY for Canadian investors); XIU.TO is the CA benchmark.
+# Keeping their bars stored means outcome evaluation and the dashboard never
+# have to hit a live provider.
+TRACK_RECORD_BENCHMARKS = ("SPY", "VFV.TO", "XIU.TO")
 
 
 def persist_price_bars_to_supabase(

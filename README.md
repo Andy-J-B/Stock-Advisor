@@ -42,6 +42,8 @@ Optional interactive menu:
 | `EMAIL_FROM_NAME`      | Sender display name (default `Stock Advisor`)                                             |
 | `EMAIL_TO`             | Recipient address(es), comma-separated (default `080.abae@gmail.com`)                     |
 | `STOCK_ADVISOR_DB`     | Override the SQLite path (default `data/portfolio.db`); handy for testing migrations      |
+| `STOCK_ADVISOR_US_BENCHMARK` | Default US benchmark symbol for `performance`/dashboard (default `VFV.TO`)            |
+| `STOCK_ADVISOR_CA_BENCHMARK` | Default Canadian benchmark symbol for `performance`/dashboard (default `XIU.TO`)     |
 | `STOCK_ADVISOR_NO_SYNC`| Set to any value to skip the Supabase auto-sync after local ledger writes                 |
 
 Without `GEMINI_API_KEY`, commands fall back to locally-computed analysis.
@@ -391,7 +393,7 @@ warning is shown whenever `tier="research"` rows are visible.
    - `brief_runs` — one row per `run_date` (weights used + ticker list)
    - `ticker_scores` — one row per (run, ticker) with composite + raw components + enrichment (`price`, `day_change_pct`, `top_headline`, `analyst_breakdown`, `signal_agreement`, `anomaly_detail`, `portfolio_weight`, `recommendation`)
    - `market_overview` — one row per `run_date` (indices + top news snapshot). Each news item is normalized to `{title, publisher, link, summary, published_at, image, category, tickers}` by `src/news.py`; items are deduped and capped at 2 per publisher so the list stays diverse
-   - `price_bars_daily` — daily OHLCV for the scored universe plus the track-record benchmarks (`SPY`, `XIU.TO`), so outcome evaluation and the dashboard share one stored history
+   - `price_bars_daily` — daily OHLCV for the scored universe plus the track-record/dashboard benchmarks (`SPY`, `VFV.TO`, `XIU.TO`), so outcome evaluation and the dashboard share one stored history
    - `signal_outcomes` — one row per (signal date, ticker, horizon, predictor, benchmark): forward return, benchmark return, excess return, MAE, hit/miss, predictor/tier/probability/direction and component scores; rows are `pending` until the exit bar exists, with a `bars_elapsed` progress counter
    - `predictions` — durable source of truth for imported quant-alg predictions (run date, ticker, horizon, predictor, direction, `probability_up`, tier, model id, snapshot id); written by `sync-predictions` so pending horizons can mature in later ephemeral workflow runs
    - `recommendations` — one row per (run, ticker) with the action and score; the track record fills `outcome_1d/7d/30d` on these rows

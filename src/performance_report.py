@@ -19,7 +19,7 @@ from src.services import performance as perf
 
 log = logging.getLogger(__name__)
 
-DEFAULT_US_BENCHMARK = "SPY"
+DEFAULT_US_BENCHMARK = "VFV.TO"
 DEFAULT_CA_BENCHMARK = "XIU.TO"
 VALID_BENCHMARK_ALIASES = ("", "auto", "blended", "default")
 

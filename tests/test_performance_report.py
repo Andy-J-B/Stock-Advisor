@@ -361,7 +361,14 @@ def test_attribution_with_explicit_benchmark_sector_mix():
     )
 
 
-def test_parse_period_and_choose_benchmarks():
+def test_parse_period_and_choose_benchmarks(monkeypatch):
+    monkeypatch.delenv("STOCK_ADVISOR_US_BENCHMARK", raising=False)
+    monkeypatch.delenv("STOCK_ADVISOR_CA_BENCHMARK", raising=False)
+    assert report.default_us_benchmark() == "VFV.TO"
+    assert report.default_ca_benchmark() == "XIU.TO"
+    monkeypatch.setenv("STOCK_ADVISOR_US_BENCHMARK", "spy")
+    assert report.default_us_benchmark() == "SPY"
+    monkeypatch.delenv("STOCK_ADVISOR_US_BENCHMARK", raising=False)
     today = date(2026, 6, 15)
     assert report.parse_period("30d", today) == date(2026, 5, 16)
     assert report.parse_period("6m", today) == date(2025, 12, 17)

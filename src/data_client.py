@@ -2,6 +2,7 @@ import os
 import time
 import logging
 from concurrent.futures import ThreadPoolExecutor
+from datetime import date, datetime, timezone
 
 import pandas as pd
 import yfinance as yf
@@ -29,6 +30,7 @@ TTL_INFO = 86400  # 24 h – ticker fundamentals
 TTL_METRICS = 86400  # 24 h – advanced metrics
 TTL_HISTORY = 3600  # 1 h – daily OHLCV bars
 TTL_EARNINGS = 6 * 3600  # 6 h – next earnings date
+TTL_CORPORATE = 6 * 3600  # 6 h – earnings / dividends / splits calendar
 
 
 # ---------------------------------------------------------------------------
@@ -259,6 +261,181 @@ def get_next_earnings_date(ticker: str) -> str | None:
     future = sorted(d for d in candidates if d >= today)
     result = future[0].isoformat() if future else None
     cache_set(cache_key, {"date": result})
+    return result
+
+
+def _event_date(value) -> date | None:
+    """Coerce a yfinance calendar/info value into a date (or None)."""
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        if value.tzinfo is not None:
+            return value.astimezone(timezone.utc).date()
+        return value.date()
+    if isinstance(value, date):
+        return value
+    if isinstance(value, (int, float)) and value > 0:
+        timestamp = float(value)
+        if timestamp > 1e11:  # milliseconds
+            timestamp /= 1000.0
+        try:
+            return datetime.fromtimestamp(timestamp, tz=timezone.utc).date()
+        except (OverflowError, OSError, ValueError):
+            return None
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        return date.fromisoformat(text[:10])
+    except ValueError:
+        return None
+
+
+def _event_dates(value) -> list[date]:
+    if value is None:
+        return []
+    if isinstance(value, (list, tuple, set)):
+        result: list[date] = []
+        for item in value:
+            coerced = _event_date(item)
+            if coerced is not None:
+                result.append(coerced)
+        return result
+    coerced = _event_date(value)
+    return [coerced] if coerced is not None else []
+
+
+def _first_future(dates, today) -> str | None:
+    future = sorted(d for d in dates if d >= today)
+    return future[0].isoformat() if future else None
+
+
+def extract_corporate_events(
+    calendar,
+    info: dict | None,
+    *,
+    splits=None,
+    today=None,
+) -> dict:
+    """Parse yfinance calendar/info/splits data into normalized event dates.
+
+    Pure helper used by :func:`get_corporate_events`; dates earlier than
+    ``today`` are discarded so callers only see upcoming events.
+    """
+    today = today or date.today()
+    info = info or {}
+    calendar_map: dict[str, object] = {}
+    fallback_calendar_dates: list[date] = []
+    if isinstance(calendar, dict):
+        for key, value in calendar.items():
+            calendar_map[str(key).strip().lower()] = value
+    elif calendar is not None and hasattr(calendar, "itertuples"):
+        # Older yfinance versions returned a one-table DataFrame.
+        for row in calendar.itertuples(index=False):
+            for item in row:
+                fallback_calendar_dates.extend(_event_dates(item))
+    else:
+        fallback_calendar_dates = _event_dates(calendar)
+
+    def cal(*keys):
+        values = []
+        for key in keys:
+            values.extend(_event_dates(calendar_map.get(key.strip().lower())))
+        return values
+
+    earnings = cal("earnings date", "earnings date start")
+    if not earnings:
+        earnings.extend(fallback_calendar_dates)
+    for key in ("earningsTimestampStart", "earningsTimestamp"):
+        earnings.extend(
+            d for d in _event_dates(info.get(key)) if d not in earnings
+        )
+
+    ex_dividend = cal("ex-dividend date", "ex dividend date")
+    ex_dividend.extend(
+        d for d in _event_dates(info.get("exDividendDate")) if d not in ex_dividend
+    )
+
+    dividend_pay = cal("dividend date", "dividend pay date", "pay date")
+    dividend_pay.extend(
+        d for d in _event_dates(info.get("dividendDate")) if d not in dividend_pay
+    )
+
+    split_dates = cal("split date", "stock split date")
+    for key in ("nextSplitDate", "splitDate"):
+        split_dates.extend(_event_dates(info.get(key)))
+    split_factor = None
+    if splits is not None and hasattr(splits, "items"):
+        try:
+            for raw_day, raw_ratio in splits.items():
+                day = _event_date(raw_day)
+                if day is None or day < today:
+                    continue
+                split_dates.append(day)
+                if split_factor is None:
+                    try:
+                        ratio = float(raw_ratio)
+                        if ratio > 0:
+                            split_factor = ratio
+                    except (TypeError, ValueError):
+                        pass
+        except Exception:
+            pass
+
+    return {
+        "earnings_date": _first_future(earnings, today),
+        "ex_dividend_date": _first_future(ex_dividend, today),
+        "dividend_pay_date": _first_future(dividend_pay, today),
+        "split_date": _first_future(split_dates, today),
+        "split_factor": split_factor,
+        "source": "yfinance",
+    }
+
+
+def get_corporate_events(ticker: str) -> dict:
+    """Return upcoming earnings, dividend, pay and split dates for *ticker*.
+
+    Best-effort and cached for 6 hours.  Any provider/parser failure yields
+    ``None`` fields rather than raising, so the calendar and brief never break
+    when Yahoo rate-limits or the ticker is unknown.
+    """
+    cache_key = f"corporate:{ticker}"
+    cached = cache_get(cache_key, TTL_CORPORATE)
+    if isinstance(cached, dict):
+        return cached
+
+    calendar = None
+    splits = None
+    try:
+        stock = yf.Ticker(ticker)
+        calendar = stock.calendar
+        try:
+            splits = stock.splits
+        except Exception:
+            splits = None
+    except Exception as exc:
+        log.debug("Corporate calendar failed for %s: %s", ticker, exc)
+
+    info: dict = {}
+    needs_info = True
+    if isinstance(calendar, dict):
+        lowered = {str(k).strip().lower() for k in calendar}
+        # Pay/split dates and fallbacks are usually on `.info`; fetch it when
+        # those are absent (get_ticker_info itself is cached for 24h).
+        needs_info = not {
+            "dividend date",
+            "ex-dividend date",
+        }.issubset(lowered) or calendar is None
+    if calendar is None or needs_info:
+        try:
+            info = get_ticker_info(ticker) or {}
+        except Exception as exc:
+            log.debug("Ticker info fallback failed for %s: %s", ticker, exc)
+            info = {}
+
+    result = extract_corporate_events(calendar, info, splits=splits)
+    result["ticker"] = str(ticker).upper()
+    cache_set(cache_key, result)
     return result
 
 

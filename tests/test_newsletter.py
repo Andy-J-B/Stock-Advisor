@@ -206,6 +206,34 @@ def test_classify_buckets():
     assert len(b["invested"]) == 1 and b["invested"][0]["ticker"] == "VCE.TO"
 
 
+def test_plan_brief_and_newsletter_surface_events(monkeypatch):
+    run = _fake_run()
+    run.events = [
+        {
+            "date": "2026-09-15",
+            "ticker": "MSFT",
+            "flag": "earnings in 2 days",
+            "detail": "Scheduled earnings release",
+        },
+        {
+            "date": "2026-09-17",
+            "ticker": None,
+            "flag": "FOMC in 3 days",
+            "detail": "FOMC rate decision",
+        },
+    ]
+    html = newsletter.render_email(run, _fake_snapshot(), _fake_funds())
+    assert "Upcoming Events" in html
+    assert "earnings in 2 days" in html
+    assert "FOMC in 3 days" in html
+    assert "MSFT" in html
+
+    empty = _fake_run()
+    assert "Upcoming Events" not in newsletter.render_email(
+        empty, _fake_snapshot(), _fake_funds()
+    )
+
+
 def test_render_email_contains_sections():
     html = newsletter.render_email(
         _fake_run(),

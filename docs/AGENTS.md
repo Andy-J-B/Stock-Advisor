@@ -72,6 +72,7 @@ Never edit committed runtime data under `data/`.
 | `src/investment_plan.py` | AI buy-plan prompt (portfolio + cash + headlines + ATH data) and rules-based fallback. |
 | `src/github_dispatch.py` | `repository_dispatch` helper used by the dashboard's nightly-brief button. |
 | `src/market_calendar.py` | NYSE/TSX trading-day guard used by CI and `--persist` commands. |
+| `src/event_calendar.py` | Earnings/dividend/split + curated FOMC/CPI/GDP/jobs event calendar and countdown flags. |
 | `src/supabase_maintenance.py` | Transactional date purge for bad Supabase runs (`main.py purge-date`). |
 | `src/market_leaders.py` | `stock-status` market-cap leaders snapshot. |
 | `src/predictions.py`, `src/track_record.py` | Prediction import/evaluation and track-record analytics. |

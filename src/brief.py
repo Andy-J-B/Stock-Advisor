@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime
 
 
-from src import data_client, features, indicators, ml_model, anomaly
+from src import data_client, features, indicators, ml_model, anomaly, event_calendar
 from src.sentiment import get_sentiment_engine
 from src.config import load_brief_weights
 from src.money import from_cents, from_e8, from_micros
@@ -85,6 +85,9 @@ class BriefRun:
     exits: list[str] = field(default_factory=list)
     anomaly_flips: list[dict] = field(default_factory=list)
     portfolio_total_value: float = 0.0
+    # Upcoming earnings / dividend / macro flags (P1.4).
+    events: list[dict] = field(default_factory=list)
+    calendar_warnings: list[str] = field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -372,6 +375,8 @@ def run_brief(
     tickers: list[str] | None = None,
     workers: int = 5,
     fetch_market: bool = False,
+    calendar_days: int = 7,
+    fetch_calendar: bool | None = None,
 ) -> BriefRun:
     """Score every ticker and return a BriefRun.
 
@@ -434,6 +439,17 @@ def run_brief(
         market=market,
     )
     _enrich_run(run)
+    if fetch_calendar is None:
+        fetch_calendar = fetch_market
+    if fetch_calendar:
+        try:
+            calendar_report = event_calendar.build_calendar(
+                tickers, days=calendar_days
+            )
+            run.events = list(calendar_report.get("events") or [])
+            run.calendar_warnings = list(calendar_report.get("warnings") or [])
+        except Exception as exc:  # noqa: BLE001 - calendar is best-effort
+            log.warning("Calendar events unavailable: %s", exc)
     try:
         persist_price_bars(list(tickers) + list(TRACK_RECORD_BENCHMARKS), period="2y")
     except Exception:
@@ -687,6 +703,17 @@ def fetch_market_overview() -> dict:
         news = []
 
     return {"indices": indices, "news": news}
+
+
+def _event_summary_lines(run: BriefRun) -> list[str]:
+    """Compact upcoming event flags for webhook/CLI output."""
+    events = getattr(run, "events", None) or []
+    if not events:
+        return []
+    flags = event_calendar.brief_flags(events, limit=8)
+    if not flags:
+        return []
+    return ["**Upcoming Events:**", *[f"  • {line}" for line in flags]]
 
 
 def _market_summary_lines(run: BriefRun) -> list[str]:
@@ -2047,6 +2074,9 @@ def notify_webhook(run: BriefRun, webhook_url: str | None = None) -> bool:
     market_lines = _market_summary_lines(run)
     if market_lines:
         lines += market_lines + ["\n"]
+    event_lines = _event_summary_lines(run)
+    if event_lines:
+        lines += event_lines + ["\n"]
     if top3:
         lines.append("**Top Conviction:**")
         for s in top3:

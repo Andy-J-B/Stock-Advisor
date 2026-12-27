@@ -82,6 +82,8 @@ def test_load_risk_settings_defaults():
     assert limits["max_sector_pct"] == 25.0
     assert limits["min_cash_pct"] == 5.0
     assert limits["min_rr"] == 2.0
+    assert limits["earnings_warn_days"] == 7
+    assert limits["earnings_block_days"] == 0.0
 
 
 def test_update_risk_settings_merges_and_persists():
@@ -125,3 +127,22 @@ def test_update_risk_settings_validates_cluster_correlation_and_beta():
         config.update_risk_settings({"cluster_correlation": 1.5})
     with pytest.raises(ValueError, match="positive"):
         config.update_risk_settings({"max_beta": -1})
+
+
+def test_update_risk_settings_earnings_calendar_limits():
+    updated = config.update_risk_settings(
+        {"earnings_warn_days": 5, "earnings_block_days": 3}
+    )
+    assert updated["earnings_warn_days"] == 5.0
+    assert updated["earnings_block_days"] == 3.0
+
+    disabled = config.update_risk_settings({"earnings_block_days": 0})
+    assert disabled["earnings_block_days"] == 0.0
+    assert config.load_risk_settings()["earnings_block_days"] == 0.0
+
+    with pytest.raises(ValueError, match="zero or positive"):
+        config.update_risk_settings({"earnings_block_days": -1})
+    with pytest.raises(ValueError, match="between 0 and 90"):
+        config.update_risk_settings({"earnings_block_days": 91})
+    with pytest.raises(ValueError, match="positive"):
+        config.update_risk_settings({"earnings_warn_days": 0})

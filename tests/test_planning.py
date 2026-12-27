@@ -226,6 +226,81 @@ def test_earnings_warning_only_inside_window():
     assert not any("Earnings" in w for w in later.warnings)
 
 
+def test_earnings_blackout_blocks_new_buys_and_can_be_overridden():
+    today = date(2026, 3, 2)
+    earnings = today + timedelta(days=2)
+    blocked = planning.build_trade_plan(
+        "TEST.TO",
+        **_base_kwargs(
+            today=today,
+            earnings_date=earnings,
+            risk=_limits(earnings_block_days=3),
+        ),
+    )
+    assert blocked.blocked_by_earnings is True
+    assert blocked.action == planning.WATCH
+    assert blocked.suggested_shares == 0
+    assert any("Earnings blackout" in w for w in blocked.warnings)
+    assert blocked.to_dict()["blocked_by_earnings"] is True
+
+    overridden = planning.build_trade_plan(
+        "TEST.TO",
+        **_base_kwargs(
+            today=today,
+            earnings_date=earnings,
+            risk=_limits(earnings_block_days=3),
+            ignore_earnings_block=True,
+        ),
+    )
+    assert overridden.blocked_by_earnings is False
+    assert overridden.action == planning.BUY
+    assert overridden.suggested_shares > 0
+
+
+def test_earnings_blackout_downgrades_add_to_hold_for_held_names():
+    today = date(2026, 3, 2)
+    plan = planning.build_trade_plan(
+        "TEST.TO",
+        **_base_kwargs(
+            today=today,
+            earnings_date=today + timedelta(days=1),
+            current_shares=10.0,
+            current_value_cad=1_000.0,
+            conviction=50.0,
+            risk=_limits(earnings_block_days=3),
+        ),
+    )
+    assert plan.blocked_by_earnings is True
+    assert plan.action == planning.HOLD
+    assert plan.suggested_shares == 0
+
+
+def test_earnings_blackout_outside_window_or_disabled_allows_buy():
+    today = date(2026, 3, 2)
+    outside = planning.build_trade_plan(
+        "TEST.TO",
+        **_base_kwargs(
+            today=today,
+            earnings_date=today + timedelta(days=5),
+            risk=_limits(earnings_block_days=3),
+        ),
+    )
+    assert outside.blocked_by_earnings is False
+    assert outside.action == planning.BUY
+    assert outside.suggested_shares > 0
+
+    disabled = planning.build_trade_plan(
+        "TEST.TO",
+        **_base_kwargs(
+            today=today,
+            earnings_date=today + timedelta(days=1),
+            risk=_limits(earnings_block_days=0),
+        ),
+    )
+    assert disabled.blocked_by_earnings is False
+    assert disabled.action == planning.BUY
+
+
 def test_analyst_target_extends_second_target():
     plan = planning.build_trade_plan(
         "TEST.TO",

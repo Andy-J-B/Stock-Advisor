@@ -89,6 +89,7 @@ class TradePlan:
     notes: list[str] = field(default_factory=list)
     accepted: bool = True
     data_warning: str = ""
+    blocked_by_earnings: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         """Plain-dict payload for ``--json`` output."""
@@ -131,6 +132,7 @@ class TradePlan:
             "notes": list(self.notes),
             "accepted": self.accepted,
             "data_warning": self.data_warning,
+            "blocked_by_earnings": self.blocked_by_earnings,
         }
 
 
@@ -425,6 +427,7 @@ def build_trade_plan(
     lots: Iterable[Mapping[str, Any]] | None = None,
     risk: Mapping[str, Any] | None = None,
     today: date | None = None,
+    ignore_earnings_block: bool = False,
 ) -> TradePlan:
     """Build a deterministic plan for one ticker from facts supplied by caller."""
     today = today or date.today()
@@ -453,6 +456,13 @@ def build_trade_plan(
     min_cash_pct = float(limits["min_cash_pct"])
     min_rr = float(limits.get("min_rr", 2.0))
     earnings_warn_days = int(limits.get("earnings_warn_days", 7))
+    earnings_block_days = float(limits.get("earnings_block_days", 0.0) or 0.0)
+    earnings_dt = _parse_date(earnings_date)
+    earnings_in_days: int | None = None
+    if earnings_dt is not None:
+        delta = (earnings_dt - today).days
+        if delta >= 0:
+            earnings_in_days = delta
 
     levels = _extract_levels(history, px)
     atr = levels["atr"] or px * DEFAULT_ATR_PCT
@@ -501,6 +511,22 @@ def build_trade_plan(
         current_weight_pct=current_weight_pct,
         max_position_pct=max_position_pct,
     )
+
+    blocked_by_earnings = False
+    if (
+        action in (BUY, ADD)
+        and not ignore_earnings_block
+        and earnings_block_days > 0
+        and earnings_in_days is not None
+        and earnings_in_days <= earnings_block_days
+    ):
+        blocked_by_earnings = True
+        action = HOLD if held else WATCH
+        warnings.append(
+            f"Earnings blackout: new buys blocked within {earnings_block_days:g}d "
+            f"of earnings (earnings in {earnings_in_days}d, "
+            f"{earnings_dt.isoformat()}); override with --ignore-earnings."
+        )
 
     price_cad = entry_ref * fx
     risk_budget_cad = nw * risk_per_trade_pct / 100 if nw > 0 else 0.0
@@ -571,18 +597,14 @@ def build_trade_plan(
 
     suggested_value_cad = suggested_shares * px * fx
 
-    # Earnings event warning.
-    earnings_dt = _parse_date(earnings_date)
-    earnings_in_days: int | None = None
-    if earnings_dt is not None:
-        delta = (earnings_dt - today).days
-        if delta >= 0:
-            earnings_in_days = delta
-            if delta <= earnings_warn_days:
-                warnings.append(
-                    f"Earnings in {delta}d ({earnings_dt.isoformat()}) - event risk; "
-                    "consider waiting or halving the size."
-                )
+    # Earnings event warning (suppressed when the blackout rule already
+    # explained why new buys are blocked).
+    if earnings_dt is not None and earnings_in_days is not None:
+        if earnings_in_days <= earnings_warn_days and not blocked_by_earnings:
+            warnings.append(
+                f"Earnings in {earnings_in_days}d ({earnings_dt.isoformat()}) - "
+                "event risk; consider waiting or halving the size."
+            )
 
     if held and current_weight_pct > max_position_pct + 1e-9:
         warnings.append(
@@ -646,6 +668,7 @@ def build_trade_plan(
         notes=notes,
         accepted=accepted,
         data_warning=data_warning,
+        blocked_by_earnings=blocked_by_earnings,
     )
 
 
@@ -832,6 +855,7 @@ def plan_ticker(
     fetch_target: bool = True,
     fetch_lots: bool = True,
     today: date | None = None,
+    ignore_earnings_block: bool = False,
 ) -> TradePlan:
     """Gather context for *ticker* and return a :class:`TradePlan`."""
     ctx = context or build_context()
@@ -886,6 +910,7 @@ def plan_ticker(
         lots=lots,
         risk=ctx.risk,
         today=today,
+        ignore_earnings_block=ignore_earnings_block,
     )
 
 

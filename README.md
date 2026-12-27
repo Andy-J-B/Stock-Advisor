@@ -64,6 +64,7 @@ Without `GEMINI_API_KEY`, commands fall back to locally-computed analysis.
 | `stock-status`       | Market leaders by market cap (US + Canada): price, all-time high, distance from ATH, analyst opinions      |
 | `risk-report [--period 2y] [--benchmark TICKER] [--check] [--json]` | Actual-weight concentration, exposure, correlation/clustering, beta, VaR/CVaR, stress tests and limit breaches (`--check` exits non-zero on breach) |
 | `backtest [--strategy conviction\|top-buys\|trade-plans] [--start D] [--rebalance weekly] [--top 10] [--walk-forward] [--json]` | Event-driven long-only backtest with costs, benchmark/cash comparison and walk-forward top-N selection |
+| `calendar [--days 14] [--tickers ...] [--no-macro] [--json]` | Upcoming earnings, ex-dividend, dividend pay, split and curated US macro events (FOMC/CPI/GDP/jobs), with countdown flags |
 
 ### Portfolio Management
 
@@ -106,7 +107,7 @@ Without `GEMINI_API_KEY`, commands fall back to locally-computed analysis.
 
 | Command     | Description                                                                |
 | ----------- | -------------------------------------------------------------------------- |
-| `settings`  | View/update risk allocation, trade-plan limits and portfolio risk limits (`--max-top5`, `--max-currency`, `--max-cluster`, `--max-beta`, `--max-drawdown`, `--var-95-limit`, `--cluster-correlation`, `--min-rr`) |
+| `settings`  | View/update risk allocation, trade-plan limits and portfolio risk limits (`--max-top5`, `--max-currency`, `--max-cluster`, `--max-beta`, `--max-drawdown`, `--var-95-limit`, `--cluster-correlation`, `--min-rr`, `--earnings-warn-days`, `--earnings-block-days`) |
 | `rebalance` | Suggest rebalancing trades to match target allocation                      |
 
 ### Risk limits (`risk-report`)
@@ -163,6 +164,35 @@ days, or too short for a fold) and missing data emit explicit warnings.
 ```bash
 python main.py backtest --strategy conviction --start 2020-01-01 --rebalance weekly --top 10
 python main.py backtest --strategy top-buys --walk-forward --top-grid 5,10,15
+```
+
+### Event calendar (`calendar`)
+
+`calendar --days 14` lists upcoming events in the inclusive window `[today,
+today + N]` for holdings + watchlist (override with `--tickers`) plus a curated
+US macro schedule: FOMC decisions, CPI releases, advance GDP and the Employment
+Situation / jobs report, from Federal Reserve, BLS and BEA published calendars.
+Corporate dates come from Yahoo Finance (`earnings`, `ex-dividend`, `dividend
+pay` and `split`) and are estimates — confirm before trading. The macro
+schedule is date-bounded; a window beyond coverage emits a warning rather than
+silently implying no later events. Use `--no-macro` to omit macro items, pass
+`--tickers ""` for macro only, or `--json` for machine-readable output.
+
+`brief` and the daily newsletter automatically include upcoming event flags
+such as `earnings in 2 days`, `ex-dividend tomorrow` and `FOMC in 3 days`
+(best-effort: missing provider data never fails the brief).
+
+An optional earnings blackout rule blocks new buys within `N` days of an
+earnings date: configure with `settings --earnings-block-days 3` (default 0 =
+disabled; valid 0–90). During a blackout, BUY/ADD plans are downgraded to
+WATCH/HOLD with an explanation; override a single plan with
+`python main.py plan TICKER --ignore-earnings`.
+
+```bash
+python main.py calendar --days 14
+python main.py calendar --days 30 --tickers NVDA,MSFT.TO
+python main.py settings --earnings-block-days 3 --earnings-warn-days 7
+python main.py plan NVDA --ignore-earnings
 ```
 
 ## How `top-buys` Works
@@ -272,6 +302,7 @@ Stock-Advisor/
     ├── sentiment.py        # FinBERT singleton + headline caching
     ├── indicators.py       # RSI, MACD, Bollinger Bands, ATR, EMA (pure pandas)
     ├── risk.py             # VaR, CVaR, Sharpe, Sortino, Max Drawdown
+    ├── event_calendar.py   # Earnings / dividend / split + curated macro calendar
     ├── optimizer.py        # PyPortfolioOpt wrapper + discrete allocation
     ├── features.py         # Lagged feature engineering (no lookahead bias)
     ├── ml_model.py         # LightGBM classifier (walk-forward CV, auto-retrain)
@@ -720,6 +751,6 @@ Fetches S&P 500 / TSX 60 constituents from Wikipedia (cached 7d), narrows the un
 .venv/bin/python -m pytest tests/ -v
 ```
 
-656 tests across 49 files: cache, database, migrations (v1→v2 backfill + reconciliation + failure restore), ledger (FIFO/LIFO/average, FX, splits, dividends, transfers), money rounding, portfolio facade, repositories/services, CLI ledger commands, setup, indicators, risk, optimizer, sentiment, features, ML model, anomaly detection, screener (pillar scores, risk flags, revisions, multi-factor ranking), brief (scores, market overview, enrichment + recommendations, Supabase ledger mirror), newsletter (render, exec summary, fundamentals, recipients, SMTP, preview), Canadian-to-US ticker mapping, and CLI helpers.
+691 tests across 51 files: cache, database, migrations (v1→v2 backfill + reconciliation + failure restore), ledger (FIFO/LIFO/average, FX, splits, dividends, transfers), money rounding, portfolio facade, repositories/services, CLI ledger commands, setup, indicators, risk, optimizer, sentiment, features, ML model, anomaly detection, screener (pillar scores, risk flags, revisions, multi-factor ranking), brief (scores, market overview, enrichment + recommendations, Supabase ledger mirror), newsletter (render, exec summary, fundamentals, recipients, SMTP, preview), event calendar (corporate dates, macro schedule, earnings blackout), Canadian-to-US ticker mapping, and CLI helpers.
 
 CI: ruff lint + pytest with coverage (Python 3.12). `run_brief()` is headless-safe under CI/non-TTY (default risk allocation instead of the interactive setup prompt).

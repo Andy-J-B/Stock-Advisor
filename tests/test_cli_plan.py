@@ -151,3 +151,22 @@ def test_brief_prints_compact_trade_plan_block(monkeypatch):
     assert result.exit_code == 0
     assert "Trade Plans" in result.output
     assert "NVDA" in result.output
+
+
+def test_plan_cli_ignore_earnings_flag_passed_through(monkeypatch):
+    ctx = planning.PlanContext(net_worth_cad=100_000, cash_cad=50_000)
+    monkeypatch.setattr(planning, "build_context", lambda **_: ctx)
+    seen = []
+
+    def fake_plan_ticker(ticker, **kwargs):
+        seen.append((ticker, kwargs))
+        return _plan(ticker)
+
+    monkeypatch.setattr(planning, "plan_ticker", fake_plan_ticker)
+
+    normal = CliRunner().invoke(app, ["plan", "NVDA"])
+    assert normal.exit_code == 0
+    override = CliRunner().invoke(app, ["plan", "NVDA", "--ignore-earnings"])
+    assert override.exit_code == 0
+    assert seen[0][1]["ignore_earnings_block"] is False
+    assert seen[1][1]["ignore_earnings_block"] is True

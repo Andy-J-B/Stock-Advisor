@@ -21,6 +21,8 @@ DEFAULT_RISK_SETTINGS = {
     "min_cash_pct": 5.0,
     "min_rr": 2.0,
     "earnings_warn_days": 7,
+    # 0 disables the optional new-buy earnings blackout (P1.4).
+    "earnings_block_days": 0.0,
     # Portfolio risk limits checked by `risk-report --check` (P0.5).
     "max_top5_pct": 60.0,
     "max_currency_pct": 90.0,
@@ -163,6 +165,12 @@ def load_risk_settings() -> dict:
         except (TypeError, ValueError):
             log.warning("Ignoring invalid risk setting %s=%r", key, value)
             continue
+        if key == "earnings_block_days":
+            if number < 0:
+                log.warning("Ignoring negative risk setting %s=%r", key, value)
+                continue
+            settings[key] = min(number, 90.0)
+            continue
         if number <= 0:
             log.warning("Ignoring non-positive risk setting %s=%r", key, value)
             continue
@@ -197,6 +205,13 @@ def update_risk_settings(updates: dict) -> dict:
             number = float(value)
         except (TypeError, ValueError):
             raise ValueError(f"{key} must be a number.") from None
+        if key == "earnings_block_days":
+            if number < 0:
+                raise ValueError(f"{key} must be zero or positive.")
+            if number > 90:
+                raise ValueError(f"{key} must be between 0 and 90 days.")
+            cleaned[key] = number
+            continue
         if number <= 0:
             raise ValueError(f"{key} must be positive.")
         if key.endswith("_pct") and number > 100:

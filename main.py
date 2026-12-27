@@ -16,7 +16,7 @@ from rich.prompt import Confirm
 from src import setup, portfolio, advisor, config, data_client, __version__
 from src import risk, indicators, optimizer, features, ml_model, anomaly, ticker_map
 from src import screener, brief, newsletter, market_leaders, track_record, predictions
-from src import supabase_maintenance, market_calendar, planning
+from src import supabase_maintenance, market_calendar, planning, event_calendar
 from src.database import (
     get_watchlist,
     add_to_watchlist,
@@ -708,6 +708,11 @@ def plan(
     as_json: bool = typer.Option(
         False, "--json", help="Emit machine-readable JSON."
     ),
+    ignore_earnings: bool = typer.Option(
+        False,
+        "--ignore-earnings",
+        help="Override the earnings blackout and allow new buys near earnings.",
+    ),
 ):
     """Build an actionable trade plan: entry, stop, targets, size, R:R, risk."""
     if ticker:
@@ -731,7 +736,13 @@ def plan(
     plans: list[planning.TradePlan] = []
     if ticker:
         try:
-            plans = [planning.plan_ticker(tickers[0], context=ctx)]
+            plans = [
+                planning.plan_ticker(
+                    tickers[0],
+                    context=ctx,
+                    ignore_earnings_block=ignore_earnings,
+                )
+            ]
         except ValueError as exc:
             console.print(f"[red]{exc}[/red]")
             raise typer.Exit(code=1)
@@ -740,7 +751,11 @@ def plan(
         if not tickers:
             console.print("[yellow]No holdings to plan.[/yellow]")
             return
-        plans = planning.plan_tickers(tickers, context=ctx)
+        plans = planning.plan_tickers(
+            tickers,
+            context=ctx,
+            ignore_earnings_block=ignore_earnings,
+        )
     else:
         from src.database import get_watchlist
 
@@ -750,7 +765,11 @@ def plan(
                 "[yellow]Watchlist is empty. Use 'watchlist add --ticker AAPL'.[/yellow]"
             )
             return
-        plans = planning.plan_tickers(tickers, context=ctx)
+        plans = planning.plan_tickers(
+            tickers,
+            context=ctx,
+            ignore_earnings_block=ignore_earnings,
+        )
 
     if not plans:
         console.print("[red]Could not build a plan (missing price or history data).[/red]")
@@ -1138,6 +1157,16 @@ def settings(
         "--min-rr",
         help="Minimum reward:risk ratio for trade plans (default 2).",
     ),
+    earnings_warn_days: Optional[int] = typer.Option(
+        None,
+        "--earnings-warn-days",
+        help="Days before earnings to print the event-risk warning (default 7).",
+    ),
+    earnings_block_days: Optional[float] = typer.Option(
+        None,
+        "--earnings-block-days",
+        help="Block new buys within N days of earnings; 0 disables (default 0).",
+    ),
     max_top5: float = typer.Option(
         None,
         "--max-top5",
@@ -1236,6 +1265,8 @@ def settings(
         "max_sector_pct": max_sector,
         "min_cash_pct": min_cash,
         "min_rr": min_rr,
+        "earnings_warn_days": earnings_warn_days,
+        "earnings_block_days": earnings_block_days,
         "max_top5_pct": max_top5,
         "max_currency_pct": max_currency,
         "max_cluster_pct": max_cluster,
@@ -1262,6 +1293,17 @@ def settings(
     risk_table.add_row("Max sector", f"{limits['max_sector_pct']:g}% of net worth")
     risk_table.add_row("Min cash reserve", f"{limits['min_cash_pct']:g}% of net worth")
     risk_table.add_row("Min reward:risk", f"{limits['min_rr']:g}:1")
+    risk_table.add_row(
+        "Earnings warning window",
+        f"{int(limits.get('earnings_warn_days', 7))}d before earnings",
+    )
+    block_days = float(limits.get("earnings_block_days", 0.0) or 0.0)
+    risk_table.add_row(
+        "Earnings buy block",
+        "disabled"
+        if block_days <= 0
+        else f"{block_days:g}d before earnings (override: plan --ignore-earnings)",
+    )
     console.print(risk_table)
 
     portfolio_table = Table(title="Portfolio Risk Limits (risk-report --check)")
@@ -2729,6 +2771,29 @@ def brief_cmd(
             f"{sum(s.anomaly_flag for s in run.scores)}[/dim]"
         )
 
+    # Upcoming event flags (earnings / ex-dividend / macro) from the calendar.
+    run_events = getattr(run, "events", None) or []
+    if run_events:
+        events_table = Table(title="Upcoming Events", border_style="bright_blue")
+        events_table.add_column("Date", style="cyan")
+        events_table.add_column("Days", justify="right")
+        events_table.add_column("Type")
+        events_table.add_column("Ticker", style="bold cyan")
+        events_table.add_column("Flag")
+        events_table.add_column("Detail")
+        for event in run_events:
+            events_table.add_row(
+                str(event.get("date") or ""),
+                f"{int(event.get('days_away', 0))}d",
+                str(event.get("label") or ""),
+                str(event.get("ticker") or "Macro"),
+                str(event.get("flag") or ""),
+                str(event.get("detail") or ""),
+            )
+        console.print(events_table)
+    for warning in getattr(run, "calendar_warnings", None) or []:
+        console.print(f"[yellow]! {warning}[/yellow]")
+
     # Compact trade-plan block: entry / stop / target / size for the most
     # actionable names. Best-effort; a missing price never blocks the brief.
     try:
@@ -3997,6 +4062,110 @@ def risk_report_cmd(
 # ---------------------------------------------------------------------------
 # Commands – Backtesting
 # ---------------------------------------------------------------------------
+
+
+# ---------------------------------------------------------------------------
+# Commands – Calendar (earnings / dividends / macro)
+# ---------------------------------------------------------------------------
+
+
+@app.command("calendar")
+def calendar_cmd(
+    days: int = typer.Option(
+        14,
+        "--days",
+        "-d",
+        help="Look-ahead window in days (0 = today only).",
+    ),
+    tickers: Optional[str] = typer.Option(
+        None,
+        "--tickers",
+        "-t",
+        help=(
+            "Comma-separated tickers (default: holdings + watchlist). "
+            "Pass '' for macro events only."
+        ),
+    ),
+    no_macro: bool = typer.Option(
+        False,
+        "--no-macro",
+        help="Exclude the curated FOMC / CPI / GDP / jobs-report schedule.",
+    ),
+    as_json: bool = typer.Option(
+        False, "--json", help="Emit machine-readable JSON."
+    ),
+):
+    """Earnings, dividend, split and macro event calendar."""
+    if days < 0:
+        console.print("[red]--days must be zero or positive.[/red]")
+        raise typer.Exit(code=1)
+    if tickers is not None:
+        ticker_list = [t.strip().upper() for t in tickers.split(",") if t.strip()]
+    else:
+        ticker_list = event_calendar.default_tickers()
+
+    try:
+        with console.status("[bold cyan]Building event calendar...[/bold cyan]"):
+            report = event_calendar.build_calendar(
+                ticker_list,
+                days=days,
+                include_macro=not no_macro,
+            )
+    except ValueError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=1)
+
+    if as_json:
+        typer.echo(json.dumps(report, indent=2, default=str))
+        return
+
+    events = report.get("events") or []
+    if events:
+        table = Table(
+            title=(
+                f"Calendar — {report['start']} → {report['end']} "
+                f"({days}d, {len(events)} event(s))"
+            ),
+            border_style="bright_blue",
+        )
+        table.add_column("Date", style="cyan")
+        table.add_column("Days", justify="right")
+        table.add_column("Type")
+        table.add_column("Ticker", style="bold cyan")
+        table.add_column("Flag")
+        table.add_column("Detail")
+        for event in events:
+            table.add_row(
+                str(event.get("date") or ""),
+                f"{int(event.get('days_away', 0))}d",
+                str(event.get("label") or ""),
+                str(event.get("ticker") or "Macro"),
+                str(event.get("flag") or ""),
+                str(event.get("detail") or ""),
+            )
+        console.print(table)
+    else:
+        console.print(
+            f"[yellow]No events between {report['start']} and {report['end']}.[/yellow]"
+        )
+
+    try:
+        block_days = float(
+            config.load_risk_settings().get("earnings_block_days", 0.0) or 0.0
+        )
+        if block_days > 0 and not no_macro:
+            console.print(
+                f"[dim]Earnings buy block active: new buys blocked "
+                f"{block_days:g}d before earnings (override: plan --ignore-earnings).[/dim]"
+            )
+    except Exception:
+        pass
+    for warning in report.get("warnings") or []:
+        console.print(f"[yellow]! {warning}[/yellow]")
+    console.print(
+        "[dim]Corporate dates are Yahoo Finance estimates; macro releases follow "
+        "the Federal Reserve, BLS and BEA published schedules.[/dim]"
+    )
 
 
 def _fmt_backtest_pct(value: Any, signed: bool = True) -> str:

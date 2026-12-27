@@ -469,6 +469,52 @@ def _trade_plan_section(plans: list) -> str:
     return "".join(rows)
 
 
+def _event_section(events: list[dict]) -> str:
+    """Render upcoming earnings / ex-dividend / macro flags."""
+    rows = [
+        '<tr><td class="sec" style="padding:24px 34px 26px;'
+        'border-top:1px solid #EEF0F3;">'
+        '<div class="sec-t" style="font-size:11px;font-weight:700;'
+        'letter-spacing:1.5px;text-transform:uppercase;color:#5B616E;">'
+        "Upcoming Events</div>"
+        '<table role="presentation" cellspacing="0" cellpadding="0" border="0" '
+        'width="100%" class="tbl" style="margin-top:12px;">'
+        f"{_thead(['Date', 'When', 'Scope', 'Detail'], right={1})}",
+    ]
+    for event in events[:20]:
+        ticker = event.get("ticker") or "Macro"
+        scope = (
+            _ticker_cell(str(ticker))
+            if event.get("ticker")
+            else f'<span class="pill muted">{html_escape.escape(str(ticker))}</span>'
+        )
+        rows.append(
+            _trow(
+                [
+                    html_escape.escape(str(event.get("date") or "")),
+                    html_escape.escape(str(event.get("flag") or "")),
+                    scope,
+                    f'<span class="dm" style="color:#5B616E;">'
+                    f"{html_escape.escape(str(event.get('detail') or ''))}</span>",
+                ],
+                right={1},
+            )
+        )
+    rows.append("</table>")
+    if len(events) > 20:
+        rows.append(
+            f'<div class="ds" style="font-size:11px;margin-top:8px;color:#9AA0A6;">'
+            f"+{len(events) - 20} more event(s) — run calendar --days N.</div>"
+        )
+    rows.append(
+        '<div class="ds" style="font-size:11px;line-height:17px;margin-top:10px;'
+        'color:#9AA0A6;">Corporate dates are estimates from Yahoo Finance; macro '
+        "dates follow the Federal Reserve, BLS and BEA published calendars. "
+        "Verify before trading.</div></td></tr>"
+    )
+    return "".join(rows)
+
+
 def render_email(
     run: brief.BriefRun,
     snap: dict,
@@ -635,6 +681,11 @@ def render_email(
                 f"{summary_html}</div>"
             )
     h.append("</td></tr>")
+
+    # ---- Upcoming earnings / dividend / macro events ----
+    events = getattr(run, "events", None) or []
+    if events:
+        h.append(_event_section(events))
 
     # ---- Portfolio snapshot ----
     h.append(

@@ -63,6 +63,7 @@ Without `GEMINI_API_KEY`, commands fall back to locally-computed analysis.
 | `top-buys`           | Multi-factor buy screen (analysts, quality, valuation, growth, momentum, risk) + AI investment case      |
 | `stock-status`       | Market leaders by market cap (US + Canada): price, all-time high, distance from ATH, analyst opinions      |
 | `risk-report [--period 2y] [--benchmark TICKER] [--check] [--json]` | Actual-weight concentration, exposure, correlation/clustering, beta, VaR/CVaR, stress tests and limit breaches (`--check` exits non-zero on breach) |
+| `backtest [--strategy conviction\|top-buys\|trade-plans] [--start D] [--rebalance weekly] [--top 10] [--walk-forward] [--json]` | Event-driven long-only backtest with costs, benchmark/cash comparison and walk-forward top-N selection |
 
 ### Portfolio Management
 
@@ -132,6 +133,37 @@ history is insufficient the report says so instead of showing fabricated
 numbers. Historical and hypothetical stress figures are estimates with their
 assumptions shown. Run `python main.py risk-report --check` in CI/scheduled jobs
 to exit non-zero on any breach.
+
+### Backtesting (`backtest`)
+
+`backtest` runs a deterministic, event-driven, long-only portfolio using
+persisted signals (`conviction` scores, `top-buys` picks or buy/add
+`trade-plans`). It is reproducible and explicitly no-lookahead: a signal dated
+`t` is only eligible at a rebalance strictly after `t`, and trades execute at
+that rebalance day's close. Rebalance cadence is `daily`, `weekly` (first
+trading day of each ISO week) or `monthly` (first trading day of each month);
+the top-N signals are equal-weighted and names without an actual bar on the
+rebalance date are not traded (missing marks are forward-filled for valuation).
+
+Costs default to 10 bps commission (plus optional flat `--commission-per-trade`),
+5 bps slippage and a 10 bps FX spread on non-CAD listings; USD prices and a USD
+benchmark are converted with stored `CAD=X` history (1.35 fallback with a
+warning if unavailable). Metrics include CAGR, annualized volatility, Sharpe,
+Sortino, max drawdown, Calmar, closed-trade hit rate, annualized one-way
+turnover, average exposure, alpha/beta, benchmark and excess return, and cash
+return. Results are price-return only (no dividends, taxes or corporate
+actions) and current/persisted universes can carry survivorship bias.
+
+`--walk-forward` selects `--top` from `--top-grid` on rolling `--train-days`
+windows and evaluates it on the following out-of-sample `--test-days` window,
+chain-linking the test returns into one OOS curve. Small samples (<60 trading
+days, or too short for a fold) and missing data emit explicit warnings.
+`--json` returns the full curve, trades, folds and warnings.
+
+```bash
+python main.py backtest --strategy conviction --start 2020-01-01 --rebalance weekly --top 10
+python main.py backtest --strategy top-buys --walk-forward --top-grid 5,10,15
+```
 
 ## How `top-buys` Works
 
@@ -688,6 +720,6 @@ Fetches S&P 500 / TSX 60 constituents from Wikipedia (cached 7d), narrows the un
 .venv/bin/python -m pytest tests/ -v
 ```
 
-633 tests across 47 files: cache, database, migrations (v1→v2 backfill + reconciliation + failure restore), ledger (FIFO/LIFO/average, FX, splits, dividends, transfers), money rounding, portfolio facade, repositories/services, CLI ledger commands, setup, indicators, risk, optimizer, sentiment, features, ML model, anomaly detection, screener (pillar scores, risk flags, revisions, multi-factor ranking), brief (scores, market overview, enrichment + recommendations, Supabase ledger mirror), newsletter (render, exec summary, fundamentals, recipients, SMTP, preview), Canadian-to-US ticker mapping, and CLI helpers.
+656 tests across 49 files: cache, database, migrations (v1→v2 backfill + reconciliation + failure restore), ledger (FIFO/LIFO/average, FX, splits, dividends, transfers), money rounding, portfolio facade, repositories/services, CLI ledger commands, setup, indicators, risk, optimizer, sentiment, features, ML model, anomaly detection, screener (pillar scores, risk flags, revisions, multi-factor ranking), brief (scores, market overview, enrichment + recommendations, Supabase ledger mirror), newsletter (render, exec summary, fundamentals, recipients, SMTP, preview), Canadian-to-US ticker mapping, and CLI helpers.
 
 CI: ruff lint + pytest with coverage (Python 3.12). `run_brief()` is headless-safe under CI/non-TTY (default risk allocation instead of the interactive setup prompt).

@@ -6,7 +6,7 @@ import time
 from datetime import date, timedelta
 import typer
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 from rich.console import Console
 from rich.table import Table
 from rich.panel import Panel
@@ -3991,6 +3991,343 @@ def risk_report_cmd(
         console.print(f"[yellow]! {warning}[/yellow]")
 
     if check and breaches:
+        raise typer.Exit(code=1)
+
+
+# ---------------------------------------------------------------------------
+# Commands – Backtesting
+# ---------------------------------------------------------------------------
+
+
+def _fmt_backtest_pct(value: Any, signed: bool = True) -> str:
+    if value is None:
+        return "N/A"
+    number = float(value)
+    return f"{number:+.2f}%" if signed else f"{number:.2f}%"
+
+
+def _fmt_backtest_num(value: Any, digits: int = 2) -> str:
+    if value is None:
+        return "N/A"
+    return f"{float(value):.{digits}f}"
+
+
+@app.command("backtest")
+def backtest_cmd(
+    strategy: str = typer.Option(
+        "conviction",
+        "--strategy",
+        "-s",
+        help="Signal source: conviction, top-buys or trade-plans.",
+    ),
+    start: Optional[str] = typer.Option(
+        None,
+        "--start",
+        help="ISO start date (default: 365 days before --end).",
+    ),
+    end: Optional[str] = typer.Option(
+        None,
+        "--end",
+        help="ISO end date (default: today).",
+    ),
+    rebalance: str = typer.Option(
+        "weekly",
+        "--rebalance",
+        help="Rebalance cadence: daily, weekly or monthly.",
+    ),
+    top: int = typer.Option(
+        10,
+        "--top",
+        help="Number of top-ranked signals to hold.",
+    ),
+    benchmark: Optional[str] = typer.Option(
+        None,
+        "--benchmark",
+        "-b",
+        help="Benchmark ticker (default: VFV.TO, then SPY, then XIU.TO).",
+    ),
+    min_score: float = typer.Option(
+        0.0,
+        "--min-score",
+        help="Minimum signal score required for selection.",
+    ),
+    commission_bps: float = typer.Option(
+        10.0,
+        "--commission-bps",
+        help="Commission in basis points of trade notional.",
+    ),
+    commission_per_trade: float = typer.Option(
+        0.0,
+        "--commission-per-trade",
+        help="Flat commission per executed trade.",
+    ),
+    slippage_bps: float = typer.Option(
+        5.0,
+        "--slippage-bps",
+        help="Slippage in basis points per side.",
+    ),
+    fx_spread_bps: float = typer.Option(
+        10.0,
+        "--fx-spread-bps",
+        help="FX spread in basis points per side on non-CAD tickers.",
+    ),
+    cash_rate: float = typer.Option(
+        0.0,
+        "--cash-rate",
+        help="Annual cash interest rate (decimal, e.g. 0.03).",
+    ),
+    risk_free_rate: float = typer.Option(
+        0.0,
+        "--risk-free-rate",
+        help="Annual risk-free rate used for Sharpe/Sortino/alpha.",
+    ),
+    source: str = typer.Option(
+        "auto",
+        "--source",
+        help="Price/signal source for conviction: auto, supabase or local.",
+    ),
+    live: bool = typer.Option(
+        True,
+        "--live/--no-live",
+        help="Allow best-effort live yfinance fallback when stored bars are missing.",
+    ),
+    walk_forward: bool = typer.Option(
+        False,
+        "--walk-forward",
+        help="Rolling train/test parameter selection instead of one fixed top-N.",
+    ),
+    top_grid: str = typer.Option(
+        "5,10,15",
+        "--top-grid",
+        help="Comma-separated top-N candidates for walk-forward selection.",
+    ),
+    train_days: int = typer.Option(
+        126,
+        "--train-days",
+        help="Training window in trading days for walk-forward.",
+    ),
+    test_days: int = typer.Option(
+        21,
+        "--test-days",
+        help="Test window in trading days for walk-forward.",
+    ),
+    as_json: bool = typer.Option(
+        False, "--json", help="Emit machine-readable JSON."
+    ),
+):
+    """Event-driven long-only backtest with costs, benchmark and walk-forward."""
+    from src import backtest as backtest_mod
+
+    if strategy not in backtest_mod.VALID_STRATEGIES:
+        console.print(
+            f"[red]Unknown strategy '{strategy}'. Choose one of "
+            f"{', '.join(backtest_mod.VALID_STRATEGIES)}.[/red]"
+        )
+        raise typer.Exit(code=1)
+
+    try:
+        end_date = date.fromisoformat(end) if end else date.today()
+        start_date = (
+            date.fromisoformat(start)
+            if start
+            else end_date - timedelta(days=365)
+        )
+    except ValueError:
+        console.print("[red]Dates must use ISO format YYYY-MM-DD.[/red]")
+        raise typer.Exit(code=1)
+    if start_date > end_date:
+        console.print("[red]--start must be on or before --end.[/red]")
+        raise typer.Exit(code=1)
+
+    try:
+        grid = tuple(
+            int(part.strip()) for part in top_grid.split(",") if part.strip()
+        )
+    except ValueError:
+        console.print("[red]--top-grid must be comma-separated integers.[/red]")
+        raise typer.Exit(code=1)
+    if walk_forward and (not grid or any(value < 1 for value in grid)):
+        console.print("[red]--top-grid must contain positive integers.[/red]")
+        raise typer.Exit(code=1)
+
+    try:
+        settings = backtest_mod.BacktestConfig(
+            top_n=top,
+            rebalance=rebalance,
+            min_score=min_score,
+            commission_bps=commission_bps,
+            commission_per_trade=commission_per_trade,
+            slippage_bps=slippage_bps,
+            fx_spread_bps=fx_spread_bps,
+            cash_annual_rate=cash_rate,
+            risk_free_rate=risk_free_rate,
+        )
+        with console.status("[bold cyan]Running backtest...[/bold cyan]"):
+            data = backtest_mod.load_backtest_data(
+                strategy,
+                start_date,
+                end_date,
+                benchmark=benchmark,
+                source=source,
+                allow_live=live,
+            )
+            extra_warnings = list(data.get("warnings") or [])
+            if walk_forward:
+                report = backtest_mod.walk_forward_backtest(
+                    data.get("signals") or [],
+                    data.get("prices") or {},
+                    data.get("benchmark_bars") or [],
+                    start_date,
+                    end_date,
+                    settings,
+                    strategy=strategy,
+                    benchmark_symbol=data.get("benchmark") or "",
+                    top_grid=grid,
+                    train_days=train_days,
+                    test_days=test_days,
+                    extra_warnings=extra_warnings,
+                )
+            else:
+                report = backtest_mod.run_backtest(
+                    data.get("signals") or [],
+                    data.get("prices") or {},
+                    data.get("benchmark_bars") or [],
+                    start_date,
+                    end_date,
+                    settings,
+                    strategy=strategy,
+                    benchmark_symbol=data.get("benchmark") or "",
+                    extra_warnings=extra_warnings,
+                )
+    except ValueError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=1)
+
+    has_curve = bool(report.get("equity_curve"))
+    if as_json:
+        typer.echo(json.dumps(report, indent=2, default=str))
+        if not has_curve:
+            raise typer.Exit(code=1)
+        return
+
+    metrics = report.get("metrics") or {}
+    title = (
+        f"Backtest — {report.get('strategy')} | "
+        f"{report.get('start')} → {report.get('end')}"
+    )
+    summary = Table(title=title, border_style="bright_blue")
+    summary.add_column("Metric", style="bold cyan")
+    summary.add_column("Value", justify="right")
+    summary.add_row("Final value", _fmt_money(metrics.get("final_value")))
+    summary.add_row(
+        "Total return", _fmt_backtest_pct(metrics.get("total_return_pct"))
+    )
+    summary.add_row("CAGR", _fmt_backtest_pct(metrics.get("cagr_pct")))
+    summary.add_row(
+        "Volatility (ann.)",
+        _fmt_backtest_pct(metrics.get("volatility_pct"), signed=False),
+    )
+    summary.add_row("Sharpe", _fmt_backtest_num(metrics.get("sharpe")))
+    summary.add_row("Sortino", _fmt_backtest_num(metrics.get("sortino")))
+    summary.add_row(
+        "Max drawdown",
+        _fmt_backtest_pct(metrics.get("max_drawdown_pct")),
+    )
+    summary.add_row("Calmar", _fmt_backtest_num(metrics.get("calmar")))
+    summary.add_row(
+        "Hit rate (closed trades)",
+        _fmt_backtest_pct(metrics.get("hit_rate_pct"), signed=False),
+    )
+    summary.add_row(
+        "Turnover (ann., one-way)",
+        _fmt_backtest_num(metrics.get("turnover")),
+    )
+    summary.add_row(
+        "Average exposure",
+        _fmt_backtest_pct(metrics.get("exposure_pct"), signed=False),
+    )
+    summary.add_row(
+        f"Benchmark ({report.get('benchmark') or 'none'})",
+        _fmt_backtest_pct(metrics.get("benchmark_return_pct")),
+    )
+    summary.add_row(
+        "Excess return", _fmt_backtest_pct(metrics.get("excess_return_pct"))
+    )
+    summary.add_row("Alpha (ann.)", _fmt_backtest_pct(metrics.get("alpha_pct")))
+    summary.add_row("Beta", _fmt_backtest_num(metrics.get("beta")))
+    summary.add_row("Cash return", _fmt_backtest_pct(metrics.get("cash_return_pct")))
+    summary.add_row("Fees paid", _fmt_money(metrics.get("fees_paid")))
+    summary.add_row(
+        "Execution cost (slippage/FX)",
+        _fmt_money(metrics.get("execution_cost")),
+    )
+    summary.add_row("Closed trades", str(metrics.get("closed_trades", 0)))
+    summary.add_row("Rebalances", str(metrics.get("rebalances", 0)))
+    summary.add_row("Signal dates", str(metrics.get("signal_dates", 0)))
+    summary.add_row("Trading days", str(metrics.get("trading_days", 0)))
+    console.print(summary)
+    console.print(
+        f"[dim]${metrics.get('initial_capital', 0):,.2f} initial · "
+        f"top {report.get('top_n')} · {report.get('rebalance')} rebalance · "
+        f"{len(report.get('trades') or [])} trade(s)[/dim]"
+    )
+
+    folds = report.get("folds") or []
+    if folds:
+        fold_table = Table(
+            title="Walk-forward folds (out-of-sample)", border_style="bright_blue"
+        )
+        fold_table.add_column("Fold", justify="right")
+        fold_table.add_column("Train")
+        fold_table.add_column("Test")
+        fold_table.add_column("Selected top", justify="right")
+        fold_table.add_column("Test return", justify="right")
+        fold_table.add_column("Test Sharpe", justify="right")
+        for fold in folds:
+            fold_table.add_row(
+                str(fold.get("fold")),
+                f"{fold.get('train_start')} → {fold.get('train_end')}",
+                f"{fold.get('test_start')} → {fold.get('test_end')}",
+                str(fold.get("selected_top_n")),
+                _fmt_backtest_pct(fold.get("test_return_pct")),
+                _fmt_backtest_num(fold.get("test_sharpe")),
+            )
+        console.print(fold_table)
+
+    trades = report.get("trades") or []
+    if trades:
+        trade_table = Table(
+            title="Trades (first 25)", border_style="bright_blue"
+        )
+        trade_table.add_column("Date")
+        trade_table.add_column("Ticker", style="bold")
+        trade_table.add_column("Side")
+        trade_table.add_column("Shares", justify="right")
+        trade_table.add_column("Fill", justify="right")
+        trade_table.add_column("Fees", justify="right")
+        trade_table.add_column("Realized P&L", justify="right")
+        for trade in trades[:25]:
+            side = str(trade.get("side", ""))
+            color = "green" if side == "buy" else "red"
+            realized = trade.get("realized_pnl")
+            trade_table.add_row(
+                str(trade.get("date")),
+                str(trade.get("ticker")),
+                f"[{color}]{side}[/{color}]",
+                f"{float(trade.get('shares', 0.0)):,.4f}",
+                f"{float(trade.get('fill_price', 0.0)):,.4f}",
+                _fmt_money(trade.get("fees")),
+                "—" if realized is None else _fmt_money(realized),
+            )
+        console.print(trade_table)
+        if len(trades) > 25:
+            console.print(f"[dim]... {len(trades) - 25} more trade(s) in --json.[/dim]")
+
+    for warning in report.get("warnings") or []:
+        console.print(f"[yellow]! {warning}[/yellow]")
+    for assumption in report.get("assumptions") or []:
+        console.print(f"[dim]· {assumption}[/dim]")
+    if not has_curve:
         raise typer.Exit(code=1)
 
 

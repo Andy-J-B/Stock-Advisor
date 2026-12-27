@@ -7,7 +7,14 @@ from decimal import Decimal
 
 import pytest
 
-from src.database import Account, Lot, PortfolioSnapshot, db, init_db
+from src.database import (
+    Account,
+    AlertRule,
+    Lot,
+    PortfolioSnapshot,
+    db,
+    init_db,
+)
 from src.ledger import Ledger
 from src.migrations import runner
 
@@ -129,7 +136,7 @@ def file_db(tmp_path, monkeypatch):
 def test_fresh_database_is_at_latest_version(file_db):
     init_db(skip_migration=True)
     version = db.execute_sql("SELECT MAX(version) FROM schema_version").fetchone()[0]
-    assert version == 5
+    assert version == 6
     assert Account.table_exists()
     assert Lot.table_exists()
     assert db.execute_sql(
@@ -143,7 +150,7 @@ def test_migration_is_idempotent(file_db):
     versions = [
         row[0] for row in db.execute_sql("SELECT version FROM schema_version ORDER BY version")
     ]
-    assert versions == [1, 2, 3, 4, 5]
+    assert versions == [1, 2, 3, 4, 5, 6]
     assert Account.select().count() == 0
 
 
@@ -154,7 +161,8 @@ def test_v1_to_v2_backfill_reconciles(file_db):
 
     init_db(skip_migration=True)
 
-    assert db.execute_sql("SELECT MAX(version) FROM schema_version").fetchone()[0] == 5
+    assert db.execute_sql("SELECT MAX(version) FROM schema_version").fetchone()[0] == 6
+    assert AlertRule.table_exists()
     accounts = {a.name: a for a in Account.select()}
     assert set(accounts) == {"CAD", "USD"}
     # Legacy account names override the stale currency column.

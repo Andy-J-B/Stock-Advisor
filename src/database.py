@@ -398,6 +398,52 @@ class Prediction(BaseModel):
         indexes = ((("run_date", "ticker", "horizon_days", "predictor"), True),)
 
 
+class AlertRule(BaseModel):
+    """User-configured alert rule evaluated by ``main.py alerts check``."""
+
+    ticker = CharField(max_length=32, null=True)
+    kind = CharField(max_length=32)
+    threshold = FloatField(null=True)
+    severity = CharField(max_length=16, default="warning")
+    cooldown_minutes = IntegerField(default=60)
+    enabled = BooleanField(default=True)
+    note = TextField(null=True)
+    # JSON object for rule-specific extras (direction, source, etc.).
+    params = TextField(null=True)
+    # Corresponding ``alert_rules.id`` in Supabase when mirrored.
+    remote_id = BigIntegerField(null=True)
+    created_at = TextField(default=utc_now_iso)
+    last_fired_at = TextField(null=True)
+
+    class Meta:
+        table_name = "alert_rule"
+        indexes = ((("enabled", "ticker"), False),)
+
+
+class AlertEvent(BaseModel):
+    """One persisted alert firing (or dry-run-able evaluation result)."""
+
+    rule = ForeignKeyField(AlertRule, backref="events", null=True)
+    ticker = CharField(max_length=32, null=True)
+    kind = CharField(max_length=32)
+    fired_at = TextField(default=utc_now_iso)
+    severity = CharField(max_length=16, default="warning")
+    price = FloatField(null=True)
+    message = TextField()
+    delivered = BooleanField(default=False)
+    channels = TextField(null=True)
+    details = TextField(null=True)
+    # Corresponding ``alert_events.id`` in Supabase when mirrored/pulled.
+    remote_id = BigIntegerField(null=True)
+
+    class Meta:
+        table_name = "alert_event"
+        indexes = (
+            (("rule", "fired_at"), False),
+            (("fired_at",), False),
+        )
+
+
 ALL_MODELS = [
     Account,
     Instrument,
@@ -416,6 +462,8 @@ ALL_MODELS = [
     Recommendation,
     SignalOutcome,
     Prediction,
+    AlertRule,
+    AlertEvent,
 ]
 
 

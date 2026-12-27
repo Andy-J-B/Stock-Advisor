@@ -50,7 +50,7 @@ Never edit committed runtime data under `data/`.
 | `src/money.py` | Exact conversions: integer cents, micro-shares, FX e-8. |
 | `src/instruments.py` | Ticker → currency/exchange resolution. |
 | `src/ledger.py` | Append-only ledger, buys/sells/dividends/splits/transfers, lots, realized P&L, lot corrections, reconciliation. |
-| `src/migrations/` | Versioned schema migrations (`m001`…`m005`) and runner/backups. |
+| `src/migrations/` | Versioned schema migrations (`m001`…`m006`) and runner/backups. |
 | `src/portfolio.py` | Compatibility facade over the ledger plus FX conversion and Supabase auto-sync. |
 | `src/config.py`, `src/setup.py` | Risk-allocation settings and first-run seeding. |
 | `src/data_client.py` | yfinance/FMP/Finnhub/FX calls + TTL caching + batch fetching. |
@@ -73,6 +73,7 @@ Never edit committed runtime data under `data/`.
 | `src/github_dispatch.py` | `repository_dispatch` helper used by the dashboard's nightly-brief button. |
 | `src/market_calendar.py` | NYSE/TSX trading-day guard used by CI and `--persist` commands. |
 | `src/event_calendar.py` | Earnings/dividend/split + curated FOMC/CPI/GDP/jobs event calendar and countdown flags. |
+| `src/alerts.py` | Alert rule CRUD, evaluation, cooldown, market-hours/quiet-hours guards, webhook/email delivery, Supabase mirror/pull. |
 | `src/supabase_maintenance.py` | Transactional date purge for bad Supabase runs (`main.py purge-date`). |
 | `src/market_leaders.py` | `stock-status` market-cap leaders snapshot. |
 | `src/predictions.py`, `src/track_record.py` | Prediction import/evaluation and track-record analytics. |
@@ -82,7 +83,7 @@ Never edit committed runtime data under `data/`.
 ## Data model and invariants
 
 SQLite lives at `data/portfolio.db` (override with `STOCK_ADVISOR_DB`). The
-schema is at version **5**; see `src/migrations/__init__.py`.
+schema is at version **6**; see `src/migrations/__init__.py`.
 
 Core tables:
 
@@ -95,6 +96,8 @@ Core tables:
   currency.
 - `lot_disposal` — one row per lot consumption with realized P&L.
 - `dividend`, `corporate_action`, snapshots, `setting`, `cache_entry`.
+- `alert_rule`, `alert_event` — alert rules and fired-event history (P0.3);
+  Supabase mirrors are `alert_rules`, `alert_events`, `alert_settings`.
 - `v_position`, `v_account_cash` — derived views used by queries.
 
 Critical rules:

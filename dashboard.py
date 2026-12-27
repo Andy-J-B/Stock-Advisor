@@ -417,6 +417,7 @@ tabs = st.tabs(
         "Transactions",
         "Lots",
         "Track Record",
+        "Alerts",
     ]
 )
 
@@ -3177,4 +3178,158 @@ with tabs[13]:
             f"Track record unavailable: {e}. Run `sql/supabase_brief.sql` to "
             "create the `signal_outcomes` table, then run `python main.py "
             "track-record --persist`."
+        )
+
+with tabs[14]:
+    st.header("Alerts — Intraday Monitor")
+    st.caption(
+        "Alert rules, recent firings and delivery status. The mute toggle "
+        "writes only the `alert_settings` preference; history tables stay read-only."
+    )
+
+    settings_map: dict[str, str] = {}
+    try:
+        settings_df = pd.read_sql(
+            text("SELECT key, value FROM alert_settings"),
+            engine,
+        )
+        settings_map = {
+            str(row["key"]): str(row["value"] or "")
+            for _, row in settings_df.iterrows()
+        }
+    except Exception as e:
+        st.caption(
+            f"Alert settings unavailable: {e}. Run `sql/supabase_brief.sql` "
+            "to create the `alert_settings` table."
+        )
+
+    current_muted = settings_map.get("alerts_mute_all", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+    quiet_start = settings_map.get("alerts_quiet_start", "")
+    quiet_end = settings_map.get("alerts_quiet_end", "")
+    alert_tz = settings_map.get("alerts_timezone", "America/Toronto") or "America/Toronto"
+    toggle_col, info_col = st.columns([1, 3])
+    with toggle_col:
+        muted_toggle = st.toggle(
+            "Mute all alerts",
+            value=current_muted,
+            key="alerts_mute_toggle",
+        )
+    with info_col:
+        quiet_text = (
+            f"{quiet_start}–{quiet_end} ({alert_tz})"
+            if quiet_start and quiet_end
+            else "off"
+        )
+        st.caption(f"Quiet hours: {quiet_text}")
+    if muted_toggle != current_muted:
+        try:
+            with engine.begin() as conn:
+                conn.execute(
+                    text(
+                        "INSERT INTO alert_settings (key, value, updated_at) "
+                        "VALUES ('alerts_mute_all', :v, now()) "
+                        "ON CONFLICT (key) DO UPDATE SET "
+                        "value = EXCLUDED.value, updated_at = now()"
+                    ),
+                    {"v": "true" if muted_toggle else "false"},
+                )
+            st.rerun()
+        except Exception as e:
+            st.warning(f"Could not update alert mute setting: {e}")
+
+    try:
+        rules_df = pd.read_sql(
+            text(
+                "SELECT id, ticker, kind, threshold, severity, cooldown_minutes, "
+                "enabled, last_fired_at, note "
+                "FROM alert_rules ORDER BY id"
+            ),
+            engine,
+        )
+        if rules_df.empty:
+            st.info(
+                "No alert rules configured yet. Add one with "
+                "`python main.py alerts add --type price_above --ticker AAPL "
+                "--threshold 200`."
+            )
+        else:
+            rules_view = rules_df.copy()
+            rules_view["ticker"] = rules_view["ticker"].fillna("portfolio")
+            rules_view["enabled"] = rules_view["enabled"].map(
+                lambda value: "active" if bool(value) else "paused"
+            )
+            rules_view = rules_view.rename(
+                columns={
+                    "id": "ID",
+                    "ticker": "Ticker",
+                    "kind": "Type",
+                    "threshold": "Threshold",
+                    "severity": "Severity",
+                    "cooldown_minutes": "Cooldown (min)",
+                    "enabled": "Status",
+                    "last_fired_at": "Last fired",
+                    "note": "Note",
+                }
+            )
+            st.subheader(f"Active Rules ({len(rules_view)})")
+            st.dataframe(
+                rules_view,
+                use_container_width=True,
+                hide_index=True,
+            )
+    except Exception as e:
+        st.info(
+            f"Alert rules unavailable: {e}. Run `sql/supabase_brief.sql` to "
+            "create the `alert_rules` / `alert_events` tables."
+        )
+
+    try:
+        events_df = pd.read_sql(
+            text(
+                "SELECT fired_at, ticker, kind, severity, price, message, "
+                "delivered, channels "
+                "FROM alert_events ORDER BY fired_at DESC LIMIT 100"
+            ),
+            engine,
+        )
+        if events_df.empty:
+            st.info("No alert events recorded yet.")
+        else:
+            events_view = events_df.copy()
+            events_view["ticker"] = events_view["ticker"].fillna("portfolio")
+            if "channels" in events_view.columns:
+                events_view["channels"] = events_view["channels"].map(
+                    lambda value: (
+                        ", ".join(str(item) for item in value)
+                        if isinstance(value, list)
+                        else ("" if value is None else str(value))
+                    )
+                )
+            events_view = events_view.rename(
+                columns={
+                    "fired_at": "Fired at",
+                    "ticker": "Ticker",
+                    "kind": "Type",
+                    "severity": "Severity",
+                    "price": "Price",
+                    "message": "Message",
+                    "delivered": "Delivered",
+                    "channels": "Channels",
+                }
+            )
+            st.subheader(f"Recent Events ({len(events_view)})")
+            st.dataframe(
+                events_view,
+                use_container_width=True,
+                hide_index=True,
+            )
+    except Exception as e:
+        st.info(
+            f"Alert events unavailable: {e}. Run `sql/supabase_brief.sql` to "
+            "create the `alert_events` table."
         )

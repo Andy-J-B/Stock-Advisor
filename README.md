@@ -33,7 +33,7 @@ Optional interactive menu:
 | `DATABASE_URL`         | Postgres connection string (Supabase) for `brief --persist` (direct connection URI) |
 | `DATABASE_REST_URL`    | Supabase PostgREST base URL (e.g. `https://<ref>.supabase.co/rest/v1`)              |
 | `SUPABASE_PUBLISHABLE_KEY` | Supabase **publishable** key (`sb_publishable_...`) for PostgREST inserts       |
-| `NOTIFY_WEBHOOK_URL`   | Discord/Slack/Telegram webhook for `brief --notify` and nightly-failure alerts      |
+| `NOTIFY_WEBHOOK_URL`   | Discord/Slack/Telegram webhook for `brief --notify`, `alerts` and failure alerts |
 | `SMTP_HOST`            | SMTP server for the daily newsletter (e.g. `smtp.gmail.com`)                              |
 | `SMTP_PORT`            | SMTP port (default `587` STARTTLS)                                                        |
 | `SMTP_USER`            | SMTP login (e.g. your Gmail address)                                                      |
@@ -65,6 +65,7 @@ Without `GEMINI_API_KEY`, commands fall back to locally-computed analysis.
 | `risk-report [--period 2y] [--benchmark TICKER] [--check] [--json]` | Actual-weight concentration, exposure, correlation/clustering, beta, VaR/CVaR, stress tests and limit breaches (`--check` exits non-zero on breach) |
 | `backtest [--strategy conviction\|top-buys\|trade-plans] [--start D] [--rebalance weekly] [--top 10] [--walk-forward] [--json]` | Event-driven long-only backtest with costs, benchmark/cash comparison and walk-forward top-N selection |
 | `calendar [--days 14] [--tickers ...] [--no-macro] [--json]` | Upcoming earnings, ex-dividend, dividend pay, split and curated US macro events (FOMC/CPI/GDP/jobs), with countdown flags |
+| `alerts <action> [...]` | Alert rules and intraday monitor: `add`, `list`, `remove`, `pause`, `resume`, `test`, `check [--dry-run] [--pull] [--persist]`, `mute`, `unmute`, `quiet-hours`, `events` |
 
 ### Portfolio Management
 
@@ -165,6 +166,50 @@ days, or too short for a fold) and missing data emit explicit warnings.
 python main.py backtest --strategy conviction --start 2020-01-01 --rebalance weekly --top 10
 python main.py backtest --strategy top-buys --walk-forward --top-grid 5,10,15
 ```
+
+### Alerts & intraday monitor (`alerts`)
+
+Alert rules live in SQLite (`alert_rule`, `alert_event`) and can be mirrored to
+Supabase (`alert_rules`, `alert_events`, `alert_settings`) so scheduled CI
+runners start from shared state. Rule types: `price_above`, `price_below`,
+`pct_move`, `stop_hit`, `target_hit`, `conviction_flip`, `rsi_overbought`,
+`rsi_oversold`, `volume_spike`, `earnings_tomorrow`, `ex_dividend_tomorrow`,
+`concentration_breach`, `drawdown_breach`. Ticker rules fire only when that
+ticker's exchange (NYSE for US symbols, TSX for `.TO`/`.NE`) is in its regular
+session (09:30–16:00 ET on a trading day); portfolio rules evaluate whenever
+either market is open.
+
+```bash
+python main.py alerts add --type price_above --ticker AAPL --threshold 200 --severity warning --cooldown 60
+python main.py alerts add --type stop_hit --ticker AAPL      # levels resolved from the trade plan
+python main.py alerts list [--active-only] [--json]
+python main.py alerts test 1 [--dry-run]
+python main.py alerts check --dry-run          # prints what would fire; sends/records nothing
+python main.py alerts check --pull --persist   # used by the intraday workflow
+python main.py alerts mute | unmute
+python main.py alerts quiet-hours --start 22:00 --end 07:00 --timezone America/Toronto
+python main.py alerts events [--limit 20] [--json]
+```
+
+Behaviour and guarantees:
+
+- **Cooldown per rule** — the same rule cannot fire twice within its
+  `--cooldown` window (minutes, default 60). Fired rules record
+  `last_fired_at` in SQLite/Supabase.
+- **Market-hours guard** — ticker alerts are skipped when the relevant
+  exchange is closed; `--now ISO-8601` overrides the evaluation timestamp.
+- **Failed data is not a trigger** — quote/history/plan/portfolio fetch errors
+  and missing data produce warnings and never a false `stop_hit`.
+- **Quiet hours / mute-all** — suppress evaluation during configured local time
+  windows or when muted (`alerts mute`, or the dashboard toggle).
+- **Delivery** — `NOTIFY_WEBHOOK_URL` (Discord `content` payload for Discord,
+  otherwise `text`) and optional SMTP email when `SMTP_HOST` is configured;
+  set `ALERTS_EMAIL=0` to skip email.
+- **CI:** `.github/workflows/intraday-alerts.yml` runs
+  `alerts check --pull --persist` every 30 minutes on weekdays
+  (`*/30 13-21 * * 1-5`) and on manual dispatch. It needs `DATABASE_REST_URL`,
+  `SUPABASE_PUBLISHABLE_KEY`, `NOTIFY_WEBHOOK_URL` and optional `SMTP_*`
+  secrets.
 
 ### Event calendar (`calendar`)
 
@@ -303,6 +348,7 @@ Stock-Advisor/
     ├── indicators.py       # RSI, MACD, Bollinger Bands, ATR, EMA (pure pandas)
     ├── risk.py             # VaR, CVaR, Sharpe, Sortino, Max Drawdown
     ├── event_calendar.py   # Earnings / dividend / split + curated macro calendar
+    ├── alerts.py           # Alert rules, intraday evaluation, cooldown, webhook/email delivery
     ├── optimizer.py        # PyPortfolioOpt wrapper + discrete allocation
     ├── features.py         # Lagged feature engineering (no lookahead bias)
     ├── ml_model.py         # LightGBM classifier (walk-forward CV, auto-retrain)
@@ -751,6 +797,6 @@ Fetches S&P 500 / TSX 60 constituents from Wikipedia (cached 7d), narrows the un
 .venv/bin/python -m pytest tests/ -v
 ```
 
-691 tests across 51 files: cache, database, migrations (v1→v2 backfill + reconciliation + failure restore), ledger (FIFO/LIFO/average, FX, splits, dividends, transfers), money rounding, portfolio facade, repositories/services, CLI ledger commands, setup, indicators, risk, optimizer, sentiment, features, ML model, anomaly detection, screener (pillar scores, risk flags, revisions, multi-factor ranking), brief (scores, market overview, enrichment + recommendations, Supabase ledger mirror), newsletter (render, exec summary, fundamentals, recipients, SMTP, preview), event calendar (corporate dates, macro schedule, earnings blackout), Canadian-to-US ticker mapping, and CLI helpers.
+717 tests across 53 files: cache, database, migrations (v1→v2 backfill + reconciliation + failure restore), ledger (FIFO/LIFO/average, FX, splits, dividends, transfers), money rounding, portfolio facade, repositories/services, CLI ledger commands, setup, indicators, risk, optimizer, sentiment, features, ML model, anomaly detection, screener (pillar scores, risk flags, revisions, multi-factor ranking), brief (scores, market overview, enrichment + recommendations, Supabase ledger mirror), newsletter (render, exec summary, fundamentals, recipients, SMTP, preview), event calendar (corporate dates, macro schedule, earnings blackout), alerts (rules, evaluation, cooldown, market hours, delivery, Supabase mirror), Canadian-to-US ticker mapping, and CLI helpers.
 
 CI: ruff lint + pytest with coverage (Python 3.12). `run_brief()` is headless-safe under CI/non-TTY (default risk allocation instead of the interactive setup prompt).

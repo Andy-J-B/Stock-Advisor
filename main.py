@@ -16,7 +16,7 @@ from rich.prompt import Confirm
 from src import setup, portfolio, advisor, config, data_client, __version__
 from src import risk, indicators, optimizer, features, ml_model, anomaly, ticker_map
 from src import screener, brief, newsletter, market_leaders, track_record, predictions
-from src import supabase_maintenance, market_calendar, planning, event_calendar
+from src import supabase_maintenance, market_calendar, planning, event_calendar, alerts
 from src.database import (
     get_watchlist,
     add_to_watchlist,
@@ -4062,6 +4062,425 @@ def risk_report_cmd(
 # ---------------------------------------------------------------------------
 # Commands – Backtesting
 # ---------------------------------------------------------------------------
+
+
+# ---------------------------------------------------------------------------
+# Commands – Alerts & intraday monitor (P0.3)
+# ---------------------------------------------------------------------------
+
+
+@app.command("alerts")
+def alerts_cmd(
+    action: str = typer.Argument(
+        "list",
+        help=(
+            "Action: add, list, remove, pause, resume, test, check, mute, "
+            "unmute, quiet-hours, events."
+        ),
+    ),
+    target: Optional[str] = typer.Argument(
+        None, help="Rule id for remove, pause, resume or test."
+    ),
+    ticker: Optional[str] = typer.Option(
+        None, "--ticker", "-t", help="Ticker for add (omit for portfolio rules)."
+    ),
+    rule_type: Optional[str] = typer.Option(
+        None, "--type", help="Alert type such as price_above or stop_hit."
+    ),
+    threshold: Optional[float] = typer.Option(
+        None, "--threshold", help="Threshold value for the rule."
+    ),
+    severity: Optional[str] = typer.Option(
+        None, "--severity", help="Severity: info, warning or critical."
+    ),
+    cooldown: int = typer.Option(
+        60, "--cooldown", help="Minutes before the same rule may fire again."
+    ),
+    note: str = typer.Option("", "--note", help="Optional note stored with the rule."),
+    params_json: Optional[str] = typer.Option(
+        None, "--params", help="JSON object with extra rule parameters."
+    ),
+    resume: bool = typer.Option(
+        False, "--resume", help="With pause, re-enable the rule instead."
+    ),
+    dry_run: bool = typer.Option(
+        False,
+        "--dry-run",
+        help="Show what would fire without sending or persisting (check/test).",
+    ),
+    as_json: bool = typer.Option(False, "--json", help="Emit machine-readable JSON."),
+    pull: bool = typer.Option(
+        False, "--pull", help="Pull rules/settings/events from Supabase (check)."
+    ),
+    persist: bool = typer.Option(
+        False, "--persist", help="Mirror fired events and rule state (check)."
+    ),
+    now: Optional[str] = typer.Option(
+        None, "--now", help="Override evaluation timestamp (ISO-8601, check)."
+    ),
+    active_only: bool = typer.Option(
+        False, "--active-only", help="Hide paused rules in the list."
+    ),
+    limit: int = typer.Option(20, "--limit", help="Number of recent events to show."),
+    start: Optional[str] = typer.Option(
+        None, "--start", help="Quiet-hours start in HH:MM (quiet-hours)."
+    ),
+    end: Optional[str] = typer.Option(
+        None, "--end", help="Quiet-hours end in HH:MM (quiet-hours)."
+    ),
+    timezone: Optional[str] = typer.Option(
+        None, "--timezone", help="IANA timezone for quiet hours (quiet-hours)."
+    ),
+    clear: bool = typer.Option(
+        False, "--clear", help="Clear configured quiet hours (quiet-hours)."
+    ),
+):
+    """Manage alert rules, test delivery, run the intraday check and control mute/quiet hours."""
+    action_key = (action or "list").strip().lower().replace("_", "-")
+    aliases = {"ls": "list", "rm": "remove", "enable": "resume"}
+    action_key = aliases.get(action_key, action_key)
+    valid = {
+        "add",
+        "list",
+        "remove",
+        "pause",
+        "resume",
+        "test",
+        "check",
+        "mute",
+        "unmute",
+        "quiet-hours",
+        "events",
+    }
+    if action_key not in valid:
+        console.print(
+            f"[red]Unknown alerts action {action!r}.[/red] "
+            f"Valid actions: {', '.join(sorted(valid))}."
+        )
+        raise typer.Exit(code=1)
+
+    def _rule_id() -> int:
+        if target is None or not str(target).strip():
+            console.print(f"[red]Rule id required for alerts {action_key}.[/red]")
+            raise typer.Exit(code=1)
+        try:
+            return int(str(target).strip())
+        except ValueError:
+            console.print(f"[red]Rule id must be an integer, got {target!r}.[/red]")
+            raise typer.Exit(code=1) from None
+
+    try:
+        if action_key == "add":
+            params = None
+            if params_json:
+                try:
+                    parsed = json.loads(params_json)
+                except ValueError as exc:
+                    raise ValueError(f"--params is not valid JSON: {exc}") from None
+                if not isinstance(parsed, dict):
+                    raise ValueError("--params must be a JSON object.")
+                params = parsed
+            rule = alerts.create_rule(
+                kind=rule_type or "",
+                ticker=ticker,
+                threshold=threshold,
+                severity=severity,
+                cooldown_minutes=cooldown,
+                note=note,
+                params=params,
+            )
+            data = alerts.rule_to_dict(rule)
+            if as_json:
+                typer.echo(json.dumps(data, indent=2, default=str))
+                return
+            scope = data["ticker"] or "portfolio"
+            console.print(
+                f"[green]Added alert rule #{data['id']}:[/green] {scope} "
+                f"{data['kind']} (threshold {data['threshold_text']}, "
+                f"{data['severity']}, cooldown {data['cooldown_minutes']}m, "
+                f"enabled={data['enabled']})."
+            )
+            return
+
+        if action_key == "list":
+            rules = alerts.list_rules(include_disabled=not active_only)
+            data = [alerts.rule_to_dict(rule) for rule in rules]
+            if as_json:
+                typer.echo(json.dumps(data, indent=2, default=str))
+                return
+            if not data:
+                console.print("[yellow]No alert rules configured.[/yellow]")
+                console.print(
+                    "[dim]Add one with: python main.py alerts add --type price_above "
+                    "--ticker AAPL --threshold 200[/dim]"
+                )
+            else:
+                table = Table(
+                    title=f"Alert Rules ({len(data)})",
+                    border_style="bright_blue",
+                )
+                table.add_column("ID", justify="right")
+                table.add_column("Ticker", style="bold cyan")
+                table.add_column("Type")
+                table.add_column("Threshold", justify="right")
+                table.add_column("Severity")
+                table.add_column("Cooldown", justify="right")
+                table.add_column("Status")
+                table.add_column("Last fired")
+                table.add_column("Note")
+                for item in data:
+                    table.add_row(
+                        str(item["id"]),
+                        str(item["ticker"] or "portfolio"),
+                        str(item["kind"]),
+                        str(item["threshold_text"]),
+                        str(item["severity"]),
+                        f"{item['cooldown_minutes']}m",
+                        "active" if item["enabled"] else "paused",
+                        str(item["last_fired_at"] or "-"),
+                        str(item["note"] or ""),
+                    )
+                console.print(table)
+            settings = alerts.load_alert_settings()
+            quiet = (
+                f"{settings['quiet_start']}-{settings['quiet_end']} "
+                f"({settings['timezone']})"
+                if settings.get("quiet_start")
+                else "off"
+            )
+            console.print(
+                f"[dim]Mute all: {'on' if settings.get('mute_all') else 'off'} | "
+                f"Quiet hours: {quiet}[/dim]"
+            )
+            return
+
+        if action_key == "remove":
+            rule_id = _rule_id()
+            removed = alerts.remove_rule(rule_id)
+            if not removed:
+                console.print(f"[red]Alert rule #{rule_id} not found.[/red]")
+                raise typer.Exit(code=1)
+            if as_json:
+                typer.echo(json.dumps({"removed": rule_id}, indent=2))
+                return
+            console.print(f"[green]Removed alert rule #{rule_id}.[/green]")
+            return
+
+        if action_key in ("pause", "resume"):
+            rule_id = _rule_id()
+            enabled = action_key == "resume" or bool(resume)
+            rule = alerts.set_rule_enabled(rule_id, enabled)
+            data = alerts.rule_to_dict(rule)
+            if as_json:
+                typer.echo(json.dumps(data, indent=2, default=str))
+                return
+            state = "Resumed" if enabled else "Paused"
+            console.print(f"[green]{state} alert rule #{rule_id}.[/green]")
+            return
+
+        if action_key == "test":
+            rule_id = _rule_id()
+            result = alerts.test_rule(rule_id, dry_run=dry_run)
+            if as_json:
+                typer.echo(json.dumps(result, indent=2, default=str))
+            else:
+                console.print(result["message"])
+                delivery = result.get("delivery") or {}
+                if dry_run:
+                    console.print(
+                        "[yellow]Dry run — no notification was sent.[/yellow]"
+                    )
+                elif result.get("ok"):
+                    channels = ", ".join(delivery.get("channels") or [])
+                    console.print(
+                        f"[green]Test notification delivered"
+                        f"{' via ' + channels if channels else ''}.[/green]"
+                    )
+                elif not delivery.get("attempted"):
+                    console.print(
+                        "[yellow]No notification channel configured "
+                        "(set NOTIFY_WEBHOOK_URL or SMTP_HOST/SMTP_USER/SMTP_PASSWORD).[/yellow]"
+                    )
+                else:
+                    console.print(
+                        "[red]Test notification delivery failed.[/red]"
+                    )
+            if not dry_run and not result.get("ok"):
+                raise typer.Exit(code=1)
+            return
+
+        if action_key == "check":
+            report = alerts.check_alerts(
+                now=now,
+                dry_run=dry_run,
+                pull=pull,
+                persist=persist and not dry_run,
+            )
+            if as_json:
+                typer.echo(json.dumps(report, indent=2, default=str))
+                return
+            if report.get("suppressed"):
+                console.print(
+                    f"[yellow]Alert check suppressed: {report['suppressed']}.[/yellow]"
+                )
+                return
+            mode = " (dry run)" if dry_run else ""
+            console.print(
+                f"[bold]Alert check{mode} — {report['checked_at']}[/bold] "
+                f"(rules={report['rules_total']}, evaluated={report['evaluated']}, "
+                f"triggered={report['triggered']})"
+            )
+            if report.get("cooldowns"):
+                cooled = ", ".join(
+                    f"#{item['rule_id']} {item['remaining_minutes']}m"
+                    for item in report["cooldowns"]
+                )
+                console.print(f"[dim]Cooldown skip: {cooled}[/dim]")
+            if report.get("skipped"):
+                console.print(
+                    f"[dim]Market-closed skips: {len(report['skipped'])}[/dim]"
+                )
+            rows = report.get("would_fire") if dry_run else report.get("fired")
+            if rows:
+                table = Table(
+                    title=(
+                        "Would Fire (dry run)" if dry_run else "Fired Alerts"
+                    ),
+                    border_style="bright_blue",
+                )
+                table.add_column("Rule", justify="right")
+                table.add_column("Ticker", style="bold cyan")
+                table.add_column("Type")
+                table.add_column("Severity")
+                table.add_column("Price", justify="right")
+                if not dry_run:
+                    table.add_column("Delivered")
+                    table.add_column("Channels")
+                table.add_column("Message")
+                for item in rows:
+                    price = item.get("price")
+                    price_text = f"{float(price):,.2f}" if price is not None else "-"
+                    row = [
+                        str(item.get("rule_id", "")),
+                        str(item.get("ticker") or "portfolio"),
+                        str(item.get("kind") or ""),
+                        str(item.get("severity") or ""),
+                        price_text,
+                    ]
+                    if not dry_run:
+                        row.extend(
+                            [
+                                "yes" if item.get("delivered") else "no",
+                                ", ".join(item.get("channels") or []) or "-",
+                            ]
+                        )
+                    row.append(str(item.get("message") or ""))
+                    table.add_row(*row)
+                console.print(table)
+                if dry_run:
+                    console.print(
+                        "[yellow]Dry run — no alerts were sent or recorded.[/yellow]"
+                    )
+            elif not report.get("triggered"):
+                console.print("[dim]No active alert conditions triggered.[/dim]")
+            delivery = report.get("delivery")
+            if delivery and not dry_run:
+                if delivery.get("delivered"):
+                    console.print(
+                        "[green]Delivered via "
+                        f"{', '.join(delivery.get('channels') or []) or 'notification'}."
+                        "[/green]"
+                    )
+                elif delivery.get("attempted"):
+                    console.print("[red]Alert delivery failed.[/red]")
+                else:
+                    console.print(
+                        "[yellow]No notification channel configured "
+                        "(set NOTIFY_WEBHOOK_URL or SMTP_HOST/SMTP_USER/SMTP_PASSWORD).[/yellow]"
+                    )
+            for warning in report.get("warnings") or []:
+                console.print(f"[yellow]! {warning}[/yellow]")
+            return
+
+        if action_key in ("mute", "unmute"):
+            desired = action_key == "mute"
+            settings = alerts.update_alert_settings({"mute_all": desired})
+            if as_json:
+                typer.echo(json.dumps(settings, indent=2, default=str))
+                return
+            console.print(
+                "[green]All alerts muted.[/green]"
+                if desired
+                else "[green]Alerts unmuted.[/green]"
+            )
+            return
+
+        if action_key == "quiet-hours":
+            if clear:
+                updates: dict[str, Any] = {"quiet_start": "", "quiet_end": ""}
+                if timezone is not None:
+                    updates["timezone"] = timezone
+            else:
+                if not start or not end:
+                    raise ValueError(
+                        "Quiet hours require both --start HH:MM and --end HH:MM "
+                        "(or pass --clear)."
+                    )
+                updates = {"quiet_start": start, "quiet_end": end}
+                if timezone is not None:
+                    updates["timezone"] = timezone
+            settings = alerts.update_alert_settings(updates)
+            if as_json:
+                typer.echo(json.dumps(settings, indent=2, default=str))
+                return
+            if settings.get("quiet_start"):
+                console.print(
+                    f"[green]Quiet hours: {settings['quiet_start']}–"
+                    f"{settings['quiet_end']} ({settings['timezone']}).[/green]"
+                )
+            else:
+                console.print("[green]Quiet hours cleared.[/green]")
+            return
+
+        if action_key == "events":
+            events = alerts.recent_events(limit=max(1, int(limit)))
+            if as_json:
+                typer.echo(json.dumps(events, indent=2, default=str))
+                return
+            if not events:
+                console.print("[yellow]No alert events recorded yet.[/yellow]")
+                return
+            table = Table(
+                title=f"Recent Alert Events ({len(events)})",
+                border_style="bright_blue",
+            )
+            table.add_column("Time", style="cyan")
+            table.add_column("Rule", justify="right")
+            table.add_column("Ticker", style="bold cyan")
+            table.add_column("Type")
+            table.add_column("Severity")
+            table.add_column("Price", justify="right")
+            table.add_column("Delivered")
+            table.add_column("Channels")
+            table.add_column("Message")
+            for item in events:
+                price = item.get("price")
+                table.add_row(
+                    str(item.get("fired_at") or ""),
+                    str(item.get("rule_id") or "-"),
+                    str(item.get("ticker") or "portfolio"),
+                    str(item.get("kind") or ""),
+                    str(item.get("severity") or ""),
+                    f"{float(price):,.2f}" if price is not None else "-",
+                    "yes" if item.get("delivered") else "no",
+                    ", ".join(item.get("channels") or []) or "-",
+                    str(item.get("message") or ""),
+                )
+            console.print(table)
+            return
+    except ValueError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=1) from None
 
 
 # ---------------------------------------------------------------------------

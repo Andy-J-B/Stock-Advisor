@@ -735,3 +735,75 @@ create policy "allow update" on trade_plans
     for update using (true) with check (true);
 create policy "allow delete" on trade_plans
     for delete using (true);
+
+-- ---------------------------------------------------------------------------
+-- Alerts (P0.3; written by `alerts` CLI and the intraday monitor workflow)
+-- ---------------------------------------------------------------------------
+
+create table if not exists alert_rules (
+    id                bigserial primary key,
+    ticker            text,
+    kind              text not null,
+    threshold         numeric,
+    severity          text not null default 'warning',
+    cooldown_minutes  integer not null default 60,
+    enabled           boolean not null default true,
+    note              text,
+    params            jsonb not null default '{}'::jsonb,
+    created_at        timestamptz not null default now(),
+    last_fired_at     timestamptz
+);
+create index if not exists idx_alert_rules_enabled on alert_rules (enabled);
+create index if not exists idx_alert_rules_ticker on alert_rules (ticker);
+
+create table if not exists alert_events (
+    id          bigserial primary key,
+    rule_id     bigint references alert_rules(id) on delete set null,
+    ticker      text,
+    kind        text not null,
+    fired_at    timestamptz not null default now(),
+    severity    text not null default 'warning',
+    price       numeric,
+    message     text not null,
+    delivered   boolean not null default false,
+    channels    jsonb not null default '[]'::jsonb,
+    details     jsonb not null default '{}'::jsonb
+);
+create index if not exists idx_alert_events_rule_fired
+    on alert_events (rule_id, fired_at desc);
+create index if not exists idx_alert_events_fired_at
+    on alert_events (fired_at desc);
+
+create table if not exists alert_settings (
+    key         text primary key,
+    value       text,
+    updated_at  timestamptz not null default now()
+);
+
+alter table alert_rules    enable row level security;
+alter table alert_events   enable row level security;
+alter table alert_settings enable row level security;
+
+create policy "allow read" on alert_rules for select using (true);
+create policy "allow write" on alert_rules
+    for insert with check (true);
+create policy "allow update" on alert_rules
+    for update using (true) with check (true);
+create policy "allow delete" on alert_rules
+    for delete using (true);
+
+create policy "allow read" on alert_events for select using (true);
+create policy "allow write" on alert_events
+    for insert with check (true);
+create policy "allow update" on alert_events
+    for update using (true) with check (true);
+create policy "allow delete" on alert_events
+    for delete using (true);
+
+create policy "allow read" on alert_settings for select using (true);
+create policy "allow write" on alert_settings
+    for insert with check (true);
+create policy "allow update" on alert_settings
+    for update using (true) with check (true);
+create policy "allow delete" on alert_settings
+    for delete using (true);

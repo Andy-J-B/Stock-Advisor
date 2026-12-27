@@ -72,6 +72,7 @@ GROUPS: dict[str, list[str]] = {
         "optimize-portfolio",
         "predict",
         "advisor-chat",
+        "alerts",
     ],
     "Screens & Brief": [
         "top-buys",
@@ -92,6 +93,7 @@ NEW_COMMANDS = {
     "newsletter",
     "advisor-chat",
     "dashboard",
+    "alerts",
 }
 
 EXAMPLES: dict[str, str] = {
@@ -138,6 +140,14 @@ EXAMPLES: dict[str, str] = {
     ),
     "advisor-chat": (
         'advisor-chat AAPL\nadvisor-chat VISA.NE --question "Should I trim?"'
+    ),
+    "alerts": (
+        "alerts add --type price_above --ticker AAPL --threshold 200\n"
+        "alerts add --type stop_hit --ticker AAPL\n"
+        "alerts check --dry-run\n"
+        "alerts test 1\n"
+        "alerts mute\n"
+        "alerts quiet-hours --start 22:00 --end 07:00 --timezone America/Toronto"
     ),
     "history": (
         "history --account USD\n"

@@ -101,3 +101,27 @@ def test_update_risk_settings_rejects_invalid_values():
         config.update_risk_settings({"max_position_pct": 120})
     with pytest.raises(ValueError, match="Unknown"):
         config.update_risk_settings({"nope": 1})
+
+
+def test_load_risk_settings_includes_portfolio_limits():
+    limits = config.load_risk_settings()
+    assert limits["max_top5_pct"] == 60.0
+    assert limits["max_currency_pct"] == 90.0
+    assert limits["max_cluster_pct"] == 35.0
+    assert limits["max_beta"] == 1.5
+    assert limits["max_drawdown_pct"] == 25.0
+    assert limits["var_95_limit_pct"] == 5.0
+    assert limits["cluster_correlation"] == 0.7
+
+
+def test_update_risk_settings_validates_cluster_correlation_and_beta():
+    updated = config.update_risk_settings(
+        {"max_beta": 1.2, "var_95_limit_pct": 4.0, "cluster_correlation": 0.8}
+    )
+    assert updated["max_beta"] == 1.2
+    assert updated["var_95_limit_pct"] == 4.0
+    assert updated["cluster_correlation"] == 0.8
+    with pytest.raises(ValueError, match="cluster_correlation"):
+        config.update_risk_settings({"cluster_correlation": 1.5})
+    with pytest.raises(ValueError, match="positive"):
+        config.update_risk_settings({"max_beta": -1})

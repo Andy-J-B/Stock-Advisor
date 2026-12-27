@@ -1133,6 +1133,46 @@ def settings(
         "--min-cash",
         help="Minimum % of net worth kept in cash (default 5).",
     ),
+    min_rr: float = typer.Option(
+        None,
+        "--min-rr",
+        help="Minimum reward:risk ratio for trade plans (default 2).",
+    ),
+    max_top5: float = typer.Option(
+        None,
+        "--max-top5",
+        help="Max %% of net worth in the top 5 positions (default 60).",
+    ),
+    max_currency: float = typer.Option(
+        None,
+        "--max-currency",
+        help="Max %% of net worth in one currency, cash included (default 90).",
+    ),
+    max_cluster: float = typer.Option(
+        None,
+        "--max-cluster",
+        help="Max %% of net worth in one correlated cluster (default 35).",
+    ),
+    max_beta: float = typer.Option(
+        None,
+        "--max-beta",
+        help="Max portfolio beta vs benchmark (default 1.5).",
+    ),
+    max_drawdown: float = typer.Option(
+        None,
+        "--max-drawdown",
+        help="Max %% raw snapshot drawdown before warning (default 25).",
+    ),
+    var_95_limit: float = typer.Option(
+        None,
+        "--var-95-limit",
+        help="Max 95%% daily VaR loss %% of net worth before warning (default 5).",
+    ),
+    cluster_correlation: float = typer.Option(
+        None,
+        "--cluster-correlation",
+        help="Correlation threshold used to form clusters (default 0.70).",
+    ),
 ):
     """View or update your advisor risk allocation and trade-plan risk limits."""
     current = config.load_settings()
@@ -1195,6 +1235,14 @@ def settings(
         "max_position_pct": max_position,
         "max_sector_pct": max_sector,
         "min_cash_pct": min_cash,
+        "min_rr": min_rr,
+        "max_top5_pct": max_top5,
+        "max_currency_pct": max_currency,
+        "max_cluster_pct": max_cluster,
+        "max_beta": max_beta,
+        "max_drawdown_pct": max_drawdown,
+        "var_95_limit_pct": var_95_limit,
+        "cluster_correlation": cluster_correlation,
     }
     risk_updates = {k: v for k, v in risk_updates.items() if v is not None}
     if risk_updates:
@@ -1215,6 +1263,30 @@ def settings(
     risk_table.add_row("Min cash reserve", f"{limits['min_cash_pct']:g}% of net worth")
     risk_table.add_row("Min reward:risk", f"{limits['min_rr']:g}:1")
     console.print(risk_table)
+
+    portfolio_table = Table(title="Portfolio Risk Limits (risk-report --check)")
+    portfolio_table.add_column("Setting", style="cyan")
+    portfolio_table.add_column("Value", justify="right", style="green")
+    portfolio_table.add_row(
+        "Max top 5 positions", f"{limits['max_top5_pct']:g}% of net worth"
+    )
+    portfolio_table.add_row(
+        "Max currency exposure", f"{limits['max_currency_pct']:g}% of net worth"
+    )
+    portfolio_table.add_row(
+        "Max correlated cluster", f"{limits['max_cluster_pct']:g}% of net worth"
+    )
+    portfolio_table.add_row(
+        "Cluster correlation threshold", f"{limits['cluster_correlation']:g}"
+    )
+    portfolio_table.add_row("Max portfolio beta", f"{limits['max_beta']:g}")
+    portfolio_table.add_row(
+        "Max raw snapshot drawdown", f"{limits['max_drawdown_pct']:g}%"
+    )
+    portfolio_table.add_row(
+        "Max 95% daily VaR loss", f"{limits['var_95_limit_pct']:g}% of net worth"
+    )
+    console.print(portfolio_table)
 
 
 @app.command()
@@ -3652,6 +3724,274 @@ def attribution_cmd(
 
     for warning in report.get("warnings") or []:
         console.print(f"[yellow]! {warning}[/yellow]")
+
+
+def _risk_report_jsonable(report: dict) -> dict:
+    """Make the correlation DataFrame JSON-serializable without NaN."""
+    import math
+
+    payload = dict(report)
+    corr = dict(payload.get("correlation") or {})
+    matrix = corr.get("matrix")
+    if matrix is not None and hasattr(matrix, "to_dict"):
+        as_dict: dict[str, dict[str, float | None]] = {}
+        for row in matrix.index:
+            as_dict[str(row)] = {}
+            for col in matrix.columns:
+                try:
+                    value = float(matrix.loc[row, col])
+                except (TypeError, ValueError):
+                    value = float("nan")
+                as_dict[str(row)][str(col)] = (
+                    None if math.isnan(value) or math.isinf(value) else value
+                )
+        corr["matrix"] = as_dict
+        payload["correlation"] = corr
+    return payload
+
+
+@app.command("risk-report")
+def risk_report_cmd(
+    period: str = typer.Option(
+        "2y",
+        "--period",
+        "-p",
+        help="History window for correlation/beta/VaR: 30d, 6m, 1y, 2y, ytd or max.",
+    ),
+    benchmark: str = typer.Option(
+        None,
+        "--benchmark",
+        "-b",
+        help="Benchmark ticker; default blends US/CA benchmarks by currency exposure.",
+    ),
+    check: bool = typer.Option(
+        False,
+        "--check",
+        help="Exit non-zero when any configured risk limit is breached.",
+    ),
+    as_json: bool = typer.Option(
+        False, "--json", help="Emit machine-readable JSON."
+    ),
+):
+    """Actual-weight concentration, exposure, correlation, beta, VaR and stress limits."""
+    from src import performance_report
+    from src import risk_report as risk_report_mod
+
+    try:
+        performance_report.parse_period(period)
+    except ValueError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=1)
+
+    with console.status("[bold cyan]Computing risk report...[/bold cyan]"):
+        report = risk_report_mod.report_with_local_limits(
+            period=period, benchmark=benchmark
+        )
+
+    breaches = report.get("breaches") or []
+    if as_json:
+        typer.echo(
+            json.dumps(_risk_report_jsonable(report), indent=2, default=str)
+        )
+        if check and breaches:
+            raise typer.Exit(code=1)
+        return
+
+    conc = report.get("concentration") or {}
+    summary = Table(
+        title=f"Risk Report — {report.get('date')}",
+        border_style="bright_blue",
+    )
+    summary.add_column("Metric", style="bold cyan")
+    summary.add_column("Value", justify="right")
+    summary.add_row("Net worth (CAD)", _fmt_money(report.get("net_worth_cad")))
+    summary.add_row("Invested (CAD)", _fmt_money(report.get("invested_cad")))
+    summary.add_row("Cash", _fmt_money(report.get("cash_cad")))
+    summary.add_row("Largest position", f"{conc.get('largest_weight_pct', 0.0):.1f}%")
+    summary.add_row("Top 1 / 5 / 10", f"{conc.get('top1_pct', 0.0):.1f}% / "
+                    f"{conc.get('top5_pct', 0.0):.1f}% / {conc.get('top10_pct', 0.0):.1f}%")
+    summary.add_row("HHI / effective holdings", f"{conc.get('hhi', 0.0):.3f} / "
+                    f"{conc.get('effective_holdings', 0.0):.1f}")
+    summary.add_row("Cash reserve", f"{conc.get('cash_weight_pct', 0.0):.1f}%")
+    console.print(summary)
+
+    exposure_table = Table(title="Exposure (CAD)", border_style="bright_blue")
+    exposure_table.add_column("Dimension", style="bold cyan")
+    exposure_table.add_column("Group")
+    exposure_table.add_column("Value", justify="right")
+    exposure_table.add_column("Weight", justify="right")
+    for dimension in ("sector", "country", "currency", "asset_type"):
+        for row in (report.get("exposures") or {}).get(dimension) or []:
+            exposure_table.add_row(
+                dimension.replace("_", " ").title(),
+                str(row.get("group")),
+                _fmt_money(row.get("value_cad")),
+                f"{row.get('pct', 0.0):.1f}%",
+            )
+    console.print(exposure_table)
+
+    corr = report.get("correlation") or {}
+    if corr.get("available"):
+        pairs = corr.get("pairs") or []
+        if pairs:
+            corr_table = Table(
+                title=f"Return correlations (top pairs, {corr.get('observations', 0)} days)",
+                border_style="bright_blue",
+            )
+            corr_table.add_column("Pair", style="bold")
+            corr_table.add_column("Correlation", justify="right")
+            corr_table.add_column("Observations", justify="right")
+            for pair in pairs[:10]:
+                corr_table.add_row(
+                    f"{pair['a']} / {pair['b']}",
+                    f"{pair['correlation']:+.2f}",
+                    str(pair.get("observations", 0)),
+                )
+            console.print(corr_table)
+        clusters = corr.get("clusters") or []
+        if clusters:
+            cluster_table = Table(
+                title="Correlated clusters (hidden concentration)",
+                border_style="bright_blue",
+            )
+            cluster_table.add_column("Tickers", style="bold")
+            cluster_table.add_column("Combined weight", justify="right")
+            cluster_table.add_column("Avg correlation", justify="right")
+            for cluster in clusters:
+                cluster_table.add_row(
+                    ", ".join(cluster.get("tickers") or []),
+                    f"{cluster.get('combined_weight_pct', 0.0):.1f}%",
+                    f"{cluster.get('avg_correlation', 0.0):.2f}",
+                )
+            console.print(cluster_table)
+    else:
+        console.print(
+            f"[yellow]Correlation unavailable: {corr.get('reason', 'insufficient data')}[/yellow]"
+        )
+
+    beta = report.get("beta") or {}
+    var = report.get("risk") or {}
+    sensitivity = Table(title="Market sensitivity", border_style="bright_blue")
+    sensitivity.add_column("Metric", style="bold cyan")
+    sensitivity.add_column("Value", justify="right")
+    if beta.get("available") and beta.get("portfolio") is not None:
+        beta_note = (
+            f" (estimated, {beta.get('source', 'weighted')})"
+            if beta.get("estimated")
+            else " (regression vs benchmark)"
+        )
+        sensitivity.add_row(
+            f"Portfolio beta vs {beta.get('benchmark', 'benchmark')}",
+            f"{beta.get('portfolio'):.2f}{beta_note}",
+        )
+    else:
+        sensitivity.add_row(
+            "Portfolio beta",
+            f"Unavailable — {beta.get('reason', 'insufficient history')}",
+        )
+    market_stress = next(
+        (
+            row
+            for row in report.get("stress_tests") or []
+            if row.get("key") == "market_minus_10"
+        ),
+        None,
+    )
+    if market_stress:
+        sensitivity.add_row(
+            "Estimated loss for market -10%",
+            f"{_fmt_money(market_stress.get('pnl_cad'))} "
+            f"({market_stress.get('pnl_pct', 0.0):+.2f}%)",
+        )
+    if var.get("available"):
+        sensitivity.add_row(
+            "VaR 95% / CVaR 95% (daily, actual weights)",
+            f"{var.get('var_95_pct', 0.0):.2f}% / {var.get('cvar_95_pct', 0.0):.2f}% "
+            f"(loss {_fmt_money(var.get('var_95_cad'))} / {_fmt_money(var.get('cvar_95_cad'))})",
+        )
+        sensitivity.add_row(
+            "VaR 99% / CVaR 99% (daily, actual weights)",
+            f"{var.get('var_99_pct', 0.0):.2f}% / {var.get('cvar_99_pct', 0.0):.2f}% "
+            f"(loss {_fmt_money(var.get('var_99_cad'))} / {_fmt_money(var.get('cvar_99_cad'))})",
+        )
+        sensitivity.add_row(
+            "VaR/CVaR history coverage",
+            f"{var.get('coverage_pct', 0.0):.1f}% of net worth "
+            f"({var.get('observations', 0)} days)",
+        )
+    else:
+        sensitivity.add_row(
+            "VaR / CVaR", f"Unavailable — {var.get('reason', 'insufficient history')}"
+        )
+    drawdown = report.get("drawdown") or {}
+    if drawdown.get("max_drawdown_pct") is not None:
+        sensitivity.add_row(
+            "Max net-worth drawdown (raw snapshots)",
+            f"{drawdown.get('max_drawdown_pct', 0.0):.1f}%",
+        )
+    console.print(sensitivity)
+
+    stress = report.get("stress_tests") or []
+    if stress:
+        stress_table = Table(
+            title="Stress tests (estimates only)",
+            border_style="bright_blue",
+        )
+        stress_table.add_column("Scenario", style="bold")
+        stress_table.add_column("P&L (CAD)", justify="right")
+        stress_table.add_column("% net worth", justify="right")
+        stress_table.add_column("Assumptions", max_width=70)
+        for row in stress:
+            stress_table.add_row(
+                str(row.get("label", "")),
+                _fmt_money(row.get("pnl_cad")),
+                f"{row.get('pnl_pct', 0.0):+.2f}%",
+                str(row.get("assumptions", "")),
+            )
+        console.print(stress_table)
+        console.print(
+            "[dim]Stress figures are estimates with stated assumptions, not "
+            "forecasts or guarantees.[/dim]"
+        )
+
+    if breaches:
+        breach_table = Table(
+            title=f"Risk limit breaches ({len(breaches)})",
+            border_style="red",
+        )
+        breach_table.add_column("Severity", style="bold")
+        breach_table.add_column("Breach", style="bold cyan")
+        breach_table.add_column("Current", justify="right")
+        breach_table.add_column("Threshold", justify="right")
+        breach_table.add_column("Detail")
+        for item in breaches:
+            unit = item.get("unit", "")
+            current = item.get("current")
+            limit = item.get("limit")
+            current_str = (
+                f"{current:.2f}{unit}" if isinstance(current, (int, float)) else str(current)
+            )
+            limit_str = (
+                f"{limit:.2f}{unit}" if isinstance(limit, (int, float)) else str(limit)
+            )
+            severity = str(item.get("severity", "warning"))
+            color = "red" if severity == "critical" else "yellow"
+            breach_table.add_row(
+                f"[{color}]{severity}[/{color}]",
+                str(item.get("label", item.get("key", ""))),
+                current_str,
+                limit_str,
+                str(item.get("message", "")),
+            )
+        console.print(breach_table)
+    else:
+        console.print("[green]No configured risk limits breached.[/green]")
+
+    for warning in report.get("warnings") or []:
+        console.print(f"[yellow]! {warning}[/yellow]")
+
+    if check and breaches:
+        raise typer.Exit(code=1)
 
 
 # ---------------------------------------------------------------------------

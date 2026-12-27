@@ -1,0 +1,817 @@
+"""Portfolio risk report and limit checks (P0.5).
+
+Combines actual position weights (CAD, cash included), price-history
+correlations, beta, historical-simulation VaR/CVaR, stress estimates and the
+configurable limits in :mod:`src.config`.  The pure builder is shared by the
+``risk-report`` CLI and the dashboard's Risk Limits tab.
+"""
+
+from __future__ import annotations
+
+import logging
+from datetime import date, timedelta
+from typing import Any, Callable, Iterable, Mapping
+
+import pandas as pd
+
+from src import risk as risk_math
+from src.config import DEFAULT_RISK_SETTINGS, load_risk_settings
+from src.instruments import infer_currency
+
+log = logging.getLogger(__name__)
+
+MIN_OBSERVATIONS = 30
+MIN_VAR_OBSERVATIONS = 20
+
+
+def _to_float(value: Any, default: float = 0.0) -> float:
+    try:
+        if value is None or pd.isna(value):
+            return default
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _price_series_to_series(points: Any) -> pd.Series:
+    if points is None:
+        return pd.Series(dtype=float)
+    if isinstance(points, pd.Series):
+        series = pd.to_numeric(points, errors="coerce").dropna()
+        try:
+            series.index = pd.to_datetime(series.index).normalize()
+        except Exception:
+            pass
+        return series[series > 0].sort_index()
+    if isinstance(points, pd.DataFrame):
+        if "Close" in points.columns:
+            return _price_series_to_series(points["Close"])
+        if not points.empty:
+            return _price_series_to_series(points.iloc[:, 0])
+        return pd.Series(dtype=float)
+    try:
+        index = [pd.Timestamp(item[0]).normalize() for item in points]
+        values = [float(item[1]) for item in points]
+    except Exception:
+        return pd.Series(dtype=float)
+    series = pd.Series(values, index=index).dropna()
+    return series[series > 0].sort_index()
+
+
+def _convert_points_usd_to_cad(
+    points: Any,
+    fx_points: Iterable[tuple[date, float]] | None,
+    usd_cad_fallback: float = 1.35,
+) -> list[tuple[date, float]]:
+    """Convert USD price points to CAD using the latest FX rate on/before each date."""
+    series = _price_series_to_series(points)
+    if series.empty:
+        return []
+    fx: list[tuple[date, float]] = []
+    for item in fx_points or []:
+        try:
+            when = pd.Timestamp(item[0]).date()
+            rate = float(item[1])
+            if rate > 0:
+                fx.append((when, rate))
+        except Exception:
+            continue
+    fx.sort(key=lambda item: item[0])
+    out: list[tuple[date, float]] = []
+    for idx, value in series.items():
+        when = idx.date() if hasattr(idx, "date") else pd.Timestamp(idx).date()
+        rate = usd_cad_fallback if usd_cad_fallback > 0 else 1.35
+        for fx_date, fx_rate in fx:
+            if fx_date <= when:
+                rate = fx_rate
+            else:
+                break
+        out.append((when, float(value) * rate))
+    return out
+
+
+def _sector_group_label(value: Any) -> str:
+    text = str(value or "").strip()
+    return text or "Unknown"
+
+
+def _asset_type_label(info: Mapping[str, Any]) -> str:
+    quote_type = str(info.get("quoteType") or "").upper()
+    if quote_type in ("ETF", "MUTUALFUND"):
+        return "etf"
+    if quote_type in ("CRYPTOCURRENCY", "CURRENCY"):
+        return "cash"
+    if quote_type in ("BOND",):
+        return "bond"
+    return "equity"
+
+
+def _country_from_currency(ticker: str, currency: str) -> str:
+    if currency == "CAD" or ticker.endswith((".TO", ".V", ".NE")):
+        return "Canada"
+    return "United States"
+
+
+def build_risk_report(
+    holdings: list[dict[str, Any]],
+    *,
+    cash_cad: float = 0.0,
+    cash_currency_cad: Mapping[str, float] | None = None,
+    net_worth_cad: float | None = None,
+    price_series: Mapping[str, Any] | None = None,
+    benchmark_series: Any = None,
+    benchmark_label: str = "",
+    fx_usd_cad: float = 1.35,
+    limits: Mapping[str, Any] | None = None,
+    equity_values: Iterable[float] | None = None,
+    today: date | None = None,
+    min_obs: int = MIN_OBSERVATIONS,
+) -> dict[str, Any]:
+    """Build the full risk report from facts supplied by the caller.
+
+    All values are CAD.  Price series are mapped ``ticker -> series`` and should
+    already be in CAD (the loader converts USD instruments) so beta, VaR and
+    correlation are currency-consistent.  Missing history degrades into explicit
+    unavailable results and warnings rather than zeros.
+    """
+    today = today or date.today()
+    merged_limits = dict(DEFAULT_RISK_SETTINGS)
+    if limits:
+        merged_limits.update(limits)
+
+    normalized: list[dict[str, Any]] = []
+    for raw in holdings or []:
+        ticker = str(raw.get("ticker") or "").strip().upper()
+        if not ticker:
+            continue
+        value = _to_float(raw.get("value_cad"))
+        if value <= 0:
+            continue
+        currency = str(raw.get("currency") or infer_currency(ticker) or "USD").upper()
+        if currency not in ("CAD", "USD"):
+            currency = "CAD" if ticker.endswith((".TO", ".V", ".NE")) else "USD"
+        asset_type = str(raw.get("asset_type") or "equity").lower()
+        sector = _sector_group_label(raw.get("sector"))
+        country = str(
+            raw.get("country") or _country_from_currency(ticker, currency)
+        ).strip()
+        normalized.append(
+            {
+                "ticker": ticker,
+                "value_cad": value,
+                "currency": currency,
+                "sector": sector,
+                "country": country,
+                "asset_type": asset_type,
+                "beta": raw.get("beta"),
+            }
+        )
+    # Merge duplicate ticker rows (e.g. same symbol in two accounts).
+    merged: dict[str, dict[str, Any]] = {}
+    for row in normalized:
+        existing = merged.get(row["ticker"])
+        if existing:
+            existing["value_cad"] += row["value_cad"]
+        else:
+            merged[row["ticker"]] = row
+    rows = sorted(merged.values(), key=lambda r: r["value_cad"], reverse=True)
+
+    invested = sum(r["value_cad"] for r in rows)
+    net = _to_float(net_worth_cad, invested + max(_to_float(cash_cad), 0.0))
+    if net <= 0:
+        net = invested + max(_to_float(cash_cad), 0.0)
+    cash = max(_to_float(cash_cad), 0.0)
+
+    concentration = risk_math.concentration_metrics(rows, net, cash_cad=cash)
+    exposures = {
+        "sector": risk_math.exposure_breakdown(rows, "sector", net),
+        "country": risk_math.exposure_breakdown(rows, "country", net),
+        "currency": risk_math.exposure_breakdown(rows, "currency", net),
+        "asset_type": risk_math.exposure_breakdown(rows, "asset_type", net),
+    }
+    # Include cash in currency and asset-type exposure so percentages cover the
+    # full portfolio (e.g. 50% USD holdings + 50% CAD cash is 50% USD, not 100%).
+    if cash > 0:
+        by_currency: dict[str, float] = {
+            str(item["group"]).upper(): _to_float(item.get("value_cad"))
+            for item in exposures["currency"]
+        }
+        supplied = {
+            str(key).upper(): max(_to_float(value), 0.0)
+            for key, value in (cash_currency_cad or {}).items()
+        }
+        supplied = {k: v for k, v in supplied.items() if v > 0}
+        allocated = sum(supplied.values())
+        if allocated > cash and allocated > 0:
+            supplied = {k: v * cash / allocated for k, v in supplied.items()}
+            allocated = cash
+        if allocated < cash:
+            supplied["CAD"] = supplied.get("CAD", 0.0) + (cash - allocated)
+        for currency, amount in supplied.items():
+            by_currency[currency] = by_currency.get(currency, 0.0) + amount
+        exposures["currency"] = [
+            {
+                "group": currency,
+                "value_cad": value,
+                "pct": (value / net * 100.0) if net > 0 else 0.0,
+            }
+            for currency, value in sorted(
+                by_currency.items(), key=lambda item: item[1], reverse=True
+            )
+        ]
+        asset_rows = list(exposures["asset_type"])
+        asset_rows.append(
+            {
+                "group": "cash",
+                "value_cad": cash,
+                "pct": (cash / net * 100.0) if net > 0 else 0.0,
+            }
+        )
+        exposures["asset_type"] = sorted(
+            asset_rows, key=lambda item: item["value_cad"], reverse=True
+        )
+
+    warnings: list[str] = []
+    if any(r["sector"] == "Unknown" for r in rows):
+        warnings.append(
+            "Some holdings have no sector metadata; sector exposure and the "
+            "sector limit treat them as Unknown."
+        )
+    etf_unknown = [
+        r["ticker"]
+        for r in rows
+        if r["asset_type"] == "etf" and r["sector"] == "Unknown"
+    ]
+    if etf_unknown:
+        warnings.append(
+            "ETF look-through unavailable for "
+            + ", ".join(sorted(etf_unknown))
+            + "; treated as Unknown sector (no look-through assumed)."
+        )
+
+    price_map = {
+        str(k).upper(): v for k, v in (price_series or {}).items() if str(k).strip()
+    }
+    corr = risk_math.correlation_matrix(price_map, min_obs=min_obs)
+    if not corr["available"]:
+        warnings.append(f"Correlation unavailable: {corr['reason']}")
+    weight_pct = {
+        r["ticker"]: (r["value_cad"] / net * 100.0) if net > 0 else 0.0 for r in rows
+    }
+    clusters = (
+        risk_math.correlation_clusters(
+            corr["matrix"],
+            weight_pct,
+            correlation_threshold=_to_float(
+                merged_limits.get("cluster_correlation"), 0.70
+            ),
+        )
+        if corr["available"]
+        else []
+    )
+
+    # Benchmark returns for beta and per-holding beta estimates.
+    bench_series = _price_series_to_series(benchmark_series)
+    bench_returns = (
+        bench_series.pct_change().dropna() if not bench_series.empty else pd.Series(dtype=float)
+    )
+    by_ticker_beta: dict[str, dict[str, Any]] = {}
+    assumed_tickers: list[str] = []
+    for row in rows:
+        ticker = row["ticker"]
+        beta_value = None
+        source = "assumed"
+        observations = 0
+        if not bench_returns.empty and ticker in price_map:
+            asset_returns = risk_math._to_return_series(price_map[ticker])
+            if not asset_returns.empty:
+                joined = pd.concat(
+                    [asset_returns.rename("a"), bench_returns.rename("b")], axis=1
+                ).dropna()
+                observations = int(len(joined))
+                if observations >= min_obs:
+                    var = float(joined["b"].var())
+                    if var > 0:
+                        beta_value = float(joined["a"].cov(joined["b"]) / var)
+                        source = "history"
+        if beta_value is None:
+            if row.get("beta") is not None:
+                beta_value = _to_float(row["beta"], 1.0)
+                source = "provided"
+            else:
+                beta_value = 1.0
+                source = "assumed"
+                assumed_tickers.append(ticker)
+        by_ticker_beta[ticker] = {
+            "beta": beta_value,
+            "source": source,
+            "observations": observations,
+        }
+    if assumed_tickers:
+        warnings.append(
+            "Beta assumed 1.0 for "
+            + ", ".join(sorted(assumed_tickers))
+            + " (insufficient overlapping benchmark history)."
+        )
+    weighted_beta = (
+        sum(
+            (row["value_cad"] / net) * by_ticker_beta[row["ticker"]]["beta"]
+            for row in rows
+        )
+        if net > 0 and rows
+        else None
+    )
+
+    # Actual-weight historical simulation VaR/CVaR.
+    positions_returns = {
+        r["ticker"]: price_map[r["ticker"]] for r in rows if r["ticker"] in price_map
+    }
+    weight_fractions = {
+        r["ticker"]: (r["value_cad"] / net) if net > 0 else 0.0 for r in rows
+    }
+    weighted = risk_math.weighted_portfolio_returns(
+        positions_returns, weight_fractions
+    )
+    port_returns = weighted.get("returns", pd.Series(dtype=float))
+    regression_beta = risk_math.portfolio_beta(
+        port_returns, bench_returns, min_obs=min_obs
+    )
+    if regression_beta.get("available"):
+        beta = {
+            "portfolio": regression_beta["beta"],
+            "annualized_alpha": regression_beta.get("annualized_alpha"),
+            "available": True,
+            "estimated": False,
+            "source": "history",
+            "by_ticker": by_ticker_beta,
+            "benchmark": benchmark_label or "benchmark",
+            "observations": regression_beta["observations"],
+            "reason": "",
+        }
+    else:
+        beta_estimated = bool(by_ticker_beta) and (
+            any(item["source"] == "assumed" for item in by_ticker_beta.values())
+        )
+        beta_available = bool(rows) and (
+            not beta_estimated
+            or any(item["source"] == "history" for item in by_ticker_beta.values())
+        )
+        beta = {
+            "portfolio": weighted_beta,
+            "annualized_alpha": None,
+            "available": beta_available,
+            "estimated": True,
+            "source": "weighted_assumption" if beta_available else "assumed",
+            "by_ticker": by_ticker_beta,
+            "benchmark": benchmark_label or "benchmark",
+            "observations": max(
+                (b["observations"] for b in by_ticker_beta.values()), default=0
+            ),
+            "reason": regression_beta.get("reason")
+            or "No overlapping benchmark history; portfolio beta is an assumption.",
+        }
+    var_block: dict[str, Any] = {
+        "available": False,
+        "observations": int(len(port_returns)),
+        "coverage_pct": _to_float(weighted.get("coverage_pct")),
+        "missing": list(weighted.get("missing") or []),
+        "var_95_pct": None,
+        "cvar_95_pct": None,
+        "var_95_cad": None,
+        "cvar_95_cad": None,
+        "var_99_pct": None,
+        "cvar_99_pct": None,
+        "var_99_cad": None,
+        "cvar_99_cad": None,
+        "reason": "",
+    }
+    if len(port_returns) < MIN_VAR_OBSERVATIONS:
+        var_block["reason"] = (
+            f"Need {MIN_VAR_OBSERVATIONS}+ aligned daily returns for historical "
+            f"VaR/CVaR; have {len(port_returns)}."
+        )
+        warnings.append(f"VaR/CVaR unavailable: {var_block['reason']}")
+    else:
+        var95 = risk_math.historical_var(port_returns, 0.95)
+        cvar95 = risk_math.cvar(port_returns, 0.95)
+        var99 = risk_math.historical_var(port_returns, 0.99)
+        cvar99 = risk_math.cvar(port_returns, 0.99)
+        var_block.update(
+            {
+                "available": True,
+                "var_95_pct": var95 * 100.0,
+                "cvar_95_pct": cvar95 * 100.0,
+                "var_95_cad": abs(var95) * net,
+                "cvar_95_cad": abs(cvar95) * net,
+                "var_99_pct": var99 * 100.0,
+                "cvar_99_pct": cvar99 * 100.0,
+                "var_99_cad": abs(var99) * net,
+                "cvar_99_cad": abs(cvar99) * net,
+            }
+        )
+        if var_block["coverage_pct"] < 99.0:
+            message = (
+                f"VaR/CVaR uses {var_block['coverage_pct']:.1f}% of net worth in "
+                "priced positions; cash and unpriced holdings contribute 0 in "
+                "the simulation."
+            )
+            if var_block["missing"]:
+                message += " Missing history: " + ", ".join(var_block["missing"])
+            warnings.append(message)
+
+    betas = {t: item["beta"] for t, item in by_ticker_beta.items()}
+    stress = risk_math.stress_tests(rows, net_worth=net, betas=betas)
+
+    # Optional net-worth drawdown (raw portfolio curve; cash-flow caveat shown).
+    drawdown_block: dict[str, Any] = {
+        "max_drawdown_pct": None,
+        "current_drawdown_pct": None,
+        "observations": 0,
+        "basis": "raw net-worth snapshots (cash flows included; not TWR)",
+    }
+    values = [_to_float(v) for v in (equity_values or [])]
+    values = [v for v in values if v > 0]
+    if len(values) >= 2:
+        dd_frac = risk_math.max_drawdown(pd.Series(values))
+        peak = max(values)
+        current_dd = (values[-1] / peak - 1.0) if peak > 0 else 0.0
+        drawdown_block = {
+            "max_drawdown_pct": abs(dd_frac) * 100.0,
+            "current_drawdown_pct": abs(min(current_dd, 0.0)) * 100.0,
+            "observations": len(values),
+        }
+
+    report: dict[str, Any] = {
+        "date": today.isoformat(),
+        "net_worth_cad": net,
+        "invested_cad": invested,
+        "cash_cad": cash,
+        "fx_usd_cad": _to_float(fx_usd_cad, 1.35),
+        "concentration": concentration,
+        "exposures": exposures,
+        "correlation": {
+            "available": corr["available"],
+            "reason": corr["reason"],
+            "observations": corr["observations"],
+            "matrix": corr["matrix"],
+            "pairs": corr["pairs"],
+            "clusters": clusters,
+        },
+        "beta": beta,
+        "risk": var_block,
+        "stress_tests": stress,
+        "drawdown": drawdown_block,
+        "limits": merged_limits,
+        "warnings": warnings,
+    }
+    report["breaches"] = check_limits(report, merged_limits)
+    return report
+
+
+def check_limits(
+    report: Mapping[str, Any],
+    limits: Mapping[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Compare a risk report against configured thresholds.
+
+    Each breach carries ``severity`` (critical for hard exposure breaches,
+    warning for softer/estimated ones), the current value, threshold and a
+    message suitable for CLI/dashboard display.
+    """
+    cfg = dict(DEFAULT_RISK_SETTINGS)
+    cfg.update(report.get("limits") or {})
+    if limits:
+        cfg.update(limits)
+    if _to_float(report.get("net_worth_cad"), 0.0) <= 0:
+        return []
+    breaches: list[dict[str, Any]] = []
+
+    def add(
+        key: str,
+        label: str,
+        current: float | None,
+        threshold: float,
+        *,
+        severity: str = "critical",
+        unit: str = "%",
+        above: bool = True,
+        detail: str = "",
+    ) -> None:
+        if current is None:
+            return
+        breached = current > threshold + 1e-9 if above else current < threshold - 1e-9
+        if not breached:
+            return
+        direction = "above" if above else "below"
+        msg = (
+            f"{label}: {current:.2f}{unit} {direction} limit "
+            f"{threshold:g}{unit}."
+        )
+        if detail:
+            msg += f" {detail}"
+        breaches.append(
+            {
+                "key": key,
+                "label": label,
+                "current": current,
+                "limit": threshold,
+                "unit": unit,
+                "severity": severity,
+                "message": msg,
+            }
+        )
+
+    concentration = report.get("concentration") or {}
+    add(
+        "max_position_pct",
+        "Largest position",
+        concentration.get("top1_pct"),
+        _to_float(cfg.get("max_position_pct"), 10.0),
+        detail=f"({concentration.get('largest_ticker') or 'n/a'})",
+    )
+    add(
+        "max_top5_pct",
+        "Top 5 positions",
+        concentration.get("top5_pct"),
+        _to_float(cfg.get("max_top5_pct"), 60.0),
+    )
+    add(
+        "min_cash_pct",
+        "Cash reserve",
+        concentration.get("cash_weight_pct"),
+        _to_float(cfg.get("min_cash_pct"), 5.0),
+        severity="warning",
+        above=False,
+    )
+
+    exposures = report.get("exposures") or {}
+    sector_limit = _to_float(cfg.get("max_sector_pct"), 25.0)
+    for item in exposures.get("sector") or []:
+        if item.get("group") == "Unknown":
+            continue
+        add(
+            "max_sector_pct",
+            f"Sector {item.get('group')}",
+            _to_float(item.get("pct")),
+            sector_limit,
+        )
+    currency_limit = _to_float(cfg.get("max_currency_pct"), 90.0)
+    for item in exposures.get("currency") or []:
+        add(
+            "max_currency_pct",
+            f"Currency {item.get('group')}",
+            _to_float(item.get("pct")),
+            currency_limit,
+        )
+
+    corr = report.get("correlation") or {}
+    cluster_limit = _to_float(cfg.get("max_cluster_pct"), 35.0)
+    for cluster in corr.get("clusters") or []:
+        names = "/".join(cluster.get("tickers") or [])
+        add(
+            "max_cluster_pct",
+            f"Correlated cluster ({names})",
+            _to_float(cluster.get("combined_weight_pct")),
+            cluster_limit,
+            detail=f"avg correlation {_to_float(cluster.get('avg_correlation')):.2f}.",
+        )
+
+    beta = report.get("beta") or {}
+    if beta.get("available") and beta.get("portfolio") is not None:
+        add(
+            "max_beta",
+            "Portfolio beta",
+            _to_float(beta.get("portfolio")),
+            _to_float(cfg.get("max_beta"), 1.5),
+            severity="warning",
+            unit="",
+        )
+
+    var = report.get("risk") or {}
+    if var.get("available") and var.get("var_95_pct") is not None:
+        add(
+            "var_95_limit_pct",
+            "Daily VaR (95%) loss",
+            abs(_to_float(var.get("var_95_pct"))),
+            _to_float(cfg.get("var_95_limit_pct"), 5.0),
+            severity="warning",
+        )
+
+    drawdown = report.get("drawdown") or {}
+    if drawdown.get("max_drawdown_pct") is not None:
+        add(
+            "max_drawdown_pct",
+            "Max drawdown",
+            _to_float(drawdown.get("max_drawdown_pct")),
+            _to_float(cfg.get("max_drawdown_pct"), 25.0),
+            severity="warning",
+        )
+
+    # Stable ordering: critical first, then by key.
+    return sorted(
+        breaches,
+        key=lambda b: (0 if b["severity"] == "critical" else 1, b["key"], b["label"]),
+    )
+
+
+def blend_benchmark_points(
+    curves: Mapping[str, list[tuple[date, float]]],
+    weights: Mapping[str, float],
+) -> list[tuple[date, float]]:
+    """Blend benchmark price points (already CAD) into a normalized index."""
+    series_map: dict[str, pd.Series] = {}
+    for symbol, points in curves.items():
+        series = _price_series_to_series(points)
+        weight = _to_float(weights.get(symbol), 0.0)
+        if not series.empty and weight > 0:
+            series_map[symbol] = series
+    if not series_map:
+        return []
+    frame = pd.DataFrame(series_map).sort_index().ffill()
+    complete = frame.dropna()
+    if complete.empty:
+        # Fall back to the longest single series if dates never all overlap.
+        longest = max(series_map.values(), key=len)
+        base = float(longest.iloc[0])
+        return [] if base <= 0 else [(idx.date(), float(v) / base) for idx, v in longest.items()]
+    start_date = complete.index[0]
+    frame = frame.loc[frame.index >= start_date]
+    total_weight = sum(_to_float(weights.get(s), 0.0) for s in series_map)
+    if total_weight <= 0:
+        total_weight = 1.0
+    blended = pd.Series(0.0, index=frame.index)
+    for symbol, series in series_map.items():
+        trimmed = series.loc[frame.index].ffill()
+        base = float(trimmed.loc[start_date])
+        if base <= 0:
+            continue
+        weight = _to_float(weights.get(symbol), 0.0) / total_weight
+        blended = blended + trimmed / base * weight
+    return [(idx.date(), float(v)) for idx, v in blended.dropna().items()]
+
+
+def load_risk_report_context(
+    *,
+    snap: Mapping[str, Any] | None = None,
+    benchmark: str | None = None,
+    period: str = "2y",
+    today: date | None = None,
+    price_loader: Callable[[str, date, date], list[tuple[date, float]]] | None = None,
+    fx_loader: Callable[[date, date], list[tuple[date, float]]] | None = None,
+    info_lookup: Callable[[str], Mapping[str, Any]] | None = None,
+    limits: Mapping[str, Any] | None = None,
+    equity_values: Iterable[float] | None = None,
+) -> dict[str, Any]:
+    """Gather local portfolio context + price history and build a risk report.
+
+    Every network/ledger lookup is best-effort: missing metadata becomes
+    ``Unknown``, missing histories produce explicit warnings, and a failed
+    snapshot still yields an empty report rather than crashing.
+    """
+    from src import performance_report as perf_report
+
+    today = today or date.today()
+
+    if snap is None:
+        try:
+            from src import portfolio
+
+            snap = portfolio.snapshot()
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Risk report portfolio snapshot unavailable: %s", exc)
+            snap = {"rows": [], "net_worth": 0.0, "cash": 0.0, "fx_usd_cad": 1.35}
+    snap = dict(snap or {})
+
+    price_loader = price_loader or perf_report.default_price_loader
+    fx_loader = fx_loader or perf_report.default_fx_loader
+    info_lookup = info_lookup or (lambda t: _safe_ticker_info(t))
+
+    start = perf_report.resolve_start(period=period, today=today)
+    if start is None:
+        start = today - timedelta(days=365 * 2)
+    if start >= today:
+        start = today - timedelta(days=365)
+
+    fx_points: list[tuple[date, float]] = []
+    try:
+        fx_points = list(fx_loader(start, today))
+    except Exception as exc:  # noqa: BLE001
+        log.debug("Risk report FX series unavailable: %s", exc)
+    fx_fallback = _to_float(snap.get("fx_usd_cad"), 0.0)
+    if fx_fallback <= 0:
+        fx_fallback = fx_points[-1][1] if fx_points else 1.35
+
+    holdings: list[dict[str, Any]] = []
+    grouped: dict[str, dict[str, Any]] = {}
+    for row in snap.get("rows") or []:
+        ticker = str(row.get("ticker") or "").upper()
+        if not ticker:
+            continue
+        value = _to_float(row.get("value_cad"))
+        if value <= 0:
+            continue
+        currency = str(row.get("currency") or infer_currency(ticker) or "USD").upper()
+        entry = grouped.get(ticker)
+        if entry is None:
+            entry = {"ticker": ticker, "value_cad": 0.0, "currency": currency}
+            grouped[ticker] = entry
+        entry["value_cad"] += value
+
+    prices: dict[str, list[tuple[date, float]]] = {}
+    for ticker, entry in grouped.items():
+        try:
+            info = dict(info_lookup(ticker) or {})
+        except Exception as exc:  # noqa: BLE001
+            log.debug("Risk info lookup failed for %s: %s", ticker, exc)
+            info = {}
+        entry["sector"] = str(info.get("sector") or info.get("industry") or "").strip()
+        entry["country"] = str(info.get("country") or "").strip() or _country_from_currency(
+            ticker, entry["currency"]
+        )
+        entry["asset_type"] = _asset_type_label(info)
+        beta_value = info.get("beta")
+        entry["beta"] = _to_float(beta_value) if beta_value not in (None, "") else None
+        raw_points: list[tuple[date, float]] = []
+        try:
+            raw_points = list(price_loader(ticker, start - timedelta(days=14), today))
+        except Exception as exc:  # noqa: BLE001
+            log.debug("Risk price history failed for %s: %s", ticker, exc)
+        if entry["currency"] == "USD":
+            raw_points = _convert_points_usd_to_cad(raw_points, fx_points, fx_fallback)
+        if raw_points:
+            prices[ticker] = raw_points
+        holdings.append(entry)
+
+    exposure = perf_report.currency_exposure_from_snap(
+        snap, fx=fx_fallback
+    ) or {"CAD": 1.0}
+    choice = perf_report.choose_benchmarks(benchmark, exposure)
+    benchmark_label = choice["label"]
+    bench_weights = dict(choice["weights"])
+    curves: dict[str, list[tuple[date, float]]] = {}
+    for symbol in bench_weights:
+        raw_points: list[tuple[date, float]] = []
+        try:
+            raw_points = list(price_loader(symbol, start - timedelta(days=14), today))
+        except Exception as exc:  # noqa: BLE001
+            log.debug("Risk benchmark history failed for %s: %s", symbol, exc)
+        if raw_points and (infer_currency(symbol) == "USD" or symbol.upper() == "SPY"):
+            raw_points = _convert_points_usd_to_cad(raw_points, fx_points, fx_fallback)
+        if raw_points:
+            curves[symbol] = raw_points
+    benchmark_points = blend_benchmark_points(curves, bench_weights) if curves else []
+    if not benchmark_points and benchmark_label:
+        benchmark_label = ""
+
+    cash_currency_cad: dict[str, float] = {}
+    cash_cad = max(_to_float(snap.get("cash")), 0.0)
+    snap_net = _to_float(snap.get("net_worth"))
+    if cash_cad > 0 and snap_net > 0:
+        usd_holdings = sum(
+            entry["value_cad"]
+            for entry in holdings
+            if entry["currency"] == "USD"
+        )
+        usd_total = _to_float(exposure.get("USD")) * snap_net
+        usd_cash = min(max(usd_total - usd_holdings, 0.0), cash_cad)
+        cash_currency_cad = {"USD": usd_cash, "CAD": cash_cad - usd_cash}
+
+    if equity_values is None:
+        try:
+            curve = perf_report.load_snapshot_curve(start=start, end=today)
+            equity_values = [
+                float(item["net_worth"]) for item in curve if item.get("net_worth") is not None
+            ]
+        except Exception as exc:  # noqa: BLE001
+            log.debug("Risk drawdown curve unavailable: %s", exc)
+            equity_values = []
+
+    return build_risk_report(
+        holdings,
+        cash_cad=cash_cad,
+        cash_currency_cad=cash_currency_cad,
+        net_worth_cad=_to_float(snap.get("net_worth")) or None,
+        price_series=prices,
+        benchmark_series=benchmark_points,
+        benchmark_label=benchmark_label,
+        fx_usd_cad=fx_fallback,
+        limits=limits,
+        equity_values=equity_values,
+        today=today,
+    )
+
+
+def _safe_ticker_info(ticker: str) -> Mapping[str, Any]:
+    try:
+        from src import data_client
+
+        return data_client.get_ticker_info(ticker) or {}
+    except Exception as exc:  # noqa: BLE001
+        log.debug("Ticker info unavailable for %s: %s", ticker, exc)
+        return {}
+
+
+def report_with_local_limits(**kwargs: Any) -> dict[str, Any]:
+    """Convenience wrapper used by the CLI to load configured limits first."""
+    kwargs.setdefault("limits", load_risk_settings())
+    return load_risk_report_context(**kwargs)

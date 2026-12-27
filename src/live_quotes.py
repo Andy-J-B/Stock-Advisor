@@ -140,6 +140,8 @@ def _fetch_stats(ticker: str) -> dict:
         "name": info.get("shortName") or info.get("longName") or ticker,
         "sector": info.get("sector") or "",
         "industry": info.get("industry") or "",
+        "country": info.get("country") or "",
+        "quote_type": str(info.get("quoteType") or "").upper(),
         "currency": str(info.get("currency") or "").upper(),
         "market_cap": market_cap,
         "pe": _num(info.get("trailingPE")),

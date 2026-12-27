@@ -8,7 +8,7 @@ from __future__ import annotations
 import html as html_escape
 import json
 import os
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 
 import pandas as pd
 import plotly.express as px
@@ -407,6 +407,7 @@ tabs = st.tabs(
         "Performance",
         "Performance vs Benchmark",
         "Risk & Attribution",
+        "Risk Limits",
         "Allocation",
         "Conviction",
         "Trade Plans",
@@ -1261,6 +1262,465 @@ with tabs[3]:
         st.warning(f"Attribution error: {e}")
 
 with tabs[4]:
+    st.header("Risk Limits")
+    try:
+        from src import risk_report as risk_report_mod
+        from src.instruments import infer_currency
+        from src.performance_report import choose_benchmarks
+
+        selected_snap_df = pd.read_sql(
+            text(
+                "SELECT * FROM portfolio_snapshots WHERE run_date::text LIKE :d "
+                "ORDER BY run_date DESC LIMIT 1"
+            ),
+            engine,
+            params={"d": f"{selected_date_str}%"},
+        )
+        latest_snap_df = pd.read_sql(
+            text("SELECT * FROM portfolio_snapshots ORDER BY run_date DESC LIMIT 1"),
+            engine,
+        )
+        snap_df = selected_snap_df if not selected_snap_df.empty else latest_snap_df
+        if snap_df.empty:
+            st.info(
+                "No portfolio snapshot found for risk analysis. Run "
+                "`python main.py brief --persist` first."
+            )
+        else:
+            snap_row = snap_df.iloc[0]
+            snap_id = int(snap_row["id"])
+            snap_date = str(snap_row.get("run_date") or selected_date_str)[:10]
+            if not selected_snap_df.empty and snap_date != selected_date_str:
+                st.caption(f"Showing risk snapshot for {snap_date}.")
+            items_df = pd.read_sql(
+                text(
+                    "SELECT ticker, SUM(value_cad) AS value_cad "
+                    "FROM portfolio_snapshot_items WHERE snapshot_id = :sid "
+                    "GROUP BY ticker ORDER BY SUM(value_cad) DESC"
+                ),
+                engine,
+                params={"sid": snap_id},
+            )
+            if items_df.empty:
+                st.info("No holdings found in the latest snapshot.")
+            else:
+                tickers = sorted(
+                    {
+                        str(t).strip().upper()
+                        for t in items_df["ticker"].tolist()
+                        if str(t).strip()
+                    }
+                )
+                try:
+                    stats = _cached_live_stats(tuple(tickers))
+                except Exception:
+                    stats = {}
+
+                def _asset_type_for(info: dict) -> str:
+                    quote_type = str(info.get("quote_type") or "").upper()
+                    if quote_type in ("ETF", "MUTUALFUND"):
+                        return "etf"
+                    if quote_type in ("CRYPTOCURRENCY", "CURRENCY"):
+                        return "cash"
+                    if quote_type == "BOND":
+                        return "bond"
+                    return "equity"
+
+                holdings: list[dict] = []
+                for item in items_df.itertuples():
+                    ticker = str(item.ticker or "").strip().upper()
+                    if not ticker:
+                        continue
+                    info = stats.get(ticker) or {}
+                    currency = (
+                        str(info.get("currency") or "").upper()
+                        or infer_currency(ticker)
+                    )
+                    holdings.append(
+                        {
+                            "ticker": ticker,
+                            "value_cad": _float(item.value_cad),
+                            "currency": currency,
+                            "sector": str(
+                                info.get("sector") or info.get("industry") or ""
+                            ).strip(),
+                            "country": str(info.get("country") or "").strip(),
+                            "asset_type": _asset_type_for(info),
+                            "beta": info.get("beta"),
+                        }
+                    )
+
+                cash_cad = _float(snap_row.get("cash_cad"))
+                net_worth = _float(snap_row.get("net_worth_cad"))
+                invested = sum(row["value_cad"] for row in holdings)
+                total_value = net_worth or (invested + cash_cad)
+                usd_value = sum(
+                    row["value_cad"]
+                    for row in holdings
+                    if row["currency"] == "USD"
+                )
+                if total_value > 0:
+                    exposure_weights = {
+                        "USD": usd_value / total_value,
+                        "CAD": max(total_value - usd_value, 0.0) / total_value,
+                    }
+                else:
+                    exposure_weights = {"CAD": 1.0}
+                choice = choose_benchmarks(None, exposure_weights)
+                bench_weights = dict(choice["weights"])
+                bench_symbols = list(bench_weights)
+
+                end_date = date.fromisoformat(snap_date)
+                start_fetch = end_date - timedelta(days=400)
+                fetch_tickers = list(
+                    dict.fromkeys(list(tickers) + bench_symbols + ["CAD=X"])
+                )
+                placeholders = ", ".join(
+                    f":t{i}" for i in range(len(fetch_tickers))
+                )
+                bar_params = {
+                    f"t{i}": t for i, t in enumerate(fetch_tickers)
+                }
+                bar_params["start"] = start_fetch.isoformat()
+                bar_params["end"] = end_date.isoformat()
+                try:
+                    bars_df = pd.read_sql(
+                        text(
+                            "SELECT ticker, date, close FROM price_bars_daily "
+                            f"WHERE ticker IN ({placeholders}) "
+                            "AND date >= CAST(:start AS date) "
+                            "AND date <= CAST(:end AS date) "
+                            "ORDER BY ticker, date"
+                        ),
+                        engine,
+                        params=bar_params,
+                    )
+                except Exception:
+                    bars_df = pd.DataFrame()
+
+                series_by_ticker: dict[str, list[tuple[date, float]]] = {}
+                for row in bars_df.itertuples():
+                    close = _float(row.close)
+                    if close <= 0:
+                        continue
+                    when = pd.to_datetime(row.date).date()
+                    series_by_ticker.setdefault(
+                        str(row.ticker).upper(), []
+                    ).append((when, close))
+
+                fx_series = series_by_ticker.get("CAD=X") or []
+                snapshot_fx = _float(snap_row.get("fx_usd_cad"), 1.35) or 1.35
+
+                def _fx_at(when: date) -> float:
+                    rate = fx_series[0][1] if fx_series else snapshot_fx
+                    for fx_date, fx_value in fx_series:
+                        if fx_date <= when:
+                            rate = fx_value
+                        else:
+                            break
+                    return rate
+
+                def _to_cad(points):
+                    return [(d, v * _fx_at(d)) for d, v in points]
+
+                prices: dict[str, list[tuple[date, float]]] = {}
+                currency_by_ticker = {
+                    row["ticker"]: row["currency"] for row in holdings
+                }
+                for ticker in tickers:
+                    raw = series_by_ticker.get(ticker, [])
+                    if not raw:
+                        continue
+                    prices[ticker] = (
+                        _to_cad(raw)
+                        if currency_by_ticker.get(ticker) == "USD"
+                        else raw
+                    )
+                bench_curves: dict[str, list[tuple[date, float]]] = {}
+                for symbol in bench_symbols:
+                    raw = series_by_ticker.get(symbol.upper(), [])
+                    if not raw:
+                        continue
+                    if infer_currency(symbol) == "USD":
+                        raw = _to_cad(raw)
+                    bench_curves[symbol] = raw
+                bench_points = (
+                    risk_report_mod.blend_benchmark_points(
+                        bench_curves, bench_weights
+                    )
+                    if bench_curves
+                    else []
+                )
+                try:
+                    equity_df = pd.read_sql(
+                        text(
+                            "SELECT net_worth_cad FROM portfolio_snapshots "
+                            "WHERE run_date <= CAST(:d AS date) ORDER BY run_date"
+                        ),
+                        engine,
+                        params={"d": snap_date},
+                    )
+                    equity_values = [
+                        _float(v) for v in equity_df["net_worth_cad"].tolist()
+                    ]
+                except Exception:
+                    equity_values = []
+                try:
+                    from src.config import load_risk_settings
+
+                    limits = load_risk_settings()
+                except Exception:
+                    limits = None
+
+                report = risk_report_mod.build_risk_report(
+                    holdings,
+                    cash_cad=cash_cad,
+                    net_worth_cad=net_worth or None,
+                    price_series=prices,
+                    benchmark_series=bench_points,
+                    benchmark_label=(
+                        choice.get("label", "") if bench_points else ""
+                    ),
+                    fx_usd_cad=snapshot_fx,
+                    limits=limits,
+                    equity_values=equity_values,
+                    today=end_date,
+                )
+
+                st.caption(
+                    f"Snapshot {snap_date} · actual CAD position weights with cash "
+                    "included · prices from price_bars_daily."
+                )
+                conc = report["concentration"]
+                m1, m2, m3, m4, m5, m6 = st.columns(6)
+                m1.metric("Net Worth (CAD)", f"${report['net_worth_cad']:,.2f}")
+                m2.metric("Invested", f"${report['invested_cad']:,.2f}")
+                m3.metric("Cash", f"${report['cash_cad']:,.2f}")
+                m4.metric("Largest position", f"{conc['largest_weight_pct']:.1f}%")
+                m5.metric("Top 5", f"{conc['top5_pct']:.1f}%")
+                m6.metric(
+                    "HHI / effective",
+                    f"{conc['hhi']:.2f} / {conc['effective_holdings']:.1f}",
+                )
+
+                breaches = report.get("breaches") or []
+                if breaches:
+                    st.error(
+                        f"{len(breaches)} configured risk limit "
+                        f"breach{'es' if len(breaches) != 1 else ''}."
+                    )
+                    st.dataframe(
+                        pd.DataFrame(
+                            [
+                                {
+                                    "Severity": item["severity"],
+                                    "Breach": item["label"],
+                                    "Current": f"{item['current']:.2f}{item['unit']}",
+                                    "Threshold": f"{item['limit']:.2f}{item['unit']}",
+                                    "Detail": item["message"],
+                                }
+                                for item in breaches
+                            ]
+                        ),
+                        use_container_width=True,
+                        hide_index=True,
+                    )
+                else:
+                    st.success("No configured risk limits breached.")
+                for warning in report.get("warnings") or []:
+                    st.warning(warning)
+
+                st.subheader("Concentration & exposure")
+                exp_left, exp_right = st.columns(2)
+                exposures = report.get("exposures") or {}
+                for dim, column in (
+                    ("sector", exp_left),
+                    ("currency", exp_right),
+                ):
+                    rows = exposures.get(dim) or []
+                    if not rows:
+                        continue
+                    df_exp = pd.DataFrame(rows).rename(
+                        columns={"group": dim.title(), "pct": "Weight %"}
+                    )
+                    fig = px.bar(
+                        df_exp,
+                        x="Weight %",
+                        y=dim.title(),
+                        orientation="h",
+                        title=f"{dim.title()} exposure (% of net worth)",
+                        text="Weight %",
+                    )
+                    fig.update_traces(texttemplate="%{text:.1f}%", textposition="outside")
+                    fig.update_layout(height=280, margin=dict(l=0, r=20, t=40, b=0))
+                    column.plotly_chart(fig, use_container_width=True)
+                with st.expander("Country & asset-type exposure"):
+                    for dim in ("country", "asset_type"):
+                        rows = exposures.get(dim) or []
+                        if rows:
+                            st.markdown(f"**{dim.replace('_', ' ').title()}**")
+                            st.dataframe(
+                                pd.DataFrame(rows).rename(
+                                    columns={"group": "Group", "pct": "Weight %"}
+                                ),
+                                use_container_width=True,
+                                hide_index=True,
+                            )
+                if conc.get("positions"):
+                    with st.expander("Position weights"):
+                        st.dataframe(
+                            pd.DataFrame(conc["positions"]).rename(
+                                columns={
+                                    "ticker": "Ticker",
+                                    "value_cad": "Value (CAD)",
+                                    "weight_pct": "Weight %",
+                                    "invested_weight_pct": "Invested weight %",
+                                }
+                            ),
+                            use_container_width=True,
+                            hide_index=True,
+                        )
+
+                st.subheader("Correlation & hidden concentration")
+                corr = report.get("correlation") or {}
+                if corr.get("available"):
+                    matrix = corr.get("matrix")
+                    if matrix is not None and not matrix.empty:
+                        heat = px.imshow(
+                            matrix,
+                            text_auto=".2f",
+                            color_continuous_scale="RdBu_r",
+                            zmin=-1,
+                            zmax=1,
+                            aspect="auto",
+                            title=(
+                                "Daily-return correlation "
+                                f"({corr.get('observations', 0)} trading days)"
+                            ),
+                        )
+                        heat.update_layout(height=420)
+                        st.plotly_chart(heat, use_container_width=True)
+                    clusters = corr.get("clusters") or []
+                    if clusters:
+                        st.warning(
+                            "Hidden concentration: correlated holdings may move "
+                            "together even when sectors look diversified."
+                        )
+                        st.dataframe(
+                            pd.DataFrame(
+                                [
+                                    {
+                                        "Cluster": ", ".join(
+                                            cluster.get("tickers") or []
+                                        ),
+                                        "Combined weight %": cluster.get(
+                                            "combined_weight_pct", 0.0
+                                        ),
+                                        "Avg correlation": cluster.get(
+                                            "avg_correlation", 0.0
+                                        ),
+                                    }
+                                    for cluster in clusters
+                                ]
+                            ),
+                            use_container_width=True,
+                            hide_index=True,
+                        )
+                else:
+                    st.info(
+                        "Correlation unavailable: "
+                        f"{corr.get('reason') or 'insufficient overlapping history'}"
+                    )
+
+                st.subheader("Market sensitivity & stress tests")
+                beta = report.get("beta") or {}
+                var = report.get("risk") or {}
+                market = next(
+                    (
+                        row
+                        for row in report.get("stress_tests") or []
+                        if row.get("key") == "market_minus_10"
+                    ),
+                    None,
+                )
+                s1, s2, s3, s4, s5 = st.columns(5)
+                if beta.get("available") and beta.get("portfolio") is not None:
+                    s1.metric(
+                        f"Beta vs {beta.get('benchmark', 'benchmark')}",
+                        f"{beta['portfolio']:.2f}",
+                        (
+                            "estimated"
+                            if beta.get("estimated")
+                            else "regression"
+                        ),
+                    )
+                else:
+                    s1.metric("Portfolio beta", "N/A")
+                s2.metric(
+                    "Est. move on market -10%",
+                    f"${market['pnl_cad']:,.2f}" if market else "N/A",
+                    f"{market['pnl_pct']:+.2f}%" if market else None,
+                )
+                if var.get("available"):
+                    s3.metric(
+                        "VaR 95% (daily)",
+                        f"{var['var_95_pct']:.2f}%",
+                        f"loss ${var['var_95_cad']:,.2f}",
+                        delta_color="inverse",
+                    )
+                    s4.metric(
+                        "CVaR 95% (daily)",
+                        f"{var['cvar_95_pct']:.2f}%",
+                        f"loss ${var['cvar_95_cad']:,.2f}",
+                        delta_color="inverse",
+                    )
+                    s5.metric(
+                        "VaR / CVaR coverage",
+                        f"{var.get('coverage_pct', 0.0):.1f}%",
+                        f"{var.get('observations', 0)} days",
+                    )
+                else:
+                    s3.metric("VaR 95% (daily)", "N/A")
+                    s4.metric("CVaR 95% (daily)", "N/A")
+                    s5.metric("VaR coverage", "N/A")
+                if var.get("available"):
+                    st.caption(
+                        "Historical-simulation VaR/CVaR use actual net-worth "
+                        f"weights and {var.get('observations', 0)} aligned daily "
+                        f"returns ({var.get('coverage_pct', 0.0):.1f}% of net worth "
+                        "covered by price history)."
+                    )
+                else:
+                    st.info(
+                        "VaR/CVaR unavailable: "
+                        f"{var.get('reason') or 'insufficient history'}"
+                    )
+                stress_rows = report.get("stress_tests") or []
+                if stress_rows:
+                    st.dataframe(
+                        pd.DataFrame(
+                            [
+                                {
+                                    "Scenario": row.get("label", ""),
+                                    "Type": str(row.get("type", "")).title(),
+                                    "P&L (CAD)": row.get("pnl_cad", 0.0),
+                                    "% net worth": row.get("pnl_pct", 0.0),
+                                    "Assumptions": row.get("assumptions", ""),
+                                }
+                                for row in stress_rows
+                            ]
+                        ),
+                        use_container_width=True,
+                        hide_index=True,
+                    )
+                    st.caption(
+                        "Stress figures are estimates with stated assumptions, "
+                        "not forecasts or guarantees."
+                    )
+    except Exception as e:
+        st.warning(f"Risk Limits error: {e}")
+
+with tabs[5]:
     st.header("Allocation Over Time")
     try:
         items_df = pd.read_sql(
@@ -1283,7 +1743,7 @@ with tabs[4]:
     except Exception as e:
         st.warning(f"Allocation error: {e}")
 
-with tabs[5]:
+with tabs[6]:
     st.header(f"Conviction Scores - {selected_date_str}")
     try:
         day_df = pd.read_sql(
@@ -1314,7 +1774,7 @@ with tabs[5]:
     except Exception as e:
         st.warning(f"Conviction data error: {e}")
 
-with tabs[6]:
+with tabs[7]:
     st.header(f"Trade Plans — {selected_date_str}")
     plans_df = pd.DataFrame()
     plans_error = ""
@@ -1488,7 +1948,7 @@ with tabs[6]:
                 for note in notes:
                     st.caption(f"· {note}")
 
-with tabs[7]:
+with tabs[8]:
     st.header("Top Buys — Multi-Factor Screen")
     try:
         runs_df = pd.read_sql(
@@ -1635,7 +2095,7 @@ with tabs[7]:
             "the `top_buys_runs` / `top_buys_picks` tables."
         )
 
-with tabs[8]:
+with tabs[9]:
     st.header("Stock Status — Market Leaders")
     try:
         runs_df = pd.read_sql(
@@ -1793,7 +2253,7 @@ with tabs[8]:
             "create the `stock_status_runs` / `stock_status_rows` tables."
         )
 
-with tabs[9]:
+with tabs[10]:
     st.header("Ticker Deep Dive")
     try:
         day_df = pd.read_sql(
@@ -1863,7 +2323,7 @@ with tabs[9]:
     except Exception as e:
         st.warning(f"Deep dive error: {e}")
 
-with tabs[10]:
+with tabs[11]:
     st.header("Transactions")
     try:
         tx_accounts = pd.read_sql(
@@ -1936,7 +2396,7 @@ with tabs[10]:
             "create the `ledger_transactions` table."
         )
 
-with tabs[11]:
+with tabs[12]:
     st.header("Tax Lots")
     try:
         lot_accounts = pd.read_sql(
@@ -2015,7 +2475,7 @@ with tabs[11]:
             "create the `ledger_lots` table."
         )
 
-with tabs[12]:
+with tabs[13]:
     st.header("Track Record — Prediction Progress")
     st.caption(
         "Two states are kept separate: **in progress** predictions have not "

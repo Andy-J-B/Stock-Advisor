@@ -62,6 +62,7 @@ Without `GEMINI_API_KEY`, commands fall back to locally-computed analysis.
 | `research TICKER`    | Deep-dive analyst report on a single ticker via Gemini                                                    |
 | `top-buys`           | Multi-factor buy screen (analysts, quality, valuation, growth, momentum, risk) + AI investment case      |
 | `stock-status`       | Market leaders by market cap (US + Canada): price, all-time high, distance from ATH, analyst opinions      |
+| `risk-report [--period 2y] [--benchmark TICKER] [--check] [--json]` | Actual-weight concentration, exposure, correlation/clustering, beta, VaR/CVaR, stress tests and limit breaches (`--check` exits non-zero on breach) |
 
 ### Portfolio Management
 
@@ -104,8 +105,33 @@ Without `GEMINI_API_KEY`, commands fall back to locally-computed analysis.
 
 | Command     | Description                                                                |
 | ----------- | -------------------------------------------------------------------------- |
-| `settings`  | View/update risk allocation (conservative/moderate/aggressive percentages) |
+| `settings`  | View/update risk allocation, trade-plan limits and portfolio risk limits (`--max-top5`, `--max-currency`, `--max-cluster`, `--max-beta`, `--max-drawdown`, `--var-95-limit`, `--cluster-correlation`, `--min-rr`) |
 | `rebalance` | Suggest rebalancing trades to match target allocation                      |
+
+### Risk limits (`risk-report`)
+
+`risk-report` uses actual CAD position weights (cash included) rather than an
+equal-weight proxy. Limits live in the `setting` table (manage them with
+`settings` flags) and default to:
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `max_position_pct` | 10% | Largest single position as % of net worth |
+| `max_top5_pct` | 60% | Combined top-5 weight as % of net worth |
+| `min_cash_pct` | 5% | Minimum cash reserve (breached below) |
+| `max_sector_pct` | 25% | Sector exposure (unknown sectors are flagged, not limit-checked) |
+| `max_currency_pct` | 90% | Currency exposure including cash |
+| `max_cluster_pct` | 35% | Combined weight of a correlated cluster |
+| `cluster_correlation` | 0.70 | Pairwise correlation threshold for clusters |
+| `max_beta` | 1.5 | Portfolio beta vs benchmark (warning) |
+| `var_95_limit_pct` | 5% | Daily 95% historical VaR loss as % of net worth (warning) |
+| `max_drawdown_pct` | 25% | Raw snapshot net-worth peak-to-trough (warning; cash flows included) |
+
+Correlation, beta and VaR require at least 30 overlapping daily returns; when
+history is insufficient the report says so instead of showing fabricated
+numbers. Historical and hypothetical stress figures are estimates with their
+assumptions shown. Run `python main.py risk-report --check` in CI/scheduled jobs
+to exit non-zero on any breach.
 
 ## How `top-buys` Works
 
@@ -551,6 +577,7 @@ GitHub Actions nightly-brief workflow (see below):
 - Color-coded conviction table with per-component breakdown, anomaly flags, price, daily % change, Δ vs the previous run (color-coded), signal agreement, and action hint
 - Score distribution histogram and a Biggest Movers panel for the selected day
 - Per-ticker history line chart (composite + all 4 components over time), plus a component breakdown area chart
+- **Risk Limits** tab: actual-weight concentration (top 1/5/10, HHI, effective holdings), sector/country/currency/asset-type exposure bars (cash included), daily-return correlation heatmap with correlated clusters, regression beta, estimated loss on a −10% market move, actual-weight VaR/CVaR, net-worth drawdown, historical/hypothetical stress table with assumptions, limit breach status and data warnings.
 - **Trade Plans** tab: the selected day's persisted P0.2 action plans — summary metrics (plans, buy/add, trim/avoid, suggested size), ranked table (action, entry zone, stop, targets, suggested shares/size, risk, R:R, warnings) and expandable plan details (basis, conviction, earnings, thesis, invalidation, tax note and data warnings). Shows a hint to rerun `sql/supabase_brief.sql` if the table is missing.
 - **Top Buys** tab: the selected day's multi-factor screen — summary metrics, score bar chart, ranked table (pillar scores, upside, coverage, risk penalty), expandable score drivers/risk flags, and the AI investment case. Falls back to the latest saved screen when the selected date has none.
 - **Stock Status** tab: the selected day's market-leaders snapshot — summary metrics (names, average distance from ATH/upside, Strong Buy count), group filter, distance-from-ATH bar chart, ranked table (market cap, P/E, 52-week range, ATH, consensus, upside), and expandable analyst breakdowns. Falls back to the latest saved snapshot when the selected date has none.
@@ -661,6 +688,6 @@ Fetches S&P 500 / TSX 60 constituents from Wikipedia (cached 7d), narrows the un
 .venv/bin/python -m pytest tests/ -v
 ```
 
-377 tests across 25 files: cache, database, migrations (v1→v2 backfill + reconciliation + failure restore), ledger (FIFO/LIFO/average, FX, splits, dividends, transfers), money rounding, portfolio facade, repositories/services, CLI ledger commands, setup, indicators, risk, optimizer, sentiment, features, ML model, anomaly detection, screener (pillar scores, risk flags, revisions, multi-factor ranking), brief (scores, market overview, enrichment + recommendations, Supabase ledger mirror), newsletter (render, exec summary, fundamentals, recipients, SMTP, preview), Canadian-to-US ticker mapping, and CLI helpers.
+633 tests across 47 files: cache, database, migrations (v1→v2 backfill + reconciliation + failure restore), ledger (FIFO/LIFO/average, FX, splits, dividends, transfers), money rounding, portfolio facade, repositories/services, CLI ledger commands, setup, indicators, risk, optimizer, sentiment, features, ML model, anomaly detection, screener (pillar scores, risk flags, revisions, multi-factor ranking), brief (scores, market overview, enrichment + recommendations, Supabase ledger mirror), newsletter (render, exec summary, fundamentals, recipients, SMTP, preview), Canadian-to-US ticker mapping, and CLI helpers.
 
 CI: ruff lint + pytest with coverage (Python 3.12). `run_brief()` is headless-safe under CI/non-TTY (default risk allocation instead of the interactive setup prompt).

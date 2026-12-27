@@ -142,6 +142,28 @@ def test_fetch_ticker_stats_parses_fields(monkeypatch):
     assert msft["target_mean"] == 420.0
 
 
+def test_fetch_ticker_stats_includes_country_and_quote_type(monkeypatch):
+    _patch_yf(
+        monkeypatch,
+        {
+            "VFV.TO": _FakeTicker(
+                "VFV.TO",
+                info={
+                    "shortName": "Vanguard S&P 500 Index ETF",
+                    "sector": "",
+                    "country": "Canada",
+                    "quoteType": "ETF",
+                    "currency": "CAD",
+                    "beta": 1.0,
+                },
+            )
+        },
+    )
+    stats = live_quotes.fetch_ticker_stats(["VFV.TO"])
+    assert stats["VFV.TO"]["country"] == "Canada"
+    assert stats["VFV.TO"]["quote_type"] == "ETF"
+
+
 def test_fetch_fx_uses_primary_then_fallback(monkeypatch):
     class _Resp:
         def __init__(self, payload):

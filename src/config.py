@@ -21,6 +21,14 @@ DEFAULT_RISK_SETTINGS = {
     "min_cash_pct": 5.0,
     "min_rr": 2.0,
     "earnings_warn_days": 7,
+    # Portfolio risk limits checked by `risk-report --check` (P0.5).
+    "max_top5_pct": 60.0,
+    "max_currency_pct": 90.0,
+    "max_cluster_pct": 35.0,
+    "max_beta": 1.5,
+    "max_drawdown_pct": 25.0,
+    "var_95_limit_pct": 5.0,
+    "cluster_correlation": 0.70,
 }
 
 # Target profile used by the AI investment-plan section of the nightly brief.
@@ -159,10 +167,18 @@ def load_risk_settings() -> dict:
             log.warning("Ignoring non-positive risk setting %s=%r", key, value)
             continue
         settings[key] = number
-    settings["risk_per_trade_pct"] = min(settings["risk_per_trade_pct"], 100.0)
-    settings["max_position_pct"] = min(settings["max_position_pct"], 100.0)
-    settings["max_sector_pct"] = min(settings["max_sector_pct"], 100.0)
-    settings["min_cash_pct"] = min(settings["min_cash_pct"], 100.0)
+    for key in ("risk_per_trade_pct", "max_position_pct", "max_sector_pct", "min_cash_pct"):
+        settings[key] = min(settings[key], 100.0)
+    for key in (
+        "max_top5_pct",
+        "max_currency_pct",
+        "max_cluster_pct",
+        "max_drawdown_pct",
+        "var_95_limit_pct",
+    ):
+        settings[key] = min(settings[key], 100.0)
+    if not 0 < settings["cluster_correlation"] <= 1:
+        settings["cluster_correlation"] = DEFAULT_RISK_SETTINGS["cluster_correlation"]
     if settings["min_rr"] <= 0:
         settings["min_rr"] = DEFAULT_RISK_SETTINGS["min_rr"]
     return settings
@@ -185,6 +201,8 @@ def update_risk_settings(updates: dict) -> dict:
             raise ValueError(f"{key} must be positive.")
         if key.endswith("_pct") and number > 100:
             raise ValueError(f"{key} must be between 0 and 100.")
+        if key == "cluster_correlation" and number > 1:
+            raise ValueError("cluster_correlation must be between 0 and 1.")
         cleaned[key] = number
 
     init_db()

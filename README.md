@@ -133,9 +133,13 @@ equal-weight proxy. Limits live in the `setting` table (manage them with
 
 Correlation, beta and VaR require at least 30 overlapping daily returns; when
 history is insufficient the report says so instead of showing fabricated
-numbers. Historical and hypothetical stress figures are estimates with their
-assumptions shown. Run `python main.py risk-report --check` in CI/scheduled jobs
-to exit non-zero on any breach.
+numbers. Canadian CDR tickers (`.NE`, e.g. `NVDA.NE`, `GOOG.NE`, `VISA.NE`)
+fall back to their US-listed equivalents (`NVDA`, `GOOG`, `V`) for price
+history when the CDR's own series is missing or too short, while keeping the
+original ticker and CAD currency for weights and exposure. Historical and
+hypothetical stress figures are estimates with their assumptions shown. Run
+`python main.py risk-report --check` in CI/scheduled jobs to exit non-zero on
+any breach.
 
 ### Backtesting (`backtest`)
 
@@ -787,7 +791,7 @@ Schema changes are applied by a versioned runner (`src/migrations/runner.py`): i
 
 ### Canadian Ticker Handling
 
-Portfolios support Canadian-listed securities (CDRs `.NE`, TSX `.TO`). `ticker_map.py` resolves them to US equivalents (`VISA.NE` to `V`, `BRK.TO` to `BRK-B`) using a static map, suffix stripping, and yfinance exchange validation. Unresolved tickers fall back to related market news (`KILO-B.TO` to `GLD`, `VFV.TO` to `SPY`).
+Portfolios support Canadian-listed securities (CDRs `.NE`, TSX `.TO`). `ticker_map.py` resolves them to US equivalents (`VISA.NE` to `V`, `GOOG.NE` to `GOOG`, `NVDA.NE` to `NVDA`, `BRK.TO` to `BRK-B`) using a static map, suffix stripping, and yfinance exchange validation. Risk statistics (`risk-report` and the dashboard Risk Limits tab) also fall back to the US listing's price history when a CDR has only sparse local bars; nightly briefs persist those US proxy bars to `price_bars_daily` as well. Unresolved tickers fall back to related market news (`KILO-B.TO` to `GLD`, `VFV.TO` to `SPY`).
 
 ### Technical Indicators
 
@@ -840,6 +844,6 @@ Fetches S&P 500 / TSX 60 constituents from Wikipedia (cached 7d), narrows the un
 .venv/bin/python -m pytest tests/ -v
 ```
 
-734 tests across 55 files: cache, database, migrations (v1→v2 backfill + reconciliation + failure restore), ledger (FIFO/LIFO/average, FX, splits, dividends, transfers), money rounding, portfolio facade, repositories/services, CLI ledger commands, setup, indicators, risk, optimizer, sentiment, features, ML model, anomaly detection, screener (pillar scores, risk flags, revisions, multi-factor ranking), brief (scores, market overview, enrichment + recommendations, Supabase ledger mirror), newsletter (render, exec summary, fundamentals, recipients, SMTP, preview, watchlist zones), event calendar (corporate dates, macro schedule, earnings blackout), alerts (rules, evaluation, cooldown, market hours, delivery, Supabase mirror, entry-zone kind), watchlist entry zones (status, buy triggers, conviction lookup, Supabase mirror, CLI), Canadian-to-US ticker mapping, and CLI helpers.
+740 tests across 55 files: cache, database, migrations (v1→v2 backfill + reconciliation + failure restore), ledger (FIFO/LIFO/average, FX, splits, dividends, transfers), money rounding, portfolio facade, repositories/services, CLI ledger commands, setup, indicators, risk (including actual-weight limits and CDR→US history fallback), optimizer, sentiment, features, ML model, anomaly detection, screener (pillar scores, risk flags, revisions, multi-factor ranking), brief (scores, market overview, enrichment + recommendations, Supabase ledger mirror), newsletter (render, exec summary, fundamentals, recipients, SMTP, preview, watchlist zones), event calendar (corporate dates, macro schedule, earnings blackout), alerts (rules, evaluation, cooldown, market hours, delivery, Supabase mirror, entry-zone kind), watchlist entry zones (status, buy triggers, conviction lookup, Supabase mirror, CLI), Canadian-to-US ticker mapping, and CLI helpers.
 
 CI: ruff lint + pytest with coverage (Python 3.12). `run_brief()` is headless-safe under CI/non-TTY (default risk allocation instead of the interactive setup prompt).

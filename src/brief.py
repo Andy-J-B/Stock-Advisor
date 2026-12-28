@@ -2162,18 +2162,31 @@ def persist_price_bars_to_supabase(
     if not rest_url or not api_key:
         return 0
 
-    wanted = sorted(
-        {
-            t.upper()
-            for t in list(tickers or []) + list(TRACK_RECORD_BENCHMARKS)
-            if t and t.strip()
-        }
-    )
-    if not wanted:
+    base_wanted = {
+        t.upper()
+        for t in list(tickers or []) + list(TRACK_RECORD_BENCHMARKS)
+        if t and t.strip()
+    }
+    if not base_wanted:
         return 0
+    proxy_wanted: set[str] = set()
+    try:
+        from src import ticker_map
 
-    # Make sure benchmark bars are present locally before mirroring.
+        for ticker in base_wanted:
+            candidates = ticker_map.us_candidate_tickers(ticker)
+            if candidates:
+                proxy_wanted.add(candidates[0].upper())
+    except Exception:
+        proxy_wanted = set()
+    proxy_wanted -= base_wanted
+    wanted = sorted(base_wanted | proxy_wanted)
+
+    # Make sure benchmark bars (and US proxies for CDR holdings) are present
+    # locally before mirroring.
     persist_price_bars(list(TRACK_RECORD_BENCHMARKS), period=period)
+    if proxy_wanted:
+        persist_price_bars(sorted(proxy_wanted), period=period)
 
     from src.database import Instrument, PriceBar, init_db
 

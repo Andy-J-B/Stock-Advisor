@@ -59,6 +59,27 @@ class TestResolveUsTicker:
         ):
             assert resolve_us_ticker("BRK.TO") == "BRK-B"
 
+    def test_static_mapping_large_cdrs(self):
+        from src.ticker_map import resolve_us_ticker
+
+        with (
+            patch("src.ticker_map.cache_get", return_value=None),
+            patch("src.ticker_map.cache_set"),
+        ):
+            assert resolve_us_ticker("GOOG.NE") == "GOOG"
+            assert resolve_us_ticker("GOOGL.NE") == "GOOGL"
+            assert resolve_us_ticker("NVDA.NE") == "NVDA"
+
+    def test_us_candidate_tickers_are_offline_and_ordered(self):
+        from src.ticker_map import us_candidate_tickers
+
+        assert us_candidate_tickers("GOOG.NE") == ["GOOG", "GOOGL"]
+        assert us_candidate_tickers("VISA.NE") == ["V", "VISA"]
+        assert us_candidate_tickers("SHOP.NE") == ["SHOP"]
+        assert us_candidate_tickers("BRK.TO") == ["BRK-B"]
+        assert us_candidate_tickers("RY.TO") == []
+        assert us_candidate_tickers("VFV.TO") == []
+
     @patch("src.ticker_map.yf.Ticker")
     @patch("src.ticker_map.cache_set")
     @patch("src.ticker_map.cache_get", return_value=None)

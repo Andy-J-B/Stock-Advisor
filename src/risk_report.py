@@ -112,6 +112,107 @@ def _country_from_currency(ticker: str, currency: str) -> str:
     return "United States"
 
 
+def _alias_candidates(ticker: str) -> list[str]:
+    """Deterministic US-equivalent symbols for a Canadian ticker."""
+    symbol = str(ticker or "").strip().upper()
+    if not symbol:
+        return []
+    try:
+        from src import ticker_map
+
+        candidates = ticker_map.us_candidate_tickers(symbol)
+    except Exception:
+        candidates = []
+    out: list[str] = []
+    for candidate in candidates:
+        candidate = str(candidate or "").strip().upper()
+        if candidate and candidate != symbol and candidate not in out:
+            out.append(candidate)
+    return out
+
+
+def resolve_stat_aliases(tickers: Iterable[str]) -> dict[str, str]:
+    """Return deterministic US history aliases for Canadian tickers.
+
+    Only static mappings and the ``.NE`` CDR convention are used, so this is
+    safe to call from the read-only dashboard without network access.
+    """
+    aliases: dict[str, str] = {}
+    for raw in tickers or []:
+        ticker = str(raw or "").strip().upper()
+        if not ticker:
+            continue
+        candidates = _alias_candidates(ticker)
+        aliases[ticker] = candidates[0] if candidates else ticker
+    return aliases
+
+
+def _series_return_count(points: Any) -> int:
+    if points is None:
+        return 0
+    try:
+        return int(len(risk_math._to_return_series(points)))
+    except Exception:
+        return 0
+
+
+def _price_series_candidates(
+    ticker: str, aliases: Mapping[str, str] | None = None
+) -> list[str]:
+    symbol = str(ticker or "").strip().upper()
+    if not symbol:
+        return []
+    out: list[str] = []
+
+    def add(candidate: Any) -> None:
+        candidate = str(candidate or "").strip().upper()
+        if candidate and candidate not in out:
+            out.append(candidate)
+
+    add(symbol)
+    if aliases:
+        add(aliases.get(symbol) or aliases.get(str(ticker)))
+    for candidate in _alias_candidates(symbol):
+        add(candidate)
+    return out
+
+
+def _select_price_series(
+    ticker: str,
+    price_map: Mapping[str, Any],
+    aliases: Mapping[str, str] | None = None,
+    *,
+    min_obs: int = MIN_OBSERVATIONS,
+) -> tuple[str, Any] | None:
+    """Pick the direct series, or a US-equivalent proxy when it is missing/short."""
+    options: list[tuple[str, Any, int]] = []
+    for key in _price_series_candidates(ticker, aliases):
+        if key in price_map and price_map[key] is not None:
+            count = _series_return_count(price_map[key])
+            if count > 0:
+                options.append((key, price_map[key], count))
+    if not options:
+        return None
+    for key, points, count in options:
+        if count >= min_obs:
+            return key, points
+    best = max(options, key=lambda item: item[2])
+    return best[0], best[1]
+
+
+def _merge_missing_info(
+    base: Mapping[str, Any] | None, extra: Mapping[str, Any] | None
+) -> dict[str, Any]:
+    merged = dict(base or {})
+    for key, value in (extra or {}).items():
+        if key == "currency":
+            continue
+        if merged.get(key) in (None, "", [], {}):
+            if value not in (None, "", [], {}):
+                merged[key] = value
+    return merged
+
+
 def build_risk_report(
     holdings: list[dict[str, Any]],
     *,
@@ -126,13 +227,16 @@ def build_risk_report(
     equity_values: Iterable[float] | None = None,
     today: date | None = None,
     min_obs: int = MIN_OBSERVATIONS,
+    ticker_aliases: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Build the full risk report from facts supplied by the caller.
 
     All values are CAD.  Price series are mapped ``ticker -> series`` and should
     already be in CAD (the loader converts USD instruments) so beta, VaR and
-    correlation are currency-consistent.  Missing history degrades into explicit
-    unavailable results and warnings rather than zeros.
+    correlation are currency-consistent.  Canadian CDRs (``.NE``) automatically
+    fall back to their US-equivalent history when the CDR's own series is missing
+    or too short.  Missing history degrades into explicit unavailable results
+    and warnings rather than zeros.
     """
     today = today or date.today()
     merged_limits = dict(DEFAULT_RISK_SETTINGS)
@@ -249,9 +353,30 @@ def build_risk_report(
             + "; treated as Unknown sector (no look-through assumed)."
         )
 
-    price_map = {
+    raw_price_map = {
         str(k).upper(): v for k, v in (price_series or {}).items() if str(k).strip()
     }
+    alias_map = {
+        str(k).strip().upper(): str(v).strip().upper()
+        for k, v in (ticker_aliases or {}).items()
+        if str(k).strip() and str(v).strip()
+    }
+    holding_tickers = {row["ticker"] for row in rows}
+    price_map: dict[str, Any] = dict(raw_price_map)
+    mapped_price_tickers: dict[str, str] = {}
+    for row in rows:
+        ticker = row["ticker"]
+        selected = _select_price_series(ticker, raw_price_map, alias_map, min_obs=min_obs)
+        if selected is None:
+            continue
+        source_ticker, points = selected
+        price_map[ticker] = points
+        if source_ticker != ticker:
+            mapped_price_tickers[ticker] = source_ticker
+            # Avoid showing the US proxy as a duplicate correlation column
+            # unless it is itself a holding.
+            if source_ticker not in holding_tickers:
+                price_map.pop(source_ticker, None)
     corr = risk_math.correlation_matrix(price_map, min_obs=min_obs)
     if not corr["available"]:
         warnings.append(f"Correlation unavailable: {corr['reason']}")
@@ -306,6 +431,7 @@ def build_risk_report(
             "beta": beta_value,
             "source": source,
             "observations": observations,
+            "price_ticker": mapped_price_tickers.get(ticker, ticker),
         }
     if assumed_tickers:
         warnings.append(
@@ -718,12 +844,96 @@ def load_risk_report_context(
         entry["value_cad"] += value
 
     prices: dict[str, list[tuple[date, float]]] = {}
+    ticker_aliases: dict[str, str] = {}
+    history_start = start - timedelta(days=14)
+
+    def _load_points(symbol: str) -> list[tuple[date, float]]:
+        try:
+            return list(price_loader(symbol, history_start, today))
+        except Exception as exc:  # noqa: BLE001
+            log.debug("Risk price history failed for %s: %s", symbol, exc)
+            return []
+
     for ticker, entry in grouped.items():
         try:
             info = dict(info_lookup(ticker) or {})
         except Exception as exc:  # noqa: BLE001
             log.debug("Risk info lookup failed for %s: %s", ticker, exc)
             info = {}
+
+        raw_points = _load_points(ticker)
+        best_points = raw_points
+        best_source = ticker
+        best_count = _series_return_count(best_points)
+        tried: list[str] = []
+        if best_count < MIN_OBSERVATIONS:
+            for alias in _alias_candidates(ticker):
+                if alias in tried:
+                    continue
+                tried.append(alias)
+                alias_points = _load_points(alias)
+                count = _series_return_count(alias_points)
+                if count > best_count:
+                    best_points = alias_points
+                    best_source = alias
+                    best_count = count
+                if best_count >= MIN_OBSERVATIONS:
+                    break
+            if best_count < MIN_OBSERVATIONS:
+                # Last-resort resolver for Canadian symbols not covered by the
+                # static map / .NE convention.  Failures fall back to the
+                # original ticker and preserve the explicit beta warning.
+                try:
+                    from src import ticker_map
+
+                    resolved = str(ticker_map.resolve_us_ticker(ticker) or "").strip().upper()
+                except Exception as exc:  # noqa: BLE001
+                    log.debug("Risk ticker resolution failed for %s: %s", ticker, exc)
+                    resolved = ticker
+                if resolved and resolved != ticker and resolved not in tried:
+                    tried.append(resolved)
+                    alias_points = _load_points(resolved)
+                    count = _series_return_count(alias_points)
+                    if count > best_count:
+                        best_points = alias_points
+                        best_source = resolved
+                        best_count = count
+        if best_source != ticker:
+            ticker_aliases[ticker] = best_source
+
+        needs_info = (
+            not info
+            or any(
+                info.get(key) in (None, "", [], {})
+                for key in ("sector", "quoteType", "country")
+            )
+            or info.get("beta") in (None, "")
+        )
+        if needs_info:
+            info_aliases: list[str] = []
+            for candidate in [best_source, *tried, *_alias_candidates(ticker)]:
+                if (
+                    candidate
+                    and candidate != ticker
+                    and candidate not in info_aliases
+                ):
+                    info_aliases.append(candidate)
+            for alias in info_aliases:
+                try:
+                    alias_info = dict(info_lookup(alias) or {})
+                except Exception as exc:  # noqa: BLE001
+                    log.debug("Risk info fallback failed for %s: %s", alias, exc)
+                    continue
+                if not alias_info:
+                    continue
+                info = _merge_missing_info(info, alias_info)
+                still_missing = any(
+                    info.get(key) in (None, "", [], {})
+                    for key in ("sector", "quoteType", "country")
+                ) or info.get("beta") in (None, "")
+                if not still_missing:
+                    break
+
         entry["sector"] = str(info.get("sector") or info.get("industry") or "").strip()
         entry["country"] = str(info.get("country") or "").strip() or _country_from_currency(
             ticker, entry["currency"]
@@ -731,15 +941,18 @@ def load_risk_report_context(
         entry["asset_type"] = _asset_type_label(info)
         beta_value = info.get("beta")
         entry["beta"] = _to_float(beta_value) if beta_value not in (None, "") else None
-        raw_points: list[tuple[date, float]] = []
-        try:
-            raw_points = list(price_loader(ticker, start - timedelta(days=14), today))
-        except Exception as exc:  # noqa: BLE001
-            log.debug("Risk price history failed for %s: %s", ticker, exc)
-        if entry["currency"] == "USD":
-            raw_points = _convert_points_usd_to_cad(raw_points, fx_points, fx_fallback)
-        if raw_points:
-            prices[ticker] = raw_points
+
+        source_currency = (
+            entry["currency"]
+            if best_source == ticker
+            else (infer_currency(best_source) or "USD")
+        )
+        if source_currency == "USD":
+            best_points = _convert_points_usd_to_cad(
+                best_points, fx_points, fx_fallback
+            )
+        if best_points:
+            prices[best_source] = best_points
         holdings.append(entry)
 
     exposure = perf_report.currency_exposure_from_snap(
@@ -798,6 +1011,7 @@ def load_risk_report_context(
         limits=limits,
         equity_values=equity_values,
         today=today,
+        ticker_aliases=ticker_aliases,
     )
 
 

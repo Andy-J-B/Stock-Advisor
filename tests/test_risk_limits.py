@@ -306,6 +306,69 @@ def test_build_risk_report_uses_actual_weights_and_flags_breaches():
     assert "min_cash_pct" not in breaches  # 10% cash is above the 5% floor
 
 
+def test_build_risk_report_resolves_cdr_to_us_history():
+    rng = np.random.default_rng(21)
+    market = rng.normal(0.0004, 0.01, 90)
+    nvda = 1.8 * market + rng.normal(0.0, 0.002, 90)
+    other = 0.7 * market + rng.normal(0.0, 0.004, 90)
+    holdings = [
+        {
+            "ticker": "NVDA.NE",
+            "value_cad": 70_000.0,
+            "currency": "CAD",
+            "sector": "Technology",
+            "country": "United States",
+            "asset_type": "equity",
+        },
+        {
+            "ticker": "AAA",
+            "value_cad": 20_000.0,
+            "currency": "USD",
+            "sector": "Financials",
+            "country": "United States",
+            "asset_type": "equity",
+        },
+    ]
+    prices = {
+        # The CDR has only two stored bars; the US listing has full history.
+        "NVDA.NE": _price_points(nvda)[:3],
+        "NVDA": _price_points(nvda),
+        "AAA": _price_points(other),
+    }
+    report = risk_report.build_risk_report(
+        holdings,
+        cash_cad=10_000.0,
+        net_worth_cad=100_000.0,
+        price_series=prices,
+        benchmark_series=_price_points(market),
+        benchmark_label="SPY",
+        today=date(2026, 3, 2),
+    )
+
+    by_ticker = report["beta"]["by_ticker"]
+    assert by_ticker["NVDA.NE"]["source"] == "history"
+    assert by_ticker["NVDA.NE"]["price_ticker"] == "NVDA"
+    assert by_ticker["NVDA.NE"]["beta"] == pytest.approx(1.8, abs=0.15)
+    assert by_ticker["NVDA.NE"]["observations"] >= 80
+    assert not any("Beta assumed 1.0" in w for w in report["warnings"])
+    assert "NVDA.NE" in report["correlation"]["matrix"].columns
+    assert "NVDA" not in report["correlation"]["matrix"].columns
+    assert report["correlation"]["available"] is True
+
+
+def test_resolve_stat_aliases_is_deterministic_offline():
+    aliases = risk_report.resolve_stat_aliases(
+        ["nvda.ne", "VISA.NE", "GOOG.NE", "RY.TO", "AAA"]
+    )
+    assert aliases == {
+        "NVDA.NE": "NVDA",
+        "VISA.NE": "V",
+        "GOOG.NE": "GOOG",
+        "RY.TO": "RY.TO",
+        "AAA": "AAA",
+    }
+
+
 def test_build_risk_report_degrades_when_history_is_missing():
     holdings = [
         {

@@ -25,10 +25,21 @@ _US_EXCHANGES = frozenset({"NMS", "NYQ", "PCX", "BTS", "PSE", "NCM", "NGM"})
 
 # Known edge cases where the base ticker doesn't map to the US listing.
 # These are CDRs whose base ticker either doesn't exist or resolves to
-# the wrong security on US exchanges.
+# the wrong security on US exchanges.  Keep the common CDRs here so price
+# history / risk statistics resolve even when yfinance is offline.
 _CDR_TO_US: Dict[str, str] = {
     "VISA.NE": "V",
     "BRK.TO": "BRK-B",
+    "GOOG.NE": "GOOG",
+    "GOOGL.NE": "GOOGL",
+    "NVDA.NE": "NVDA",
+}
+
+# CDRs with a closely related US share class that is an acceptable history
+# fallback if the primary equivalent has no data.
+_CDR_ALTERNATES: Dict[str, tuple[str, ...]] = {
+    "GOOG.NE": ("GOOGL",),
+    "GOOGL.NE": ("GOOG",),
 }
 
 # Canadian-only securities whose base ticker falsely resolves to a US
@@ -63,6 +74,31 @@ def _is_us_ticker(ticker: str) -> bool:
     return not _is_canadian(ticker)
 
 
+def us_candidate_tickers(ticker: str) -> list[str]:
+    """Return deterministic US-equivalent candidates for *ticker*.
+
+    Unlike :func:`resolve_us_ticker` this never performs network I/O.  It is
+    used by risk/statistics code that can fall back to a US listing when the
+    Canadian CDR's own price history is sparse.  Static edge-case mappings
+    come first, followed by the stripped base symbol for ``.NE`` CDRs.
+    """
+    symbol = str(ticker or "").strip().upper()
+    if not symbol or not _is_canadian(symbol):
+        return []
+    candidates: list[str] = []
+    static = _CDR_TO_US.get(symbol)
+    if static:
+        candidates.append(static.upper())
+    if symbol.endswith(".NE") and symbol not in _CANADIAN_ONLY:
+        base = symbol.rsplit(".", 1)[0]
+        if base and base not in candidates:
+            candidates.append(base)
+    for alternate in _CDR_ALTERNATES.get(symbol, ()):
+        if alternate and alternate not in candidates:
+            candidates.append(alternate)
+    return candidates
+
+
 def resolve_us_ticker(ticker: str) -> str:
     """
     Return the US-listed equivalent of *ticker* for Alpha Vantage calls.
@@ -81,13 +117,10 @@ def resolve_us_ticker(ticker: str) -> str:
     if _is_us_ticker(ticker):
         return ticker
 
-    # Check cache (including cached negative results)
     cache_key = f"ticker_map:{ticker}"
-    cached = cache_get(cache_key, TTL_TICKER_MAP)
-    if cached is not None:
-        return cached
 
-    # Step 1: static map for known CDRs
+    # Step 1: static map for known CDRs.  Check before the cache so a stale
+    # negative mapping cached before a ticker was added still resolves.
     if ticker in _CDR_TO_US:
         us = _CDR_TO_US[ticker]
         cache_set(cache_key, us)
@@ -99,6 +132,11 @@ def resolve_us_ticker(ticker: str) -> str:
         cache_set(cache_key, ticker)
         log.debug("ticker_map: %s → %s (Canadian-only)", ticker, ticker)
         return ticker
+
+    # Check cache (including cached negative results)
+    cached = cache_get(cache_key, TTL_TICKER_MAP)
+    if cached is not None:
+        return cached
 
     # Step 2: strip suffix, try base ticker on US exchanges
     base = ticker.split(".")[0]

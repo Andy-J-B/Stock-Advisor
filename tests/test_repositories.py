@@ -97,3 +97,40 @@ def test_service_delegates_ledger_queries(seeded):
     assert service.get_realized_pnl("USD")[0]["realized_pnl"] == 200.0
     assert service.get_dividends("USD")[0]["ticker"] == "AAPL"
     assert service.get_cost_basis("USD", "AAPL") == 600.0
+
+
+def test_ensure_price_bars_persists_us_fallback_for_sparse_cdr(monkeypatch):
+    import pandas as pd
+
+    from src import data_client
+
+    dates = pd.bdate_range("2025-01-02", periods=40)
+    full = pd.DataFrame(
+        {
+            "Open": [100.0 + i for i in range(40)],
+            "High": [101.0 + i for i in range(40)],
+            "Low": [99.0 + i for i in range(40)],
+            "Close": [100.5 + i for i in range(40)],
+            "Volume": [1_000 + i for i in range(40)],
+        },
+        index=dates,
+    )
+    sparse = full.iloc[:2]
+    calls = []
+
+    def fake_history(ticker, period="1y"):
+        calls.append(ticker)
+        if ticker == "NVDA.NE":
+            return sparse
+        if ticker == "NVDA":
+            return full
+        return pd.DataFrame()
+
+    monkeypatch.setattr(data_client, "get_price_history", fake_history)
+    service = PortfolioService()
+    written = service.ensure_price_bars(["NVDA.NE"], period="1y")
+
+    assert calls == ["NVDA.NE", "NVDA"]
+    assert written == len(sparse) + len(full)
+    assert len(service.market_repo.get_price_bars("NVDA.NE")) == len(sparse)
+    assert len(service.market_repo.get_price_bars("NVDA")) == len(full)

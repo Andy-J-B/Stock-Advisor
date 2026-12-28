@@ -328,3 +328,65 @@ def test_load_risk_report_context_is_hermetic_and_converts_usd_prices():
         (105_000.0 - 92_000.0) / 105_000.0 * 100.0
     )
     assert any(item["key"] == "max_currency_pct" for item in report["breaches"])
+
+
+def test_load_risk_report_context_resolves_cdr_history_and_info():
+    rng = np.random.default_rng(29)
+    market = rng.normal(0.0004, 0.01, 70)
+    nvda_returns = 1.6 * market + rng.normal(0.0, 0.002, 70)
+    prices = {
+        "NVDA.NE": _price_points(nvda_returns)[:2],
+        "NVDA": _price_points(nvda_returns),
+        "SPY": _price_points(market),
+    }
+    seen_loads = []
+
+    def price_loader(ticker, start, end):
+        seen_loads.append(ticker)
+        return prices.get(ticker, [])
+
+    def fx_loader(start, end):
+        return [(date(2025, 1, 1), 1.35)]
+
+    info = {
+        "NVDA.NE": {},
+        "NVDA": {
+            "sector": "Technology",
+            "country": "United States",
+            "quoteType": "EQUITY",
+            "beta": 1.6,
+        },
+    }
+    snap = {
+        "rows": [
+            {"ticker": "NVDA.NE", "value_cad": 70_000.0, "currency": "CAD"},
+        ],
+        "net_worth": 100_000.0,
+        "invested": 70_000.0,
+        "cash": 30_000.0,
+        "fx_usd_cad": 1.35,
+    }
+    report = risk_report.load_risk_report_context(
+        snap=snap,
+        benchmark="SPY",
+        period="1y",
+        today=date(2026, 1, 15),
+        price_loader=price_loader,
+        fx_loader=fx_loader,
+        info_lookup=lambda t: info.get(t, {}),
+        equity_values=[100_000.0, 95_000.0],
+    )
+
+    assert "NVDA.NE" in seen_loads
+    assert "NVDA" in seen_loads
+    assert report["beta"]["available"] is True
+    assert report["beta"]["source"] == "history"
+    beta = report["beta"]["by_ticker"]["NVDA.NE"]
+    assert beta["source"] == "history"
+    assert beta["price_ticker"] == "NVDA"
+    assert beta["beta"] == pytest.approx(1.6, abs=0.15)
+    assert not any("Beta assumed 1.0" in w for w in report["warnings"])
+    sectors = {row["group"]: row for row in report["exposures"]["sector"]}
+    assert sectors["Technology"]["pct"] == pytest.approx(70.0)
+    # The original CDR identity and CAD currency are preserved in weights.
+    assert report["concentration"]["positions"][0]["ticker"] == "NVDA.NE"

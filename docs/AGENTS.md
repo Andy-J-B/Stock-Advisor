@@ -226,7 +226,10 @@ When adding a command:
   `lot_disposal` cost basis and realized P&L. `Ledger.update_lot` is the
   reference implementation.
 - Canadian tickers: `.TO` is TSX (CAD), `.NE` is a CDR (CAD). Use
-  `ticker_map.py` rather than ad-hoc suffix stripping.
+  `ticker_map.py` rather than ad-hoc suffix stripping. Risk statistics and
+  dashboard charts fall back from sparse `.NE` history to US-equivalent
+  symbols (`ticker_map.us_candidate_tickers`) while keeping the original
+  CDR ticker/currency for positions, weights and exposure.
 - Holiday guard: nightly jobs and the CLI `--persist` commands are gated on
   both NYSE and TSX being open (`src/market_calendar.py`). Manual bypass is
   `--force` (CLI) or `force: true` (`workflow_dispatch`).

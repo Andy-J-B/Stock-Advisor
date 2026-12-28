@@ -64,43 +64,79 @@ class PortfolioService:
     def get_cost_basis(self, account: str, symbol: str) -> float:
         return self.portfolio_repo.get_cost_basis(account, symbol)
 
-    def ensure_price_bars(self, tickers: list[str], period: str = "1y") -> int:
-        total = 0
-        for t in set([x.upper() for x in tickers if x]):
+    @staticmethod
+    def _fetch_price_history(ticker: str, period: str):
+        try:
+            return data_client.get_price_history(ticker, period=period)
+        except Exception:
+            return None
+
+    def _save_price_history(self, ticker: str, hist) -> int:
+        if hist is None or hist.empty:
+            return 0
+        bars = []
+        for idx, row in hist.iterrows():
             try:
-                hist = data_client.get_price_history(t, period=period)
-                if hist.empty:
-                    continue
-                bars = []
-                for idx, row in hist.iterrows():
-                    try:
-                        d = (
-                            idx.date()
-                            if hasattr(idx, "date")
-                            else date.fromisoformat(str(idx)[:10])
-                        )
-                    except Exception:
-                        continue
-                    bars.append(
-                        {
-                            "ticker": t,
-                            "date": d,
-                            "open": float(row.get("Open")) if row.get("Open") is not None else None,
-                            "high": float(row.get("High")) if row.get("High") is not None else None,
-                            "low": float(row.get("Low")) if row.get("Low") is not None else None,
-                            "close": float(row.get("Close"))
-                            if row.get("Close") is not None
-                            else None,
-                            "adj_close": float(row.get("Close"))
-                            if row.get("Close") is not None
-                            else None,
-                            "volume": float(row.get("Volume"))
-                            if row.get("Volume") is not None
-                            else None,
-                            "source": "yfinance",
-                        }
-                    )
-                total += self.market_repo.save_price_bars(bars)
+                d = (
+                    idx.date()
+                    if hasattr(idx, "date")
+                    else date.fromisoformat(str(idx)[:10])
+                )
             except Exception:
                 continue
+            bars.append(
+                {
+                    "ticker": ticker,
+                    "date": d,
+                    "open": float(row.get("Open")) if row.get("Open") is not None else None,
+                    "high": float(row.get("High")) if row.get("High") is not None else None,
+                    "low": float(row.get("Low")) if row.get("Low") is not None else None,
+                    "close": float(row.get("Close"))
+                    if row.get("Close") is not None
+                    else None,
+                    "adj_close": float(row.get("Close"))
+                    if row.get("Close") is not None
+                    else None,
+                    "volume": float(row.get("Volume"))
+                    if row.get("Volume") is not None
+                    else None,
+                    "source": "yfinance",
+                }
+            )
+        try:
+            return self.market_repo.save_price_bars(bars)
+        except Exception:
+            return 0
+
+    def ensure_price_bars(self, tickers: list[str], period: str = "1y") -> int:
+        from src import ticker_map
+
+        total = 0
+        symbols = [
+            str(t or "").strip().upper()
+            for t in tickers
+            if str(t or "").strip()
+        ]
+        for t in dict.fromkeys(symbols):
+            hist = self._fetch_price_history(t, period)
+            if hist is not None and not hist.empty:
+                total += self._save_price_history(t, hist)
+            if hist is not None and not hist.empty and len(hist) >= 31:
+                continue
+            # Canadian CDRs often only have a handful of local bars.  Persist
+            # the US-listed equivalent under its own symbol so risk reports
+            # and charts can use a full history as a fallback.
+            try:
+                candidates = ticker_map.us_candidate_tickers(t)
+            except Exception:
+                candidates = []
+            for candidate in candidates:
+                if not candidate or candidate == t:
+                    continue
+                candidate_hist = self._fetch_price_history(candidate, period)
+                if candidate_hist is None or candidate_hist.empty:
+                    continue
+                total += self._save_price_history(candidate, candidate_hist)
+                if len(candidate_hist) >= 31:
+                    break
         return total

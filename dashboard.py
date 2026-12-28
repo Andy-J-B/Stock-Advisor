@@ -1313,10 +1313,37 @@ with tabs[4]:
                         if str(t).strip()
                     }
                 )
+                aliases = risk_report_mod.resolve_stat_aliases(tickers)
+                proxy_tickers = sorted(
+                    {
+                        aliases.get(ticker, ticker)
+                        for ticker in tickers
+                        if aliases.get(ticker, ticker) != ticker
+                    }
+                    - set(tickers)
+                )
                 try:
                     stats = _cached_live_stats(tuple(tickers))
                 except Exception:
                     stats = {}
+                needed_alias_stats = sorted(
+                    {
+                        aliases.get(ticker, ticker)
+                        for ticker in tickers
+                        if aliases.get(ticker, ticker) != ticker
+                        and (
+                            not stats.get(ticker)
+                            or (stats.get(ticker) or {}).get("beta") is None
+                            or not (stats.get(ticker) or {}).get("sector")
+                        )
+                    }
+                )
+                alias_stats: dict = {}
+                if needed_alias_stats:
+                    try:
+                        alias_stats = _cached_live_stats(tuple(needed_alias_stats))
+                    except Exception:
+                        alias_stats = {}
 
                 def _asset_type_for(info: dict) -> str:
                     quote_type = str(info.get("quote_type") or "").upper()
@@ -1334,6 +1361,18 @@ with tabs[4]:
                     if not ticker:
                         continue
                     info = stats.get(ticker) or {}
+                    alias = aliases.get(ticker, ticker)
+                    alias_info = alias_stats.get(alias) if alias != ticker else None
+                    if alias_info:
+                        merged_info = dict(alias_info)
+                        for key, value in info.items():
+                            if value not in (None, "", [], {}):
+                                merged_info[key] = value
+                        merged_info["currency"] = (
+                            str(info.get("currency") or "").upper()
+                            or infer_currency(ticker)
+                        )
+                        info = merged_info
                     currency = (
                         str(info.get("currency") or "").upper()
                         or infer_currency(ticker)
@@ -1375,7 +1414,9 @@ with tabs[4]:
                 end_date = date.fromisoformat(snap_date)
                 start_fetch = end_date - timedelta(days=400)
                 fetch_tickers = list(
-                    dict.fromkeys(list(tickers) + bench_symbols + ["CAD=X"])
+                    dict.fromkeys(
+                        list(tickers) + proxy_tickers + bench_symbols + ["CAD=X"]
+                    )
                 )
                 placeholders = ", ".join(
                     f":t{i}" for i in range(len(fetch_tickers))
@@ -1438,6 +1479,18 @@ with tabs[4]:
                         if currency_by_ticker.get(ticker) == "USD"
                         else raw
                     )
+                holding_ticker_set = set(tickers)
+                for ticker in proxy_tickers:
+                    if ticker in holding_ticker_set:
+                        continue
+                    raw = series_by_ticker.get(ticker, [])
+                    if not raw:
+                        continue
+                    prices[ticker] = (
+                        _to_cad(raw)
+                        if infer_currency(ticker) == "USD"
+                        else raw
+                    )
                 bench_curves: dict[str, list[tuple[date, float]]] = {}
                 for symbol in bench_symbols:
                     raw = series_by_ticker.get(symbol.upper(), [])
@@ -1487,6 +1540,7 @@ with tabs[4]:
                     limits=limits,
                     equity_values=equity_values,
                     today=end_date,
+                    ticker_aliases=aliases,
                 )
 
                 st.caption(

@@ -570,6 +570,72 @@ def test_render_email_omits_trade_plan_section_when_empty():
     assert "Action Plan — Entry, Stop" not in html
 
 
+def _fake_zone(ticker="NVDA"):
+    from src import watchlist_zones
+
+    return watchlist_zones.build_zone(
+        ticker,
+        {
+            "price": 100.0,
+            "currency": "USD",
+            "action": "Buy",
+            "entry_low": 95.0,
+            "entry_high": 97.0,
+            "stop": 90.0,
+            "target_1": 105.0,
+            "target_2": 112.0,
+            "rr": 2.5,
+            "accepted": True,
+        },
+        conviction=30.0,
+    )
+
+
+def test_render_email_includes_watchlist_zones_section():
+    html = newsletter.render_email(
+        _fake_run(),
+        _fake_snapshot(),
+        _fake_funds(),
+        watchlist_zones=[_fake_zone("NVDA")],
+    )
+    assert "Watchlist — Entry Zones &amp; Buy Triggers" in html
+    assert "95.00–97.00" in html
+    assert "pulls back into 95.00–97.00" in html
+    assert "alerts add --type entry_zone" in html
+
+
+def test_render_email_omits_watchlist_zones_section_when_empty():
+    html = newsletter.render_email(
+        _fake_run(), _fake_snapshot(), _fake_funds(), watchlist_zones=[]
+    )
+    assert "Watchlist — Entry Zones &amp; Buy Triggers" not in html
+    assert newsletter._watchlist_zones_section([]) == ""
+
+
+def test_watchlist_zones_section_caps_rows_and_escapes():
+    zones = [
+        {
+            "ticker": f"T{i}",
+            "price": 10.0,
+            "currency": "USD",
+            "entry_low": 9.0,
+            "entry_high": 9.5,
+            "stop": 8.0,
+            "target_1": 12.0,
+            "target_2": None,
+            "conviction": -5.0,
+            "conviction_label": "watch",
+            "buy_trigger": "Buy if <pullback>",
+        }
+        for i in range(11)
+    ]
+    section = newsletter._watchlist_zones_section(zones)
+    assert "T9" in section
+    assert "T10" not in section
+    assert "+1 more watchlist name(s)" in section
+    assert "&lt;pullback&gt;" in section
+
+
 def test_run_newsletter_preview(monkeypatch, tmp_path):
     snapshot_calls = []
     monkeypatch.setattr(
@@ -598,6 +664,11 @@ def test_run_newsletter_preview(monkeypatch, tmp_path):
     monkeypatch.setattr(
         newsletter.planning, "plans_for_brief", lambda run, limit=5: [_fake_plan("MSFT")]
     )
+    monkeypatch.setattr(
+        newsletter.watchlist_zones,
+        "build_watchlist_zones",
+        lambda limit=None: [_fake_zone("NVDA")],
+    )
     monkeypatch.chdir(tmp_path)
 
     ok = newsletter.run_newsletter(send=False)
@@ -609,6 +680,7 @@ def test_run_newsletter_preview(monkeypatch, tmp_path):
     assert "Executive Summary" in text
     assert "Investment Plan — AI Allocation" in text
     assert "Action Plan — Entry, Stop" in text
+    assert "Watchlist — Entry Zones &amp; Buy Triggers" in text
     assert "Market Read" in text
 
 
@@ -686,6 +758,9 @@ def test_run_newsletter_includes_performance_when_snapshots_exist(monkeypatch, t
     )
     monkeypatch.setattr(
         newsletter.planning, "plans_for_brief", lambda run, limit=5: []
+    )
+    monkeypatch.setattr(
+        newsletter.watchlist_zones, "build_watchlist_zones", lambda limit=None: []
     )
     seen = {}
 

@@ -101,6 +101,7 @@ Without `GEMINI_API_KEY`, commands fall back to locally-computed analysis.
 | `sync-predictions <snapshot-dir>` | Import, mirror to Supabase `predictions`, and evaluate rolling pending 1/7/30-day horizons |
 | `brief-weights --sentiment 0.25 --ml 0.30` | View/update conviction scoring weights |
 | `watchlist show / add --ticker X / remove --ticker X` | Manage watchlist tickers (scored by `brief`) |
+| `watchlist zones [--json] [--persist] [--limit N]` | Entry zones, stop/targets, conviction and "what would make me buy this" for each watchlist name |
 | `newsletter` | Build + email today's daily HTML newsletter |
 | `dashboard.py` | Streamlit app to browse conviction history day by day |
 
@@ -174,7 +175,10 @@ Supabase (`alert_rules`, `alert_events`, `alert_settings`) so scheduled CI
 runners start from shared state. Rule types: `price_above`, `price_below`,
 `pct_move`, `stop_hit`, `target_hit`, `conviction_flip`, `rsi_overbought`,
 `rsi_oversold`, `volume_spike`, `earnings_tomorrow`, `ex_dividend_tomorrow`,
-`concentration_breach`, `drawdown_breach`. Ticker rules fire only when that
+`entry_zone`, `concentration_breach`, `drawdown_breach`. `entry_zone` resolves
+the ticker's current trade-plan entry range (no threshold needed) and fires
+when price is inside it; `conviction_flip` fires on a score jump of ±25 or a
+crossing of the ±25 action thresholds. Ticker rules fire only when that
 ticker's exchange (NYSE for US symbols, TSX for `.TO`/`.NE`) is in its regular
 session (09:30–16:00 ET on a trading day); portfolio rules evaluate whenever
 either market is open.
@@ -182,6 +186,7 @@ either market is open.
 ```bash
 python main.py alerts add --type price_above --ticker AAPL --threshold 200 --severity warning --cooldown 60
 python main.py alerts add --type stop_hit --ticker AAPL      # levels resolved from the trade plan
+python main.py alerts add --type entry_zone --ticker AAPL   # fires when price enters the plan buy zone
 python main.py alerts list [--active-only] [--json]
 python main.py alerts test 1 [--dry-run]
 python main.py alerts check --dry-run          # prints what would fire; sends/records nothing
@@ -238,6 +243,33 @@ python main.py calendar --days 14
 python main.py calendar --days 30 --tickers NVDA,MSFT.TO
 python main.py settings --earnings-block-days 3 --earnings-warn-days 7
 python main.py plan NVDA --ignore-earnings
+```
+
+### Watchlist entry zones (`watchlist zones`)
+
+`python main.py watchlist zones [--json] [--persist] [--limit N]` turns each
+watchlist name into a concrete buy decision using the same deterministic trade
+plan as `plan`: current price, conviction badge (±25), entry zone, stop,
+targets, R:R and a plain-English "what would make me buy this" trigger. It
+never chases: names above the zone show the pullback level, names below show
+what they need to reclaim, and rejected or low-conviction plans explain what
+must change. Conviction comes from the latest local brief recommendation,
+falling back to the latest Supabase `brief_runs`/`ticker_scores` composite.
+Missing price/plan data is isolated per ticker with a warning.
+
+`--persist` upserts the current-state `watchlist_zones` table in Supabase
+(pruning departed tickers) for the dashboard tab and nightly workflow; `--json`
+emits the full payload. Add alerts for zone entries
+(`alerts add --type entry_zone --ticker X`) and conviction threshold crossings
+(`alerts add --type conviction_flip --ticker X`, default jump ±25 or crossing
+±25). The nightly brief workflow refreshes the Supabase mirror, the newsletter
+renders up to 10 watchlist names with the same trigger, and the dashboard's
+Watchlist Zones tab shows the current mirror.
+
+```bash
+python main.py watchlist zones
+python main.py watchlist zones --limit 10 --json
+python main.py watchlist zones --persist
 ```
 
 ## How `top-buys` Works
@@ -349,6 +381,7 @@ Stock-Advisor/
     ├── risk.py             # VaR, CVaR, Sharpe, Sortino, Max Drawdown
     ├── event_calendar.py   # Earnings / dividend / split + curated macro calendar
     ├── alerts.py           # Alert rules, intraday evaluation, cooldown, webhook/email delivery
+    ├── watchlist_zones.py  # Watchlist entry zones, buy triggers, conviction lookup, Supabase mirror
     ├── optimizer.py        # PyPortfolioOpt wrapper + discrete allocation
     ├── features.py         # Lagged feature engineering (no lookahead bias)
     ├── ml_model.py         # LightGBM classifier (walk-forward CV, auto-retrain)
@@ -554,7 +587,10 @@ warning is shown whenever `tier="research"` rows are visible.
    - `stock_status_rows` — one ranked row per company per group (price, day change,
      market cap, P/E, dividend yield, 52-week range, ATH + date, distance from ATH,
      target, upside, analyst counts, consensus)
-6. `python main.py brief --notify` posts the score summary **plus the market recap** to your webhook.
+6. `python main.py watchlist zones --persist` upserts the current-state
+   `watchlist_zones` mirror (per-ticker entry zone, stop/targets, conviction,
+   zone status and "what would make me buy this"; departed tickers are pruned).
+7. `python main.py brief --notify` posts the score summary **plus the market recap** to your webhook.
 
 ### Automated nightly runs
 
@@ -571,13 +607,16 @@ guard; the CLI `--persist` commands also refuse non-trading days unless
 outcomes for the track record. A follow-up `top-buys` job runs `python main.py
 top-buys --limit 10 --persist`, a `stock-status` job runs `python main.py
 stock-status --us 30 --ca 5 --persist`, and the `newsletter` job runs after all
-of them (it still sends if either enrichment job fails). (`.gitlab-ci.yml`
-provides the same dispatch for running it on GitLab schedules instead.) Add the
-API keys + `DATABASE_URL`/`DATABASE_REST_URL`/`SUPABASE_PUBLISHABLE_KEY`/
-`NOTIFY_WEBHOOK_URL` as repo Actions secrets (or GitLab project CI/CD variables).
-Run `sql/supabase_brief.sql` once before the first nightly run so the enrichment
-jobs can persist to the `top_buys_*`, `stock_status_*`, `price_bars_daily`,
-`signal_outcomes`, `trade_plans` and `predictions` tables.
+of them (it still sends if either enrichment job fails). A
+`watchlist zones --persist` step refreshes the `watchlist_zones` mirror after
+the brief (`continue-on-error`, so it never blocks the newsletter).
+(`.gitlab-ci.yml` provides the same dispatch for running it on GitLab
+schedules instead.) Add the API keys + `DATABASE_URL`/`DATABASE_REST_URL`/
+`SUPABASE_PUBLISHABLE_KEY`/`NOTIFY_WEBHOOK_URL` as repo Actions secrets (or
+GitLab project CI/CD variables). Run `sql/supabase_brief.sql` once before the
+first nightly run so the enrichment jobs can persist to the `top_buys_*`,
+`stock_status_*`, `price_bars_daily`, `signal_outcomes`, `trade_plans`,
+`predictions` and `watchlist_zones` tables.
 
 ### Purging a bad run date
 
@@ -596,8 +635,8 @@ It uses `DATABASE_URL` (or `SUPABASE_DB_URL`) and deletes `brief_runs`,
 (and items), `top_buys_runs` (and picks), `stock_status_runs` (and rows),
 `signal_outcomes`, `predictions`, `price_bars_daily` and
 `position_performance_daily` rows scoped to that date. Current-state mirrors
-(`portfolio_holdings`, `portfolio_accounts`, `ledger_*`, `watchlist`) are
-intentionally untouched. The same operation is available from Actions via
+(`portfolio_holdings`, `portfolio_accounts`, `ledger_*`, `watchlist`,
+`watchlist_zones`) are intentionally untouched. The same operation is available from Actions via
 `.github/workflows/purge-date.yml` (`workflow_dispatch` input `date`, optional
 `dry_run`; or a `repository_dispatch` event `purge-date` with
 `{"date": "YYYY-MM-DD"}`). Purge by `run_date`: data synced for a valid prior
@@ -634,6 +673,9 @@ HTML digest and emails it via Gmail SMTP (stdlib `smtplib`, no extra deps):
 - **Valuation snapshot** — market cap, P/E (TTM + forward), price/book,
   dividend yield, 52-week range, target price (best-effort via yfinance)
 - **Company news** for the day's top movers
+- **Watchlist entry zones** — up to 10 names with price, buy zone, stop/targets,
+  conviction and "what would make me buy this" (best-effort; omitted when no
+  zones are available)
 - **Top Buys** (bottom section) — the persisted multi-factor screen: rank, price,
   upside, score, verdict, tags, score drivers, risk flags, summary stats
   (average score/upside, Strong Buy count) and the AI investment case. Loaded
@@ -692,6 +734,7 @@ GitHub Actions nightly-brief workflow (see below):
 - **Stock Status** tab: the selected day's market-leaders snapshot — summary metrics (names, average distance from ATH/upside, Strong Buy count), group filter, distance-from-ATH bar chart, ranked table (market cap, P/E, 52-week range, ATH, consensus, upside), and expandable analyst breakdowns. Falls back to the latest saved snapshot when the selected date has none.
 - **Transactions** tab: mirrored ledger rows up to the selected day, filterable by account/ticker, with quantity, price, fee, cash delta, currency and FX rate.
 - **Tax Lots** tab: open lots by default (toggle to include closed), filterable by account/ticker, showing acquired date, remaining quantity, cost per share, account-currency and CAD cost basis, source and whether the lot is an estimate.
+- **Watchlist Zones** tab: current entry zone, stop/targets, conviction, zone status and "what would make me buy this" for each watchlist name from the `watchlist_zones` mirror, with summary metrics (names, in entry zone, buy candidates) and a hint when the table is missing or empty.
 - Expandable per-ticker details panel: top headline, analyst breakdown, signal agreement, anomaly detail, action suggestion, and full reasoning
 
 #### Trigger the nightly brief from the dashboard
@@ -797,6 +840,6 @@ Fetches S&P 500 / TSX 60 constituents from Wikipedia (cached 7d), narrows the un
 .venv/bin/python -m pytest tests/ -v
 ```
 
-717 tests across 53 files: cache, database, migrations (v1→v2 backfill + reconciliation + failure restore), ledger (FIFO/LIFO/average, FX, splits, dividends, transfers), money rounding, portfolio facade, repositories/services, CLI ledger commands, setup, indicators, risk, optimizer, sentiment, features, ML model, anomaly detection, screener (pillar scores, risk flags, revisions, multi-factor ranking), brief (scores, market overview, enrichment + recommendations, Supabase ledger mirror), newsletter (render, exec summary, fundamentals, recipients, SMTP, preview), event calendar (corporate dates, macro schedule, earnings blackout), alerts (rules, evaluation, cooldown, market hours, delivery, Supabase mirror), Canadian-to-US ticker mapping, and CLI helpers.
+734 tests across 55 files: cache, database, migrations (v1→v2 backfill + reconciliation + failure restore), ledger (FIFO/LIFO/average, FX, splits, dividends, transfers), money rounding, portfolio facade, repositories/services, CLI ledger commands, setup, indicators, risk, optimizer, sentiment, features, ML model, anomaly detection, screener (pillar scores, risk flags, revisions, multi-factor ranking), brief (scores, market overview, enrichment + recommendations, Supabase ledger mirror), newsletter (render, exec summary, fundamentals, recipients, SMTP, preview, watchlist zones), event calendar (corporate dates, macro schedule, earnings blackout), alerts (rules, evaluation, cooldown, market hours, delivery, Supabase mirror, entry-zone kind), watchlist entry zones (status, buy triggers, conviction lookup, Supabase mirror, CLI), Canadian-to-US ticker mapping, and CLI helpers.
 
 CI: ruff lint + pytest with coverage (Python 3.12). `run_brief()` is headless-safe under CI/non-TTY (default risk allocation instead of the interactive setup prompt).

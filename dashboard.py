@@ -418,6 +418,7 @@ tabs = st.tabs(
         "Lots",
         "Track Record",
         "Alerts",
+        "Watchlist Zones",
     ]
 )
 
@@ -3332,4 +3333,111 @@ with tabs[14]:
         st.info(
             f"Alert events unavailable: {e}. Run `sql/supabase_brief.sql` to "
             "create the `alert_events` table."
+        )
+
+with tabs[15]:
+    st.header("Watchlist Zones — What Would Make Me Buy This")
+    st.caption(
+        "Entry zone, stop, targets, conviction and buy trigger for each "
+        "watchlist name. Persist with `python main.py watchlist zones --persist`; "
+        "read-only here."
+    )
+    try:
+        zones_df = pd.read_sql(
+            text(
+                "SELECT ticker, price, currency, conviction, entry_low, entry_high, "
+                "stop, target_1, target_2, zone_status, buy_trigger, updated_at "
+                "FROM watchlist_zones ORDER BY ticker"
+            ),
+            engine,
+        )
+        if zones_df.empty:
+            st.info(
+                "No watchlist zones saved yet. Run "
+                "`python main.py watchlist zones --persist`."
+            )
+        else:
+            in_zone = int(
+                (zones_df["zone_status"].astype(str) == "in_zone").sum()
+            )
+            c1, c2, c3 = st.columns(3)
+            c1.metric("Watchlist Names", len(zones_df))
+            c2.metric("In Entry Zone", in_zone)
+            c3.metric(
+                "Buy Candidates",
+                int(
+                    (
+                        pd.to_numeric(zones_df["conviction"], errors="coerce")
+                        >= 25
+                    ).sum()
+                ),
+            )
+            zones_view = zones_df.copy()
+            zones_view["price"] = zones_view.apply(
+                lambda r: (
+                    f"{float(r['price']):,.2f} {r.get('currency') or ''}".strip()
+                    if pd.notna(r.get("price"))
+                    else "—"
+                ),
+                axis=1,
+            )
+            zones_view["entry_zone"] = zones_view.apply(
+                lambda r: (
+                    f"{float(r['entry_low']):,.2f}–{float(r['entry_high']):,.2f}"
+                    if pd.notna(r.get("entry_low"))
+                    and pd.notna(r.get("entry_high"))
+                    else "—"
+                ),
+                axis=1,
+            )
+            zones_view["targets"] = zones_view.apply(
+                lambda r: " / ".join(
+                    f"{float(v):,.2f}"
+                    for v in (r.get("target_1"), r.get("target_2"))
+                    if pd.notna(v)
+                )
+                or "—",
+                axis=1,
+            )
+            zones_view["conviction"] = zones_view["conviction"].map(
+                lambda v: f"{float(v):+.1f}" if pd.notna(v) else "n/a"
+            )
+            zones_view["stop"] = zones_view["stop"].map(
+                lambda v: f"{float(v):,.2f}" if pd.notna(v) else "—"
+            )
+            zones_view = zones_view[
+                [
+                    "ticker",
+                    "price",
+                    "entry_zone",
+                    "stop",
+                    "targets",
+                    "conviction",
+                    "zone_status",
+                    "buy_trigger",
+                    "updated_at",
+                ]
+            ].rename(
+                columns={
+                    "ticker": "Ticker",
+                    "price": "Price",
+                    "entry_zone": "Buy zone",
+                    "stop": "Stop",
+                    "targets": "Targets",
+                    "conviction": "Conviction",
+                    "zone_status": "Status",
+                    "buy_trigger": "What would make me buy this",
+                    "updated_at": "Updated",
+                }
+            )
+            st.dataframe(
+                zones_view,
+                use_container_width=True,
+                hide_index=True,
+            )
+    except Exception as e:
+        st.info(
+            f"Watchlist zones unavailable: {e}. Run `sql/supabase_brief.sql` to "
+            "create the `watchlist_zones` table, then "
+            "`python main.py watchlist zones --persist`."
         )

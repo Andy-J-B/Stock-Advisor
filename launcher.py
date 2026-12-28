@@ -121,7 +121,9 @@ EXAMPLES: dict[str, str] = {
     "watchlist": (
         "watchlist show\n"
         "watchlist add --ticker NVDA,MSFT\n"
-        "watchlist remove --ticker NVDA"
+        "watchlist remove --ticker NVDA\n"
+        "watchlist zones\n"
+        "watchlist zones --json --persist"
     ),
     "add-stock": (
         "add-stock AAPL 10 185.50 --account USD\n"

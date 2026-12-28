@@ -26,7 +26,7 @@ from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from email.utils import formataddr, formatdate
 
-from src import brief, data_client, portfolio, screener, market_leaders, track_record, investment_plan, planning
+from src import brief, data_client, portfolio, screener, market_leaders, track_record, investment_plan, planning, watchlist_zones
 from src import news as news_utils
 
 DEFAULT_RECIPIENT = "080.abae@gmail.com"
@@ -469,6 +469,101 @@ def _trade_plan_section(plans: list) -> str:
     return "".join(rows)
 
 
+def _watchlist_zones_section(zones: list) -> str:
+    """Render watchlist entry zones and the exact buy trigger for each name."""
+    rows_data: list[dict] = []
+    for zone in zones or []:
+        if hasattr(zone, "to_dict"):
+            rows_data.append(zone.to_dict())
+        elif isinstance(zone, dict):
+            rows_data.append(zone)
+    rows_data = [row for row in rows_data if row.get("ticker")]
+    if not rows_data:
+        return ""
+
+    def _fmt(value) -> str:
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            return "—"
+        return f"{number:,.2f}"
+
+    out = [
+        '<tr><td class="sec" style="padding:24px 34px 26px;'
+        'border-top:1px solid #EEF0F3;">'
+        '<div class="sec-t" style="font-size:11px;font-weight:700;'
+        'letter-spacing:1.5px;text-transform:uppercase;color:#0052FF;">'
+        "Watchlist — Entry Zones &amp; Buy Triggers</div>"
+        '<div class="ds" style="font-size:12px;line-height:18px;margin-top:6px;'
+        'color:#5B616E;">What would make me buy this: the pullback zone, '
+        "conviction gate, stop and targets for each watchlist name. No chasing."
+        "</div>"
+        '<table role="presentation" cellspacing="0" cellpadding="0" border="0" '
+        'width="100%" class="tbl" style="margin-top:12px;">'
+        f"{_thead(['Ticker', 'Price', 'Buy zone', 'Stop / Targets', 'Conviction', 'What would make me buy'], right={1, 2, 3, 4})}",
+    ]
+    for row in rows_data[:10]:
+        conviction = row.get("conviction")
+        try:
+            conv_text = (
+                f"{float(conviction):+.1f} ({row.get('conviction_label') or ''})"
+                if conviction is not None
+                else "n/a"
+            )
+        except (TypeError, ValueError):
+            conv_text = "n/a"
+        buy_zone = "—"
+        if row.get("entry_low") is not None and row.get("entry_high") is not None:
+            buy_zone = f"{_fmt(row.get('entry_low'))}–{_fmt(row.get('entry_high'))}"
+        risk_bits = []
+        if row.get("stop") is not None:
+            risk_bits.append(f"stop {_fmt(row.get('stop'))}")
+        if row.get("target_1") is not None or row.get("target_2") is not None:
+            targets = " / ".join(
+                _fmt(value)
+                for value in (row.get("target_1"), row.get("target_2"))
+                if value is not None
+            )
+            risk_bits.append(f"T {targets}")
+        risk_text = "<br>".join(risk_bits) if risk_bits else "—"
+        price = row.get("price")
+        price_cell = (
+            f"{_fmt(price)} <span class=\"dm\" style=\"color:#9AA0A6;"
+            f"font-size:11px;\">{html_escape.escape(str(row.get('currency') or ''))}</span>"
+            if price is not None
+            else "—"
+        )
+        out.append(
+            _trow(
+                [
+                    _ticker_cell(str(row.get("ticker") or "")),
+                    price_cell,
+                    buy_zone,
+                    risk_text,
+                    html_escape.escape(conv_text),
+                    f'<span class="ds" style="font-size:12px;color:#5B616E;">'
+                    f"{html_escape.escape(str(row.get('buy_trigger') or ''))}</span>",
+                ],
+                right={1, 2, 3, 4},
+            )
+        )
+    out.append("</table>")
+    if len(rows_data) > 10:
+        out.append(
+            '<div class="ds" style="font-size:11px;margin-top:8px;color:#9AA0A6;">'
+            f"+{len(rows_data) - 10} more watchlist name(s) — run "
+            "`watchlist zones`.</div>"
+        )
+    out.append(
+        '<div class="ds" style="font-size:11px;line-height:17px;margin-top:10px;'
+        'color:#9AA0A6;">Entry zones come from deterministic trade plans; '
+        "conviction is the latest stored brief score. Set alerts with "
+        "`alerts add --type entry_zone --ticker X` and `conviction_flip`."
+        "</div></td></tr>"
+    )
+    return "".join(out)
+
+
 def _event_section(events: list[dict]) -> str:
     """Render upcoming earnings / ex-dividend / macro flags."""
     rows = [
@@ -525,6 +620,7 @@ def render_email(
     track_record_summary: dict | None = None,
     investment_plan_markdown: str | None = None,
     trade_plans: list | None = None,
+    watchlist_zones: list | None = None,
     performance_summary: dict | None = None,
 ) -> str:
     """Build the full HTML newsletter body (table layout, email-client safe)."""
@@ -733,6 +829,10 @@ def render_email(
     # ---- Deterministic trade plans (entry/stop/target/size) ----
     if trade_plans:
         h.append(_trade_plan_section(trade_plans))
+
+    # ---- Watchlist entry zones & "what would make me buy this" ----
+    if watchlist_zones:
+        h.append(_watchlist_zones_section(watchlist_zones))
 
     # ---- Performance vs benchmark (XIRR / true TWR) ----
     if performance_summary:
@@ -1425,6 +1525,12 @@ def run_newsletter(send: bool = True, preview: bool = False, include_plan: bool 
     except Exception as exc:  # a plan failure must never block the email
         print(f"[yellow]Trade plans unavailable: {exc}[/yellow]")
 
+    zone_rows = []
+    try:
+        zone_rows = watchlist_zones.build_watchlist_zones(limit=10)
+    except Exception as exc:  # a zone failure must never block the email
+        print(f"[yellow]Watchlist zones unavailable: {exc}[/yellow]")
+
     performance_summary = None
     try:
         from src.database import PortfolioSnapshot
@@ -1462,6 +1568,7 @@ def run_newsletter(send: bool = True, preview: bool = False, include_plan: bool 
         track_record_summary=track_summary,
         investment_plan_markdown=plan_markdown,
         trade_plans=trade_plans,
+        watchlist_zones=zone_rows,
         performance_summary=performance_summary,
     )
 

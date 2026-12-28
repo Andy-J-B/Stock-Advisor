@@ -74,6 +74,7 @@ Never edit committed runtime data under `data/`.
 | `src/market_calendar.py` | NYSE/TSX trading-day guard used by CI and `--persist` commands. |
 | `src/event_calendar.py` | Earnings/dividend/split + curated FOMC/CPI/GDP/jobs event calendar and countdown flags. |
 | `src/alerts.py` | Alert rule CRUD, evaluation, cooldown, market-hours/quiet-hours guards, webhook/email delivery, Supabase mirror/pull. |
+| `src/watchlist_zones.py` | Deterministic watchlist entry zones, buy triggers, latest conviction lookup (local + Supabase fallback), and `watchlist_zones` Supabase current-state mirror. |
 | `src/supabase_maintenance.py` | Transactional date purge for bad Supabase runs (`main.py purge-date`). |
 | `src/market_leaders.py` | `stock-status` market-cap leaders snapshot. |
 | `src/predictions.py`, `src/track_record.py` | Prediction import/evaluation and track-record analytics. |
@@ -98,6 +99,10 @@ Core tables:
 - `dividend`, `corporate_action`, snapshots, `setting`, `cache_entry`.
 - `alert_rule`, `alert_event` — alert rules and fired-event history (P0.3);
   Supabase mirrors are `alert_rules`, `alert_events`, `alert_settings`.
+  `entry_zone` rules resolve the live trade-plan entry range (no threshold).
+- Watchlist entry zones are derived on demand by `src/watchlist_zones.py`; they
+  add no local SQLite table (schema stays v6). Supabase `watchlist_zones` is a
+  ticker-keyed current-state mirror written only by `watchlist zones --persist`.
 - `v_position`, `v_account_cash` — derived views used by queries.
 
 Critical rules:
@@ -188,7 +193,8 @@ When adding a command:
   local ledger. Its sidebar trigger uses `src/github_dispatch.py` and the
   `GITHUB_REPO` / `GITHUB_DISPATCH_TOKEN` secrets.
 - `src/newsletter.py` renders HTML and sends SMTP; preview/fallback must work
-  without credentials.
+  without credentials. The optional watchlist-zones section is built
+  best-effort with `limit=10` and omitted when empty.
 - `src/investment_plan.py` builds the newsletter's AI buy plan from
   `portfolio.snapshot()` cash/holdings, `run.market` headlines and the
   `stock-status` distance-from-ATH rows. Gemini output is Markdown rendered

@@ -16,7 +16,7 @@ from rich.prompt import Confirm
 from src import setup, portfolio, advisor, config, data_client, __version__
 from src import risk, indicators, optimizer, features, ml_model, anomaly, ticker_map
 from src import screener, brief, newsletter, market_leaders, track_record, predictions
-from src import supabase_maintenance, market_calendar, planning, event_calendar, alerts
+from src import supabase_maintenance, market_calendar, planning, event_calendar, alerts, watchlist_zones
 from src.database import (
     get_watchlist,
     add_to_watchlist,
@@ -2488,13 +2488,30 @@ def stock_status(
 
 @app.command()
 def watchlist(
-    action: str = typer.Argument("show", help="show, add, or remove"),
+    action: str = typer.Argument(
+        "show", help="show, add, remove, or zones (entry zones)."
+    ),
     ticker: str = typer.Option(
         None, "--ticker", "-t", help="Ticker(s) to add/remove, comma-separated"
     ),
+    as_json: bool = typer.Option(
+        False, "--json", help="Emit machine-readable JSON (zones)."
+    ),
+    persist: bool = typer.Option(
+        False,
+        "--persist",
+        help="Mirror entry zones to Supabase watchlist_zones (zones).",
+    ),
+    limit: int = typer.Option(
+        0, "--limit", help="Maximum watchlist names to show (0 = all)."
+    ),
 ):
-    """Manage your watchlist (tickers you want to track but don't own)."""
-    if action == "add":
+    """Manage your watchlist and compute entry zones / buy triggers."""
+    action_key = (action or "show").strip().lower().replace("_", "-")
+    action_key = {"ls": "show", "zone": "zones", "plan": "zones"}.get(
+        action_key, action_key
+    )
+    if action_key == "add":
         if not ticker:
             console.print("[red]Provide --ticker to add.[/red]")
             raise typer.Exit(code=1)
@@ -2508,7 +2525,7 @@ def watchlist(
             else:
                 console.print(f"[yellow]{t.upper()} is already on the watchlist.[/yellow]")
 
-    elif action == "remove":
+    elif action_key == "remove":
         if not ticker:
             console.print("[red]Provide --ticker to remove.[/red]")
             raise typer.Exit(code=1)
@@ -2521,6 +2538,101 @@ def watchlist(
                 console.print(f"[green]Removed {t.upper()} from watchlist.[/green]")
             else:
                 console.print(f"[yellow]{t.upper()} is not on the watchlist.[/yellow]")
+
+    elif action_key == "zones":
+        if limit < 0:
+            console.print("[red]--limit must be zero or positive.[/red]")
+            raise typer.Exit(code=1)
+        try:
+            with console.status(
+                "[bold cyan]Building watchlist entry zones...[/bold cyan]"
+            ):
+                zones = watchlist_zones.build_watchlist_zones(
+                    limit=limit or None
+                )
+        except ValueError as exc:
+            console.print(f"[red]{exc}[/red]")
+            raise typer.Exit(code=1) from None
+        if not zones:
+            console.print(
+                "[yellow]Watchlist is empty. Use 'watchlist add --ticker AAPL'.[/yellow]"
+            )
+            return
+        if persist:
+            persisted = watchlist_zones.persist_zones_to_supabase(zones)
+            if not as_json:
+                if persisted:
+                    console.print(
+                        "[green]Watchlist zones persisted to Supabase.[/green]"
+                    )
+                else:
+                    console.print(
+                        "[yellow]Watchlist zones not persisted "
+                        "(Supabase REST not configured or write failed).[/yellow]"
+                    )
+        if as_json:
+            typer.echo(
+                json.dumps(
+                    [zone.to_dict() for zone in zones],
+                    indent=2,
+                    default=str,
+                )
+            )
+            return
+        table = Table(
+            title=f"Watchlist Entry Zones ({len(zones)})",
+            border_style="bright_blue",
+        )
+        table.add_column("Ticker", style="bold cyan")
+        table.add_column("Price", justify="right")
+        table.add_column("Conviction", justify="right")
+        table.add_column("Buy zone", justify="right")
+        table.add_column("Stop", justify="right")
+        table.add_column("Targets", justify="right")
+        table.add_column("What would make me buy this")
+        for zone in zones:
+            cur = zone.currency or ""
+            price_text = (
+                f"{zone.price:,.2f} {cur}".strip()
+                if zone.price is not None
+                else "-"
+            )
+            conv_text = (
+                f"{zone.conviction:+.1f} ({zone.conviction_label})"
+                if zone.conviction is not None
+                else "n/a"
+            )
+            zone_text = (
+                f"{zone.entry_low:,.2f}–{zone.entry_high:,.2f}"
+                if zone.entry_low is not None and zone.entry_high is not None
+                else "-"
+            )
+            stop_text = f"{zone.stop:,.2f}" if zone.stop is not None else "-"
+            if zone.target_1 is not None or zone.target_2 is not None:
+                targets_text = " / ".join(
+                    f"{value:,.2f}"
+                    for value in (zone.target_1, zone.target_2)
+                    if value is not None
+                )
+            else:
+                targets_text = "-"
+            table.add_row(
+                zone.ticker,
+                price_text,
+                conv_text,
+                zone_text,
+                stop_text,
+                targets_text,
+                zone.buy_trigger,
+            )
+        console.print(table)
+        console.print(
+            "[dim]Entry zones come from deterministic trade plans; conviction "
+            "uses the latest stored brief score. Add alerts with "
+            "`alerts add --type entry_zone --ticker X` and "
+            "`alerts add --type conviction_flip --ticker X`.[/dim]"
+        )
+        return
 
     else:
         # show

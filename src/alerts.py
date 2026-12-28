@@ -43,6 +43,7 @@ KINDS = (
     "volume_spike",
     "earnings_tomorrow",
     "ex_dividend_tomorrow",
+    "entry_zone",
     "concentration_breach",
     "drawdown_breach",
 )
@@ -60,6 +61,7 @@ DEFAULT_SEVERITY = {
     "volume_spike": "info",
     "earnings_tomorrow": "warning",
     "ex_dividend_tomorrow": "info",
+    "entry_zone": "warning",
     "concentration_breach": "critical",
     "drawdown_breach": "critical",
 }
@@ -75,6 +77,7 @@ KIND_LABELS = {
     "volume_spike": "Volume spike",
     "earnings_tomorrow": "Earnings tomorrow",
     "ex_dividend_tomorrow": "Ex-dividend tomorrow",
+    "entry_zone": "Entry zone",
     "concentration_breach": "Concentration breach",
     "drawdown_breach": "Drawdown breach",
 }
@@ -209,6 +212,8 @@ def _format_threshold(kind: str, threshold: float | None) -> str:
             return "configured limit"
         if kind == "drawdown_breach":
             return "configured limit"
+        if kind == "entry_zone":
+            return "plan zone"
         return "-"
     if kind in ("rsi_overbought", "rsi_oversold"):
         return f"{threshold:g}"
@@ -257,9 +262,12 @@ def resolve_plan_levels(ticker: str) -> dict[str, Any]:
 
     plan = planning.plan_ticker(ticker, fetch_lots=False)
     return {
+        "entry_low": float(plan.entry_low),
+        "entry_high": float(plan.entry_high),
         "stop": float(plan.stop),
         "target_1": float(plan.target_1),
         "target_2": float(plan.target_2),
+        "rr": float(plan.rr),
         "action": plan.action,
     }
 
@@ -314,7 +322,7 @@ def create_rule(
         number = float(
             levels["stop"] if clean_kind == "stop_hit" else levels["target_1"]
         )
-    if clean_kind in ("earnings_tomorrow", "ex_dividend_tomorrow"):
+    if clean_kind in ("earnings_tomorrow", "ex_dividend_tomorrow", "entry_zone"):
         number = None
 
     if number is not None:
@@ -1407,10 +1415,57 @@ def evaluate_rule(
     plan_fn = plan_fn or resolve_plan_levels
     limits_fn = limits_fn or _default_limits
 
-    if kind in ("price_above", "price_below", "pct_move", "stop_hit", "target_hit"):
+    if kind in (
+        "price_above",
+        "price_below",
+        "pct_move",
+        "stop_hit",
+        "target_hit",
+        "entry_zone",
+    ):
         price, prev = _quote_values(ticker or "", quote_fn, warnings)
         if price is None:
             return _result(warnings=warnings)
+        if kind == "entry_zone":
+            try:
+                levels = plan_fn(ticker or "")
+            except Exception as exc:  # noqa: BLE001
+                warnings.append(
+                    f"{ticker}: trade plan unavailable ({exc}); entry_zone skipped."
+                )
+                return _result(price=price, warnings=warnings)
+            low = _level_value(levels, "entry_low")
+            high = _level_value(levels, "entry_high")
+            if low is None or high is None or low <= 0 or high <= 0:
+                warnings.append(
+                    f"{ticker}: entry zone unavailable; entry_zone skipped."
+                )
+                return _result(price=price, warnings=warnings)
+            if low > high:
+                low, high = high, low
+            triggered = low - 1e-9 <= price <= high + 1e-9
+            stop = _level_value(levels, "stop")
+            target_1 = _level_value(levels, "target_1")
+            msg = (
+                f"{ticker} price {price:,.2f} entered buy zone "
+                f"{low:,.2f}–{high:,.2f}"
+            )
+            if stop is not None:
+                msg += f" (stop {stop:,.2f})"
+            return _result(
+                triggered=triggered,
+                message=msg if triggered else "",
+                price=price,
+                context={
+                    "price": price,
+                    "entry_low": low,
+                    "entry_high": high,
+                    "stop": stop,
+                    "target_1": target_1,
+                    "relation": "in_zone",
+                },
+                warnings=warnings,
+            )
         if kind == "price_above":
             if threshold is None:
                 warnings.append(f"{ticker}: threshold missing; skipped.")

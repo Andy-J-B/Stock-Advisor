@@ -807,3 +807,43 @@ create policy "allow update" on alert_settings
     for update using (true) with check (true);
 create policy "allow delete" on alert_settings
     for delete using (true);
+
+-- ---------------------------------------------------------------------------
+-- Watchlist entry zones (P1.5; derived current state written by
+-- `main.py watchlist zones --persist`). Keyed by ticker; re-generated daily.
+-- ---------------------------------------------------------------------------
+
+create table if not exists watchlist_zones (
+    ticker               text primary key,
+    updated_at           timestamptz not null default now(),
+    price                numeric,
+    currency             text,
+    action               text,
+    conviction           numeric,
+    entry_low            numeric,
+    entry_high           numeric,
+    stop                 numeric,
+    target_1             numeric,
+    target_2             numeric,
+    rr                   numeric,
+    suggested_shares     integer default 0,
+    suggested_value_cad  numeric default 0,
+    zone_status          text,
+    distance_pct         numeric,
+    buy_trigger          text,
+    accepted             boolean not null default false,
+    earnings_date        date,
+    earnings_in_days     integer,
+    warnings             jsonb not null default '[]'::jsonb,
+    data_warning         text
+);
+
+alter table watchlist_zones enable row level security;
+
+create policy "allow read" on watchlist_zones for select using (true);
+create policy "allow write" on watchlist_zones
+    for insert with check (true);
+create policy "allow update" on watchlist_zones
+    for update using (true) with check (true);
+create policy "allow delete" on watchlist_zones
+    for delete using (true);

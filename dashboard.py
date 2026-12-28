@@ -1266,9 +1266,19 @@ with tabs[3]:
 with tabs[4]:
     st.header("Risk Limits")
     try:
+        import importlib
         from src import risk_report as risk_report_mod
         from src.instruments import infer_currency
         from src.performance_report import choose_benchmarks
+
+        # Long-lived Streamlit processes can retain an older imported module
+        # across script reloads; refresh it so new helpers are available.
+        if not hasattr(risk_report_mod, "resolve_stat_aliases"):
+            risk_report_mod = importlib.reload(risk_report_mod)
+        from src import ticker_map as ticker_map_mod
+
+        if not hasattr(ticker_map_mod, "us_candidate_tickers"):
+            importlib.reload(ticker_map_mod)
 
         selected_snap_df = pd.read_sql(
             text(

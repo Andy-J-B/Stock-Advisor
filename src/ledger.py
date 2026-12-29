@@ -26,6 +26,7 @@ from src.database import (
     db,
 )
 from src.instruments import infer_currency, infer_exchange, normalise_symbol
+from src.paper import PAPER_KINDS
 from src.money import (
     convert_cents,
     divide_cents,
@@ -1045,8 +1046,18 @@ class Ledger:
         return from_cents(int(row[0] if row else 0))
 
     def get_positions(
-        self, account: Account | str | None = None, as_of: Any = None
+        self,
+        account: Account | str | None = None,
+        as_of: Any = None,
+        *,
+        include_paper: bool = False,
     ) -> list[Position]:
+        """Return positions, excluding paper accounts unless asked.
+
+        Passing an explicit ``account`` always returns that account (even a
+        paper one).  With ``account=None``, paper/shadow accounts are omitted
+        by default so real-portfolio callers cannot accidentally include them.
+        """
         params: list[Any] = []
         if as_of is None:
             sql = (
@@ -1060,6 +1071,9 @@ class Ledger:
             if account is not None:
                 sql += " WHERE a.name = ?"
                 params.append(self._account(account).name)
+            elif not include_paper:
+                sql += " WHERE a.kind NOT IN (?, ?)"
+                params.extend(PAPER_KINDS)
             sql += " ORDER BY a.name, i.symbol"
         else:
             cutoff = to_iso_date(as_of)
@@ -1086,6 +1100,9 @@ class Ledger:
             if account is not None:
                 sql += " AND a.name = ?"
                 params.append(self._account(account).name)
+            elif not include_paper:
+                sql += " AND a.kind NOT IN (?, ?)"
+                params.extend(PAPER_KINDS)
             sql += (
                 " GROUP BY l.account_id, l.instrument_id"
                 " HAVING SUM(l.original_quantity_micros - COALESCE(d.qty, 0)) > 0"
@@ -1115,12 +1132,16 @@ class Ledger:
         account: Account | str | None = None,
         symbol: str | None = None,
         open_only: bool = True,
+        *,
+        include_paper: bool = False,
     ) -> list[Lot]:
         query = Lot.select().join(Account).switch(Lot).join(Instrument)
         if open_only:
             query = query.where(Lot.remaining_quantity_micros > 0)
         if account is not None:
             query = query.where(Account.name == self._account(account).name)
+        elif not include_paper:
+            query = query.where(Account.kind.not_in(list(PAPER_KINDS)))
         if symbol:
             query = query.where(Instrument.symbol == normalise_symbol(symbol))
         return list(query.order_by(Lot.acquired_date, Lot.id))
@@ -1131,10 +1152,14 @@ class Ledger:
         start: Any = None,
         end: Any = None,
         symbol: str | None = None,
+        *,
+        include_paper: bool = False,
     ) -> list[Transaction]:
         query = Transaction.select().join(Account).switch(Transaction).left_outer_join(Instrument)
         if account is not None:
             query = query.where(Account.name == self._account(account).name)
+        elif not include_paper:
+            query = query.where(Account.kind.not_in(list(PAPER_KINDS)))
         if start:
             query = query.where(Transaction.trade_date >= to_iso_date(start))
         if end:
@@ -1149,10 +1174,14 @@ class Ledger:
         start: Any = None,
         end: Any = None,
         symbol: str | None = None,
+        *,
+        include_paper: bool = False,
     ) -> list[LotDisposal]:
         query = LotDisposal.select().join(Account).switch(LotDisposal).join(Instrument)
         if account is not None:
             query = query.where(Account.name == self._account(account).name)
+        elif not include_paper:
+            query = query.where(Account.kind.not_in(list(PAPER_KINDS)))
         if start:
             query = query.where(LotDisposal.realized_at >= to_iso_date(start))
         if end:
@@ -1166,10 +1195,14 @@ class Ledger:
         account: Account | str | None = None,
         start: Any = None,
         end: Any = None,
+        *,
+        include_paper: bool = False,
     ) -> list[Dividend]:
         query = Dividend.select().join(Account).switch(Dividend).join(Instrument)
         if account is not None:
             query = query.where(Account.name == self._account(account).name)
+        elif not include_paper:
+            query = query.where(Account.kind.not_in(list(PAPER_KINDS)))
         if start:
             query = query.where(Dividend.pay_date >= to_iso_date(start))
         if end:

@@ -340,7 +340,7 @@ def view_portfolio(
     ),
 ):
     """View portfolio with live market prices, currency conversion, and total returns."""
-    current_portfolio = portfolio.load()
+    current_portfolio = portfolio.load(include_paper=account.upper() != "ALL")
     for acc in ["USD", "CAD"]:
         portfolio.ensure_account_exists(current_portfolio, acc)
     accounts = current_portfolio.get("accounts", {})
@@ -1371,10 +1371,16 @@ def export(
     lots: bool = typer.Option(
         False, "--lots", help="Export tax lots instead of holdings."
     ),
+    include_paper: bool = typer.Option(
+        False,
+        "--include-paper",
+        help="Include active paper/shadow accounts when --account is ALL.",
+    ),
 ):
     """Export holdings, transactions or lots to CSV."""
     ledger = Ledger()
-    account_filter = None if account.upper() == "ALL" else account
+    account_all = account.upper() == "ALL"
+    account_filter = None if account_all else account
     output = io.StringIO()
     writer = csv.writer(output)
 
@@ -1382,7 +1388,10 @@ def export(
         writer.writerow(
             ["Date", "Account", "Type", "Ticker", "Quantity", "Price", "Fee", "Cash Delta", "Currency"]
         )
-        for txn in ledger.get_transactions(account_filter):
+        rows = ledger.get_transactions(
+            account_filter, include_paper=include_paper
+        )
+        for txn in rows:
             writer.writerow(
                 [
                     txn.trade_date,
@@ -1411,7 +1420,10 @@ def export(
                 "Estimated",
             ]
         )
-        for lot in ledger.get_lots(account_filter, open_only=False):
+        rows = ledger.get_lots(
+            account_filter, open_only=False, include_paper=include_paper
+        )
+        for lot in rows:
             writer.writerow(
                 [
                     lot.account.name,
@@ -1427,9 +1439,18 @@ def export(
                 ]
             )
     else:
-        current_portfolio = portfolio.load()
+        current_portfolio = portfolio.load(
+            include_paper=include_paper if account_all else True
+        )
         accounts = current_portfolio.get("accounts", {})
-        accs = [account.upper()] if account.upper() != "ALL" else list(accounts.keys())
+        if account_all:
+            if include_paper:
+                accs = list(accounts.keys())
+            else:
+                allowed = {acc.name for acc in paper.real_accounts()}
+                accs = [name for name in accounts if name in allowed]
+        else:
+            accs = [account.upper()]
         writer.writerow(["Account", "Ticker", "Shares", "Avg Price"])
         for acc_name in accs:
             for ticker, data in accounts.get(acc_name, {}).get("holdings", {}).items():
@@ -1501,12 +1522,21 @@ def history(
     end: Optional[str] = typer.Option(
         None, "--to", help="End date (YYYY-MM-DD, inclusive)."
     ),
+    include_paper: bool = typer.Option(
+        False,
+        "--include-paper",
+        help="Include paper/shadow accounts when --account is ALL.",
+    ),
 ):
     """List ledger transactions (date, type, symbol, qty, price, fee, cash delta)."""
     init_db()
     account_filter = None if account.upper() == "ALL" else account
     transactions = Ledger().get_transactions(
-        account_filter, start=start, end=end, symbol=ticker
+        account_filter,
+        start=start,
+        end=end,
+        symbol=ticker,
+        include_paper=include_paper,
     )
     if not transactions:
         console.print("[yellow]No transactions found.[/yellow]")
@@ -1550,13 +1580,23 @@ def lots(
     all_lots: bool = typer.Option(
         False, "--all", help="Include fully closed lots (default: open lots only)."
     ),
+    include_paper: bool = typer.Option(
+        False,
+        "--include-paper",
+        help="Include paper/shadow accounts when --account is ALL.",
+    ),
 ):
     """Show tax lots with acquired date, remaining quantity and cost basis."""
     if ctx.invoked_subcommand is not None:
         return
     init_db()
     account_filter = None if account.upper() == "ALL" else account
-    rows = Ledger().get_lots(account_filter, symbol=ticker, open_only=not all_lots)
+    rows = Ledger().get_lots(
+        account_filter,
+        symbol=ticker,
+        open_only=not all_lots,
+        include_paper=include_paper,
+    )
     if not rows:
         console.print("[yellow]No lots found.[/yellow]")
         return
@@ -1699,13 +1739,22 @@ def realized(
     year: Optional[int] = typer.Option(
         None, "--year", "-y", help="Only disposals in this calendar year."
     ),
+    include_paper: bool = typer.Option(
+        False,
+        "--include-paper",
+        help="Include paper/shadow accounts when --account is ALL.",
+    ),
 ):
     """Show realized P&L per lot disposal and totals."""
     init_db()
     start, end = _year_range(year)
     account_filter = None if account.upper() == "ALL" else account
     disposals = Ledger().get_realized_pnl(
-        account_filter, start=start, end=end, symbol=ticker
+        account_filter,
+        start=start,
+        end=end,
+        symbol=ticker,
+        include_paper=include_paper,
     )
     if not disposals:
         console.print("[yellow]No realized disposals found.[/yellow]")
@@ -1791,12 +1840,22 @@ def dividend_list(
     year: Optional[int] = typer.Option(
         None, "--year", "-y", help="Only dividends paid in this calendar year."
     ),
+    include_paper: bool = typer.Option(
+        False,
+        "--include-paper",
+        help="Include paper/shadow accounts when --account is ALL.",
+    ),
 ):
     """List recorded dividends."""
     init_db()
     start, end = _year_range(year)
     account_filter = None if account.upper() == "ALL" else account
-    rows = Ledger().get_dividends(account_filter, start=start, end=end)
+    rows = Ledger().get_dividends(
+        account_filter,
+        start=start,
+        end=end,
+        include_paper=include_paper,
+    )
     if not rows:
         console.print("[yellow]No dividends recorded.[/yellow]")
         return

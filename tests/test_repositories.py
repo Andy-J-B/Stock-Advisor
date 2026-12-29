@@ -134,3 +134,61 @@ def test_ensure_price_bars_persists_us_fallback_for_sparse_cdr(monkeypatch):
     assert written == len(sparse) + len(full)
     assert len(service.market_repo.get_price_bars("NVDA.NE")) == len(sparse)
     assert len(service.market_repo.get_price_bars("NVDA")) == len(full)
+
+
+def test_repositories_exclude_paper_accounts_by_default(seeded):
+    ledger = Ledger()
+    paper_acc = ledger.ensure_account("PAPER", "CAD", kind="paper")
+    ledger.record_deposit(paper_acc, 1_000, "CAD", trade_date="2026-01-01")
+    ledger.record_buy(
+        paper_acc, "AAA.TO", 10, 50, currency="CAD", trade_date="2026-01-02"
+    )
+    ledger.record_sell(
+        paper_acc, "AAA.TO", 4, 60, currency="CAD", trade_date="2026-02-01"
+    )
+    ledger.record_dividend(
+        paper_acc, "AAA.TO", 6, 1, currency="CAD", pay_date="2026-03-01"
+    )
+
+    repo = SqlitePortfolioRepo()
+    assert [a["name"] for a in repo.get_accounts()] == ["USD"]
+    assert [h["account"] for h in repo.get_holdings()] == ["USD"]
+    assert {t["account"] for t in repo.get_transactions()} == {"USD"}
+    assert {lot["account"] for lot in repo.get_lots()} == {"USD"}
+    assert {d["account"] for d in repo.get_realized_pnl()} == {"USD"}
+    assert {d["account"] for d in repo.get_dividends()} == {"USD"}
+
+    assert "PAPER" in [a["name"] for a in repo.get_accounts(include_paper=True)]
+    assert [h["ticker"] for h in repo.get_holdings("PAPER")] == ["AAA.TO"]
+    assert {h["account"] for h in repo.get_holdings(include_paper=True)} == {
+        "USD",
+        "PAPER",
+    }
+    assert "PAPER" in {
+        t["account"] for t in repo.get_transactions(include_paper=True)
+    }
+    assert "PAPER" in {
+        lot["account"] for lot in repo.get_lots(include_paper=True)
+    }
+    assert "PAPER" in {
+        d["account"] for d in repo.get_realized_pnl(include_paper=True)
+    }
+    assert "PAPER" in {
+        d["account"] for d in repo.get_dividends(include_paper=True)
+    }
+
+    service = PortfolioService()
+    assert [a["name"] for a in service.get_accounts()] == ["USD"]
+    assert [a["name"] for a in service.get_accounts(include_paper=True)] == [
+        "PAPER",
+        "USD",
+    ]
+    assert {h["account"] for h in service.get_holdings()} == {"USD"}
+    assert [h["ticker"] for h in service.get_holdings("PAPER")] == ["AAA.TO"]
+    assert {t["account"] for t in service.get_transactions()} == {"USD"}
+    assert "PAPER" in {
+        t["account"] for t in service.get_transactions(include_paper=True)
+    }
+    assert {lot["account"] for lot in service.get_lots()} == {"USD"}
+    assert {d["account"] for d in service.get_realized_pnl()} == {"USD"}
+    assert {d["account"] for d in service.get_dividends()} == {"USD"}

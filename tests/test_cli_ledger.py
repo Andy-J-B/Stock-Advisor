@@ -205,3 +205,117 @@ def test_migrate_db_reports_version(runner):
     result = runner.invoke(app, ["migrate-db"])
     assert result.exit_code == 0
     assert "schema version: 6" in result.output
+
+
+def _seed_paper_for_listing():
+    ledger = Ledger()
+    paper_acc = ledger.ensure_account("PAPER", "CAD", kind="paper")
+    ledger.record_deposit(paper_acc, 1000, "CAD", "2026-01-01")
+    ledger.record_buy(
+        paper_acc, "AAA.TO", 10, 50, currency="CAD", trade_date="2026-01-02"
+    )
+    ledger.record_sell(
+        paper_acc, "AAA.TO", 4, 60, currency="CAD", trade_date="2026-02-01"
+    )
+    ledger.record_dividend(
+        paper_acc, "AAA.TO", 6, 1, currency="CAD", pay_date="2026-03-01"
+    )
+
+
+def test_ledger_listings_exclude_paper_by_default_and_allow_opt_in(runner, seeded):
+    _seed_paper_for_listing()
+
+    history = runner.invoke(app, ["history"])
+    assert history.exit_code == 0
+    assert "USD" in history.output and "AAPL" in history.output
+    assert "PAPER" not in history.output and "AAA.TO" not in history.output
+    history_inc = runner.invoke(app, ["history", "--include-paper"])
+    assert history_inc.exit_code == 0
+    assert "PAPER" in history_inc.output and "AAA.TO" in history_inc.output
+    history_paper = runner.invoke(app, ["history", "--account", "PAPER"])
+    assert history_paper.exit_code == 0
+    assert "AAA.TO" in history_paper.output and "AAPL" not in history_paper.output
+
+    lots = runner.invoke(app, ["lots"])
+    assert lots.exit_code == 0
+    assert "AAPL" in lots.output and "AAA.TO" not in lots.output
+    lots_inc = runner.invoke(app, ["lots", "--include-paper"])
+    assert lots_inc.exit_code == 0
+    assert "PAPER" in lots_inc.output and "AAA.TO" in lots_inc.output
+    lots_paper = runner.invoke(app, ["lots", "--account", "PAPER"])
+    assert lots_paper.exit_code == 0
+    assert "AAA.TO" in lots_paper.output and "AAPL" not in lots_paper.output
+
+    realized = runner.invoke(app, ["realized"])
+    assert realized.exit_code == 0
+    assert "AAA.TO" not in realized.output
+    realized_inc = runner.invoke(app, ["realized", "--include-paper"])
+    assert realized_inc.exit_code == 0
+    assert "PAPER" in realized_inc.output and "AAA.TO" in realized_inc.output
+    realized_paper = runner.invoke(app, ["realized", "--account", "PAPER"])
+    assert realized_paper.exit_code == 0
+    assert "AAA.TO" in realized_paper.output
+
+    divs = runner.invoke(app, ["dividend", "list"])
+    assert divs.exit_code == 0
+    assert "AAA.TO" not in divs.output
+    divs_inc = runner.invoke(app, ["dividend", "list", "--include-paper"])
+    assert divs_inc.exit_code == 0
+    assert "PAPER" in divs_inc.output and "AAA.TO" in divs_inc.output
+    divs_paper = runner.invoke(app, ["dividend", "list", "--account", "PAPER"])
+    assert divs_paper.exit_code == 0
+    assert "AAA.TO" in divs_paper.output
+
+    reconcile = runner.invoke(app, ["reconcile"])
+    assert reconcile.exit_code == 0
+    assert "passed" in reconcile.output
+
+
+def test_export_excludes_paper_by_default_and_allows_opt_in(runner, seeded):
+    _seed_paper_for_listing()
+
+    txns = runner.invoke(app, ["export", "--transactions"])
+    assert txns.exit_code == 0
+    assert "USD" in txns.output and "AAPL" in txns.output
+    assert "PAPER" not in txns.output and "AAA.TO" not in txns.output
+    txns_inc = runner.invoke(app, ["export", "--transactions", "--include-paper"])
+    assert txns_inc.exit_code == 0
+    assert "PAPER" in txns_inc.output and "AAA.TO" in txns_inc.output
+    txns_paper = runner.invoke(
+        app, ["export", "--transactions", "--account", "PAPER"]
+    )
+    assert txns_paper.exit_code == 0
+    assert "AAA.TO" in txns_paper.output and "AAPL" not in txns_paper.output
+
+    lots = runner.invoke(app, ["export", "--lots"])
+    assert lots.exit_code == 0
+    assert "AAPL" in lots.output and "AAA.TO" not in lots.output
+    lots_inc = runner.invoke(app, ["export", "--lots", "--include-paper"])
+    assert lots_inc.exit_code == 0
+    assert "PAPER" in lots_inc.output and "AAA.TO" in lots_inc.output
+    lots_paper = runner.invoke(app, ["export", "--lots", "--account", "PAPER"])
+    assert lots_paper.exit_code == 0
+    assert "AAA.TO" in lots_paper.output and "AAPL" not in lots_paper.output
+
+    holdings = runner.invoke(app, ["export"])
+    assert holdings.exit_code == 0
+    assert "USD" in holdings.output and "AAPL" in holdings.output
+    assert "PAPER" not in holdings.output and "AAA.TO" not in holdings.output
+    holdings_paper = runner.invoke(app, ["export", "--account", "PAPER"])
+    assert holdings_paper.exit_code == 0
+    assert "PAPER" in holdings_paper.output and "AAA.TO" in holdings_paper.output
+
+
+def test_view_portfolio_explicit_paper_account(runner, seeded, monkeypatch):
+    monkeypatch.setattr(
+        "src.data_client.get_current_prices_batch",
+        lambda tickers: {t: (100.0, 99.0) for t in tickers},
+    )
+    _seed_paper_for_listing()
+    default = runner.invoke(app, ["view-portfolio"])
+    assert default.exit_code == 0
+    assert "PAPER" not in default.output and "AAA.TO" not in default.output
+
+    explicit = runner.invoke(app, ["view-portfolio", "--account", "PAPER"])
+    assert explicit.exit_code == 0
+    assert "PAPER" in explicit.output and "AAA.TO" in explicit.output

@@ -21,11 +21,13 @@ class PortfolioService:
 
         return portfolio.snapshot()
 
-    def get_accounts(self) -> list[dict[str, Any]]:
-        return self.portfolio_repo.get_accounts()
+    def get_accounts(self, include_paper: bool = False) -> list[dict[str, Any]]:
+        return self.portfolio_repo.get_accounts(include_paper=include_paper)
 
-    def get_holdings(self, account: str | None = None) -> list[dict[str, Any]]:
-        return self.portfolio_repo.get_holdings(account)
+    def get_holdings(
+        self, account: str | None = None, *, include_paper: bool = False
+    ) -> list[dict[str, Any]]:
+        return self.portfolio_repo.get_holdings(account, include_paper=include_paper)
 
     def get_transactions(
         self,
@@ -33,16 +35,31 @@ class PortfolioService:
         start: str | None = None,
         end: str | None = None,
         symbol: str | None = None,
+        *,
+        include_paper: bool = False,
     ) -> list[dict[str, Any]]:
-        return self.portfolio_repo.get_transactions(account, start=start, end=end, symbol=symbol)
+        return self.portfolio_repo.get_transactions(
+            account,
+            start=start,
+            end=end,
+            symbol=symbol,
+            include_paper=include_paper,
+        )
 
     def get_lots(
         self,
         account: str | None = None,
         symbol: str | None = None,
         open_only: bool = True,
+        *,
+        include_paper: bool = False,
     ) -> list[dict[str, Any]]:
-        return self.portfolio_repo.get_lots(account, symbol=symbol, open_only=open_only)
+        return self.portfolio_repo.get_lots(
+            account,
+            symbol=symbol,
+            open_only=open_only,
+            include_paper=include_paper,
+        )
 
     def get_realized_pnl(
         self,
@@ -50,16 +67,28 @@ class PortfolioService:
         start: str | None = None,
         end: str | None = None,
         symbol: str | None = None,
+        *,
+        include_paper: bool = False,
     ) -> list[dict[str, Any]]:
-        return self.portfolio_repo.get_realized_pnl(account, start=start, end=end, symbol=symbol)
+        return self.portfolio_repo.get_realized_pnl(
+            account,
+            start=start,
+            end=end,
+            symbol=symbol,
+            include_paper=include_paper,
+        )
 
     def get_dividends(
         self,
         account: str | None = None,
         start: str | None = None,
         end: str | None = None,
+        *,
+        include_paper: bool = False,
     ) -> list[dict[str, Any]]:
-        return self.portfolio_repo.get_dividends(account, start=start, end=end)
+        return self.portfolio_repo.get_dividends(
+            account, start=start, end=end, include_paper=include_paper
+        )
 
     def get_cost_basis(self, account: str, symbol: str) -> float:
         return self.portfolio_repo.get_cost_basis(account, symbol)

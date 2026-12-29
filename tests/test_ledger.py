@@ -422,3 +422,75 @@ def test_cash_view_matches_ledger(ledger, usd_account):
         "SELECT cash_cents FROM v_account_cash WHERE account_id = ?", (usd_account.id,)
     ).fetchone()[0]
     assert from_cents(raw) == from_cents(view)
+
+
+def test_ledger_queries_exclude_paper_accounts_by_default(ledger, cad_account):
+    paper_acc = ledger.ensure_account("PAPER", "CAD", kind="paper")
+    ledger.record_deposit(paper_acc, 1_000, "CAD", trade_date="2026-01-01")
+    ledger.record_buy(
+        paper_acc, "AAA.TO", 10, 50, currency="CAD", trade_date="2026-01-02"
+    )
+    ledger.record_sell(
+        paper_acc, "AAA.TO", 4, 60, currency="CAD", trade_date="2026-02-01"
+    )
+    ledger.record_dividend(
+        paper_acc, "AAA.TO", 6, 1, currency="CAD", pay_date="2026-03-01"
+    )
+
+    ledger.record_deposit(cad_account, 500, "CAD", trade_date="2026-01-01")
+    ledger.record_buy(
+        cad_account, "BBB.TO", 5, 10, currency="CAD", trade_date="2026-01-02"
+    )
+
+    # Default "all" queries are the real portfolio of record.
+    assert [p.account for p in ledger.get_positions()] == ["CAD"]
+    assert [p.account for p in ledger.get_positions(as_of="2026-01-31")] == ["CAD"]
+    assert {t.account.name for t in ledger.get_transactions()} == {"CAD"}
+    assert {lot.account.name for lot in ledger.get_lots(open_only=False)} == {"CAD"}
+    assert ledger.get_realized_pnl() == []
+    assert ledger.get_dividends() == []
+
+    # Explicit paper access and include_paper=True opt in.
+    assert [p.account for p in ledger.get_positions(paper_acc)] == ["PAPER"]
+    assert {p.account for p in ledger.get_positions(include_paper=True)} == {
+        "CAD",
+        "PAPER",
+    }
+    assert {
+        p.account for p in ledger.get_positions(as_of="2026-01-31", include_paper=True)
+    } == {"CAD", "PAPER"}
+    assert {t.account.name for t in ledger.get_transactions(paper_acc)} == {"PAPER"}
+    assert {
+        t.account.name for t in ledger.get_transactions(include_paper=True)
+    } == {"CAD", "PAPER"}
+    assert {lot.account.name for lot in ledger.get_lots(paper_acc, open_only=False)} == {
+        "PAPER"
+    }
+    assert {
+        lot.account.name
+        for lot in ledger.get_lots(open_only=False, include_paper=True)
+    } == {"CAD", "PAPER"}
+    assert len(ledger.get_realized_pnl(paper_acc)) == 1
+    assert len(ledger.get_realized_pnl(include_paper=True)) == 1
+    assert len(ledger.get_dividends(paper_acc)) == 1
+    assert len(ledger.get_dividends(include_paper=True)) == 1
+    assert ledger.reconcile() == []
+
+
+def test_ledger_queries_exclude_archived_paper_accounts_by_default(ledger):
+    archived = ledger.ensure_account(
+        "PAPER_ARCHIVED_20260101", "CAD", kind="paper_archived"
+    )
+    ledger.record_deposit(archived, 500, "CAD", trade_date="2026-01-01")
+    ledger.record_buy(
+        archived, "AAA.TO", 2, 50, currency="CAD", trade_date="2026-01-02"
+    )
+
+    assert ledger.get_transactions() == []
+    assert ledger.get_lots(open_only=False) == []
+    assert ledger.get_positions() == []
+    assert len(ledger.get_transactions(archived)) == 2
+    assert {t.account.name for t in ledger.get_transactions(archived)} == {
+        "PAPER_ARCHIVED_20260101"
+    }
+    assert len(ledger.get_transactions(include_paper=True)) == 2

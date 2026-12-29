@@ -11,6 +11,7 @@ from src.database import (
 )
 from src.instruments import normalise_symbol
 from src.ledger import Ledger
+from src.paper import PAPER_KINDS
 from src.money import from_cents, from_e8, from_micros
 
 
@@ -19,9 +20,13 @@ def _num(value):
 
 
 class SqlitePortfolioRepo:
-    def get_accounts(self) -> list[dict[str, Any]]:
+    def get_accounts(self, include_paper: bool = False) -> list[dict[str, Any]]:
+        """List accounts (real accounts only unless ``include_paper=True``)."""
         init_db()
         ledger = Ledger()
+        query = Account.select().order_by(Account.name)
+        if not include_paper:
+            query = query.where(Account.kind.not_in(list(PAPER_KINDS)))
         return [
             {
                 "name": a.name,
@@ -29,10 +34,12 @@ class SqlitePortfolioRepo:
                 "initial_cash": a.initial_cash_cents / 100.0,
                 "currency": a.currency,
             }
-            for a in Account.select().order_by(Account.name)
+            for a in query
         ]
 
-    def get_holdings(self, account: str | None = None) -> list[dict[str, Any]]:
+    def get_holdings(
+        self, account: str | None = None, *, include_paper: bool = False
+    ) -> list[dict[str, Any]]:
         init_db()
         ledger = Ledger()
         return [
@@ -44,7 +51,7 @@ class SqlitePortfolioRepo:
                 "currency": position.currency,
                 "cost_basis": float(position.cost_basis),
             }
-            for position in ledger.get_positions(account)
+            for position in ledger.get_positions(account, include_paper=include_paper)
         ]
 
     def get_cash(self, account: str) -> float:
@@ -61,6 +68,8 @@ class SqlitePortfolioRepo:
         start: str | None = None,
         end: str | None = None,
         symbol: str | None = None,
+        *,
+        include_paper: bool = False,
     ) -> list[dict[str, Any]]:
         init_db()
         return [
@@ -79,7 +88,13 @@ class SqlitePortfolioRepo:
                 "external_id": txn.external_id,
                 "note": txn.note,
             }
-            for txn in Ledger().get_transactions(account, start=start, end=end, symbol=symbol)
+            for txn in Ledger().get_transactions(
+                account,
+                start=start,
+                end=end,
+                symbol=symbol,
+                include_paper=include_paper,
+            )
         ]
 
     def get_lots(
@@ -87,6 +102,8 @@ class SqlitePortfolioRepo:
         account: str | None = None,
         symbol: str | None = None,
         open_only: bool = True,
+        *,
+        include_paper: bool = False,
     ) -> list[dict[str, Any]]:
         init_db()
         return [
@@ -107,7 +124,12 @@ class SqlitePortfolioRepo:
                 "is_estimated": bool(lot.is_estimated),
                 "closed_at": lot.closed_at,
             }
-            for lot in Ledger().get_lots(account, symbol=symbol, open_only=open_only)
+            for lot in Ledger().get_lots(
+                account,
+                symbol=symbol,
+                open_only=open_only,
+                include_paper=include_paper,
+            )
         ]
 
     def get_realized_pnl(
@@ -116,6 +138,8 @@ class SqlitePortfolioRepo:
         start: str | None = None,
         end: str | None = None,
         symbol: str | None = None,
+        *,
+        include_paper: bool = False,
     ) -> list[dict[str, Any]]:
         init_db()
         return [
@@ -131,7 +155,11 @@ class SqlitePortfolioRepo:
                 "realized_at": disposal.realized_at,
             }
             for disposal in Ledger().get_realized_pnl(
-                account, start=start, end=end, symbol=symbol
+                account,
+                start=start,
+                end=end,
+                symbol=symbol,
+                include_paper=include_paper,
             )
         ]
 
@@ -140,6 +168,8 @@ class SqlitePortfolioRepo:
         account: str | None = None,
         start: str | None = None,
         end: str | None = None,
+        *,
+        include_paper: bool = False,
     ) -> list[dict[str, Any]]:
         init_db()
         return [
@@ -156,7 +186,9 @@ class SqlitePortfolioRepo:
                 "currency": dividend.currency,
                 "fx_rate": _num(from_e8(dividend.fx_rate_e8)),
             }
-            for dividend in Ledger().get_dividends(account, start=start, end=end)
+            for dividend in Ledger().get_dividends(
+                account, start=start, end=end, include_paper=include_paper
+            )
         ]
 
     def get_cost_basis(self, account: str, symbol: str) -> float:

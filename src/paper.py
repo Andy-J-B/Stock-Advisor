@@ -908,7 +908,9 @@ def paper_status(
         )
     except Exception:  # noqa: BLE001 - status remains useful without P&L
         pnl = {}
-    eligible = bool(start and days >= min_days and total_return_pct > 0)
+    days_gate_met = bool(start and days >= min_days)
+    return_gate_met = total_return_pct > 0
+    eligible = days_gate_met and return_gate_met
     return {
         "exists": True,
         "account": acc.name,
@@ -917,6 +919,9 @@ def paper_status(
         "start_date": start.isoformat() if start else None,
         "days": days,
         "min_days": min_days,
+        "days_remaining": max(0, min_days - days),
+        "days_gate_met": days_gate_met,
+        "return_gate_met": return_gate_met,
         "eligible": eligible,
         "net_worth_cad": float(snap.get("net_worth") or 0.0),
         "cash_cad": float(snap.get("cash") or 0.0),

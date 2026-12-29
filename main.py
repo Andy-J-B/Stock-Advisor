@@ -5208,17 +5208,26 @@ def paper_status_cmd(
         None, "--account", "-a", help="Paper account name (default: first paper account)."
     ),
     as_json: bool = typer.Option(False, "--json", help="Emit machine-readable JSON."),
+    require_eligible: bool = typer.Option(
+        False,
+        "--require-eligible",
+        help="Exit non-zero unless the promotion gate is met (for automation).",
+    ),
 ):
     """Show paper portfolio value, returns, positions and promotion eligibility."""
     status = paper.paper_status(account=account)
     if as_json:
         typer.echo(json.dumps(status, indent=2, default=str))
+        if require_eligible and not status.get("eligible"):
+            raise typer.Exit(code=1)
         return
     if not status.get("exists"):
         console.print(
             f"[yellow]No paper account '{status['account']}'. "
             "Run 'paper init' first.[/yellow]"
         )
+        if require_eligible:
+            raise typer.Exit(code=1)
         return
 
     summary = Table(
@@ -5238,6 +5247,11 @@ def paper_status_cmd(
         "[green]eligible[/green]"
         if status.get("eligible")
         else "[yellow]not yet[/yellow]",
+    )
+    summary.add_row(
+        "Gate checks",
+        f"history {'yes' if status.get('days_gate_met') else 'no'} · "
+        f"positive return {'yes' if status.get('return_gate_met') else 'no'}",
     )
     summary.add_row("Net worth (CAD)", _fmt_money(status.get("net_worth_cad")))
     summary.add_row("Cash (CAD)", _fmt_money(status.get("cash_cad")))
@@ -5306,10 +5320,19 @@ def paper_status_cmd(
             "(positive return over the minimum period).[/green]"
         )
     else:
+        remaining = status.get("days_remaining")
+        suffix = (
+            f" ({remaining} day{'s' if remaining != 1 else ''} remaining)"
+            if remaining
+            else ""
+        )
         console.print(
             "[dim]Promotion gate requires a positive total return after "
-            f"{status['min_days']} days of paper history.[/dim]"
+            f"{status['min_days']} days of paper history{suffix}.[/dim]"
         )
+    if require_eligible and not status.get("eligible"):
+        console.print("[red]Paper promotion gate is not met.[/red]")
+        raise typer.Exit(code=1)
 
 
 @paper_app.command("run")

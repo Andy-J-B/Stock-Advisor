@@ -60,7 +60,7 @@ class _DummyPlan:
         }
 
 
-def test_paper_init_status_and_reset_cli():
+def test_paper_init_status_and_reset_cli(monkeypatch):
     runner = CliRunner()
     result = runner.invoke(
         app,
@@ -99,6 +99,36 @@ def test_paper_init_status_and_reset_cli():
     assert "Paper Portfolio" in status_text.output
     assert "PAPER" in status_text.output
     assert "not yet" in status_text.output
+    assert "Gate checks" in status_text.output
+
+    gate_text = runner.invoke(app, ["paper", "status", "--require-eligible"])
+    assert gate_text.exit_code == 1
+    assert "Paper promotion gate is not met" in gate_text.output
+    gate_json = runner.invoke(
+        app, ["paper", "status", "--require-eligible", "--json"]
+    )
+    assert gate_json.exit_code == 1
+    assert json.loads(gate_json.output)["eligible"] is False
+
+    original_status = paper.paper_status
+    monkeypatch.setattr(
+        paper,
+        "paper_status",
+        lambda account=None: {
+            "exists": True,
+            "account": "PAPER",
+            "days_gate_met": True,
+            "return_gate_met": True,
+            "days_remaining": 0,
+            "eligible": True,
+        },
+    )
+    eligible = runner.invoke(
+        app, ["paper", "status", "--require-eligible", "--json"]
+    )
+    assert eligible.exit_code == 0
+    assert json.loads(eligible.output)["eligible"] is True
+    monkeypatch.setattr(paper, "paper_status", original_status)
 
     reset = runner.invoke(
         app, ["paper", "init", "--cash", "2500", "--reset", "--json"]

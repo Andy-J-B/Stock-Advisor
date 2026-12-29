@@ -788,12 +788,27 @@ def test_paper_status_tracks_days_and_promotion_eligibility(monkeypatch):
     # 10 shares bought at 50, marked at 100 => +50% on 1,000.
     assert status["net_worth_cad"] == pytest.approx(1_500.0)
     assert status["total_return_pct"] == pytest.approx(50.0)
+    assert status["days_gate_met"] is True
+    assert status["return_gate_met"] is True
+    assert status["days_remaining"] == 0
     assert status["eligible"] is True
     assert status["pnl"]["reconciles"] is True
 
     early = paper.paper_status(today=date(2026, 2, 1))
     assert early["days"] == 30
+    assert early["days_gate_met"] is False
+    assert early["return_gate_met"] is True
+    assert early["days_remaining"] == 60
     assert early["eligible"] is False
+
+    monkeypatch.setattr(
+        "src.data_client.get_current_prices_batch",
+        lambda tickers: {t: (10.0, 9.0) for t in tickers},
+    )
+    losing = paper.paper_status(today=date(2026, 4, 5))
+    assert losing["days_gate_met"] is True
+    assert losing["return_gate_met"] is False
+    assert losing["eligible"] is False
 
     missing = paper.paper_status(account="NOPE")
     assert missing["exists"] is False

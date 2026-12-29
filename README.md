@@ -89,6 +89,52 @@ Without `GEMINI_API_KEY`, commands fall back to locally-computed analysis.
 | `reconcile [--account]`                        | Verify cash, positions and lots against the ledger |
 | `migrate-db [--drop-legacy]`                   | Apply migrations / drop archived `legacy_*` tables |
 | `import-csv FILE [--account]`                  | Import broker transactions idempotently via `external_id` |
+| `paper <action> [...]`                         | Paper trading / shadow portfolio: `init`, `status`, `run`, `compare`, `config` |
+
+### Paper trading / shadow portfolio (`paper`)
+
+A paper account is a normal ledger account with `Account.kind = 'paper'`: it uses
+the same append-only ledger, FIFO lots, deposits, prices, FX rules, deterministic
+trade plans and alert engine as the real portfolio. It is deliberately excluded
+from real net worth, aggregate snapshots, auto-sync, risk limits, performance
+reports, the nightly brief and alerts unless you run the paper-scoped commands
+explicitly.
+
+```bash
+python main.py paper init [--cash 100000] [--currency CAD] [--benchmark VFV.TO] [--reset]
+python main.py paper status [--account PAPER] [--json]
+python main.py paper run [--tickers NVDA,MSFT.TO] [--no-watchlist] [--dry-run] [--ignore-earnings] [--date 2026-01-02]
+python main.py paper compare [--since 2026-01-01] [--period 1y] [--benchmark VFV.TO] [--json]
+python main.py paper alerts [--account PAPER] [--now 2026-06-15T15:00:00Z] [--json]
+python main.py paper config [--virtual-cash 100000] [--benchmark VFV.TO] [--min-days 90] [--commission-bps 10] [--slippage-bps 5]
+```
+
+- **`paper init`** creates the `PAPER` account with virtual cash (default CAD
+  100,000); rerunning is idempotent. `--reset` archives the old account as
+  `PAPER_ARCHIVED_YYYYMMDD` (keeping its ledger history) and starts a fresh one.
+- **`paper status`** shows paper value, cash, invested, unrealized/total return,
+  ledger P&L reconciliation and the promotion gate (at least `paper_min_days`,
+  default 90, of forward history with a positive total return).
+- **`paper run`** builds plans with a paper-scoped `PlanContext` (paper net
+  worth, cash and holdings), using explicit `--tickers` or paper holdings +
+  watchlist. BUY/ADD plans require an accepted plan and positive shares; sells
+  are capped at the holding size. Fills apply adverse slippage and a commission
+  in the account currency, enforce available paper cash, convert USD/CAD with
+  the account FX helper, and use a deterministic
+  `paper:<date>:<ticker>:<action>` `external_id` so reruns report `duplicate`
+  instead of double-trading. It logs only per-account paper snapshots (never the
+  real aggregate); `--dry-run` writes nothing.
+- **`paper compare`** aligns the paper account, the real portfolio and the same
+  benchmark to the later of paper inception and the requested `--since`/period
+  start, then reports TWR, XIRR, max drawdown, net P&L and excess returns.
+- **`paper alerts`** evaluates the same active alert rules (ticker levels from
+  paper-scoped plans, concentration from the paper snapshot, drawdown from the
+  paper equity curve) with the same market-hours guard and quote/history
+  providers. It is strictly a dry run: no events are recorded, real rule
+  cooldowns are untouched and no notifications are delivered.
+- **Costs and settings** live in `setting` (`paper_virtual_cash`,
+  `paper_currency`, `paper_benchmark`, `paper_min_days`, `paper_commission_bps`,
+  `paper_slippage_bps`), editable through `paper config` or `settings`.
 
 ### Nightly Brief & History
 

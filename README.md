@@ -102,7 +102,7 @@ explicitly.
 
 ```bash
 python main.py paper init [--cash 100000] [--currency CAD] [--benchmark VFV.TO] [--reset]
-python main.py paper status [--account PAPER] [--json]
+python main.py paper status [--account PAPER] [--require-eligible] [--json]
 python main.py paper run [--tickers NVDA,MSFT.TO] [--no-watchlist] [--dry-run] [--ignore-earnings] [--date 2026-01-02]
 python main.py paper compare [--since 2026-01-01] [--period 1y] [--benchmark VFV.TO] [--json]
 python main.py paper alerts [--account PAPER] [--now 2026-06-15T15:00:00Z] [--json]
@@ -114,7 +114,10 @@ python main.py paper config [--virtual-cash 100000] [--benchmark VFV.TO] [--min-
   `PAPER_ARCHIVED_YYYYMMDD` (keeping its ledger history) and starts a fresh one.
 - **`paper status`** shows paper value, cash, invested, unrealized/total return,
   ledger P&L reconciliation and the promotion gate (at least `paper_min_days`,
-  default 90, of forward history with a positive total return).
+  default 90, of forward history with a positive total return). The gate
+  breakdown includes history/return met flags and `days_remaining`;
+  `--require-eligible` exits non-zero when the gate is not met so scripts and
+  future automation can enforce it.
 - **`paper run`** builds plans with a paper-scoped `PlanContext` (paper net
   worth, cash and holdings), using explicit `--tickers` or paper holdings +
   watchlist. BUY/ADD plans require an accepted plan and positive shares; sells

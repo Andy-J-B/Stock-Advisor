@@ -106,8 +106,8 @@ accounts by default; pass `--include-paper` or an explicit `--account PAPER`
 ```bash
 python main.py paper init [--cash 100000] [--currency CAD] [--benchmark VFV.TO] [--reset]
 python main.py paper status [--account PAPER] [--require-eligible] [--json]
-python main.py paper run [--tickers NVDA,MSFT.TO] [--no-watchlist] [--dry-run] [--ignore-earnings] [--date 2026-01-02]
-python main.py paper compare [--since 2026-01-01] [--period 1y] [--benchmark VFV.TO] [--json]
+python main.py paper run [--tickers NVDA,MSFT.TO] [--no-watchlist] [--remote-watchlist] [--dry-run] [--ignore-earnings] [--date 2026-01-02]
+python main.py paper compare [--since 2026-01-01] [--period 1y] [--benchmark VFV.TO] [--capture/--no-capture] [--json]
 python main.py paper alerts [--account PAPER] [--now 2026-06-15T15:00:00Z] [--json]
 python main.py paper config [--virtual-cash 100000] [--benchmark VFV.TO] [--min-days 90] [--commission-bps 10] [--slippage-bps 5] [--fx-spread-bps 10]
 ```
@@ -123,7 +123,9 @@ python main.py paper config [--virtual-cash 100000] [--benchmark VFV.TO] [--min-
   future automation can enforce it.
 - **`paper run`** builds plans with a paper-scoped `PlanContext` (paper net
   worth, cash and holdings), using explicit `--tickers` or paper holdings +
-  watchlist. BUY/ADD plans require an accepted plan and positive shares; sells
+  watchlist. `--remote-watchlist` also merges the Supabase-mirrored watchlist
+  (used by the scheduled workflow so ephemeral runners still get a universe).
+  BUY/ADD plans require an accepted plan and positive shares; sells
   are capped at the holding size. Fills apply adverse slippage, an adverse FX
   spread on cross-currency trades and a commission in the account currency
   (defaults 10 bps commission, 5 bps slippage, 10 bps FX spread match
@@ -135,6 +137,21 @@ python main.py paper config [--virtual-cash 100000] [--benchmark VFV.TO] [--min-
 - **`paper compare`** aligns the paper account, the real portfolio and the same
   benchmark to the later of paper inception and the requested `--since`/period
   start, then reports TWR, XIRR, max drawdown, net P&L and excess returns.
+  Each compare stores a per-account/day `paper_compare_snapshot` (metrics +
+  paper/real holdings). The next compare includes a `diff` (JSON) and a
+  "Changes since <previous capture>" table (CLI) with metric deltas and
+  added/removed/changed holdings; rerunning on the same day updates that day's
+  capture in place, and `--no-capture` computes the diff without saving.
+- **Daily schedule** — `.github/workflows/paper-daily.yml` runs weekdays after
+  the US/TSX close (22:23 UTC) through the same NYSE/TSX trading-day guard,
+  restores/saves `data/portfolio.db` with the Actions cache so the paper ledger
+  and compare baselines survive ephemeral runners, runs `paper init`,
+  `paper run --remote-watchlist`, then `paper compare` (capturing the diff),
+  writes the compare/diff table to the job summary and uploads the JSON
+  `paper-run.json` / `paper-compare.json` artifacts. Manual dispatch accepts
+  `force` and `tickers`; set the optional `PAPER_TICKERS` repo variable to
+  override the watchlist. Locally, schedule the same cycle after close, e.g.:
+  `15 18 * * 1-5 cd /path/to/Stock-Advisor && .venv/bin/python main.py paper init && .venv/bin/python main.py paper run && .venv/bin/python main.py paper compare`.
 - **`paper alerts`** evaluates the same active alert rules (ticker levels from
   paper-scoped plans, concentration from the paper snapshot, drawdown from the
   paper equity curve) with the same market-hours guard and quote/history

@@ -33,10 +33,13 @@ DEFAULT_PAPER_BENCHMARK = "VFV.TO"
 DEFAULT_PAPER_MIN_DAYS = 90
 DEFAULT_PAPER_COMMISSION_BPS = 10.0
 DEFAULT_PAPER_SLIPPAGE_BPS = 5.0
+DEFAULT_PAPER_FX_SPREAD_BPS = 10.0
 PROMOTION_MIN_DAYS = 90
 
 # Stored individually as ``Setting.key = value`` rows so the generic settings
-# command can list/edit them along with the risk limits.
+# command can list/edit them along with the risk limits.  The cost defaults
+# mirror ``BacktestConfig`` so paper results are comparable to backtests after
+# costs.
 DEFAULT_PAPER_SETTINGS: dict[str, Any] = {
     "paper_virtual_cash": DEFAULT_PAPER_CASH,
     "paper_currency": DEFAULT_PAPER_CURRENCY,
@@ -44,6 +47,7 @@ DEFAULT_PAPER_SETTINGS: dict[str, Any] = {
     "paper_min_days": DEFAULT_PAPER_MIN_DAYS,
     "paper_commission_bps": DEFAULT_PAPER_COMMISSION_BPS,
     "paper_slippage_bps": DEFAULT_PAPER_SLIPPAGE_BPS,
+    "paper_fx_spread_bps": DEFAULT_PAPER_FX_SPREAD_BPS,
 }
 
 
@@ -117,7 +121,11 @@ def _coerce_setting(key: str, raw: Any) -> Any:
         return default
     if key in ("paper_min_days",):
         return max(1, int(number))
-    if key in ("paper_commission_bps", "paper_slippage_bps"):
+    if key in (
+        "paper_commission_bps",
+        "paper_slippage_bps",
+        "paper_fx_spread_bps",
+    ):
         return max(0.0, number)
     if key == "paper_virtual_cash":
         return number if number > 0 else default
@@ -166,7 +174,11 @@ def update_paper_settings(updates: Mapping[str, Any]) -> dict[str, Any]:
             if number < 1 or number > 3650:
                 raise ValueError("paper_min_days must be between 1 and 3650.")
             cleaned[key] = int(number)
-        elif key in ("paper_commission_bps", "paper_slippage_bps"):
+        elif key in (
+            "paper_commission_bps",
+            "paper_slippage_bps",
+            "paper_fx_spread_bps",
+        ):
             if number < 0 or number > 1000:
                 raise ValueError(f"{key} must be between 0 and 1000 bps.")
             cleaned[key] = number
@@ -302,7 +314,11 @@ def _plan_value(plan: Any, key: str, default: Any = None) -> Any:
 def _merge_cost_settings(settings: Mapping[str, Any] | None) -> dict[str, Any]:
     merged = load_paper_settings()
     if settings:
-        for key in ("paper_commission_bps", "paper_slippage_bps"):
+        for key in (
+            "paper_commission_bps",
+            "paper_slippage_bps",
+            "paper_fx_spread_bps",
+        ):
             if key in settings and settings[key] is not None:
                 merged[key] = max(0.0, float(settings[key]))
     return merged
@@ -406,10 +422,12 @@ def execute_plans(
 
     BUY/ADD plans are executed only when ``accepted`` and sized above zero;
     TRIM plans sell the suggested shares (capped at the paper holding).
-    Execution applies adverse slippage (buy up / sell down) and a commission
-    fee, both in basis points from the paper settings.  Each trade carries a
-    deterministic ``external_id`` so re-running the same day's plans is
-    idempotent.
+    Execution applies adverse slippage (buy up / sell down), an FX spread on
+    cross-currency trades and a commission fee, all in basis points from the
+    paper settings.  The cost defaults match ``BacktestConfig`` so paper
+    results can be checked against backtest expectations after costs.  Each
+    trade carries a deterministic ``external_id`` so re-running the same day's
+    plans is idempotent.
     """
     from src.instruments import infer_currency
     from src.ledger import Ledger
@@ -418,6 +436,7 @@ def execute_plans(
     costs = _merge_cost_settings(settings)
     commission_bps = float(costs["paper_commission_bps"])
     slippage_bps = float(costs["paper_slippage_bps"])
+    fx_spread_bps = float(costs["paper_fx_spread_bps"])
     trade_iso = _trade_date_iso(trade_date)
     fx_global = _fx_usd_cad(fx_usd_cad)
     ledger = Ledger()
@@ -529,8 +548,14 @@ def execute_plans(
                 )
                 continue
 
-        slip = slippage_bps / 10_000.0
-        exec_price = raw_price * (1 + slip) if side == "buy" else raw_price * (1 - slip)
+        spread = slippage_bps / 10_000.0
+        if currency.upper() != (acc.currency or "CAD").upper():
+            spread += fx_spread_bps / 10_000.0
+        exec_price = (
+            raw_price * (1 + spread)
+            if side == "buy"
+            else raw_price * (1 - spread)
+        )
         if exec_price <= 0:
             results.append(
                 _execution_result(
@@ -911,6 +936,7 @@ def paper_status(
         "virtual_cash": settings["paper_virtual_cash"],
         "commission_bps": settings["paper_commission_bps"],
         "slippage_bps": settings["paper_slippage_bps"],
+        "fx_spread_bps": settings["paper_fx_spread_bps"],
         "snapshot_count": len(curve),
         "snapshots_ready": len(curve) >= 2,
     }

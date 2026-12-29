@@ -314,6 +314,8 @@ def test_paper_config_cli_updates_and_validates():
             "15",
             "--slippage-bps",
             "5",
+            "--fx-spread-bps",
+            "12",
             "--min-days",
             "60",
             "--json",
@@ -324,12 +326,14 @@ def test_paper_config_cli_updates_and_validates():
     assert settings["paper_benchmark"] == "XEQT.TO"
     assert settings["paper_commission_bps"] == 15.0
     assert settings["paper_slippage_bps"] == 5.0
+    assert settings["paper_fx_spread_bps"] == 12.0
     assert settings["paper_min_days"] == 60
 
     text = runner.invoke(app, ["paper", "config"])
     assert text.exit_code == 0
     assert "Paper Settings" in text.output
     assert "XEQT.TO" in text.output
+    assert "FX spread" in text.output
 
     invalid = runner.invoke(app, ["paper", "config", "--currency", "EUR"])
     assert invalid.exit_code == 1

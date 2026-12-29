@@ -1004,3 +1004,57 @@ def test_paper_alerts_uses_paper_snapshot_equity_and_plan_without_persisting(
 def test_paper_alerts_requires_paper_account():
     with pytest.raises(ValueError, match="No paper account"):
         paper.paper_alerts(account="NOPE")
+
+
+def test_execute_plans_applies_fx_spread_only_on_cross_currency_trades():
+    paper.init_paper(cash=10_000.0)
+    costs = {
+        "paper_commission_bps": 0.0,
+        "paper_slippage_bps": 5.0,
+        "paper_fx_spread_bps": 10.0,
+    }
+    usd_buy = paper.execute_plans(
+        [_DummyPlan("AAPL", "Buy", 100.0, 10, currency="USD")],
+        trade_date=date(2026, 2, 2),
+        settings=costs,
+        fx_usd_cad=1.35,
+    )[0]
+    assert usd_buy["status"] == "executed"
+    assert usd_buy["price"] == pytest.approx(100.0 * (1 + 0.0005 + 0.0010))
+    assert usd_buy["notional_account"] == pytest.approx(
+        round(10 * usd_buy["price"] * 1.35, 2)
+    )
+
+    cad_buy = paper.execute_plans(
+        [_DummyPlan("AAA.TO", "Buy", 100.0, 1, currency="CAD")],
+        trade_date=date(2026, 2, 2),
+        settings=costs,
+        fx_usd_cad=1.35,
+    )[0]
+    assert cad_buy["price"] == pytest.approx(100.0 * 1.0005)
+
+    usd_sell = paper.execute_plans(
+        [_DummyPlan("AAPL", "Trim", 110.0, 4, currency="USD")],
+        trade_date=date(2026, 2, 3),
+        settings=costs,
+        fx_usd_cad=1.35,
+    )[0]
+    assert usd_sell["status"] == "executed"
+    assert usd_sell["price"] == pytest.approx(110.0 * (1 - 0.0005 - 0.0010))
+    assert usd_sell["notional_account"] == pytest.approx(
+        round(4 * usd_sell["price"] * 1.35, 2)
+    )
+
+
+def test_paper_cost_settings_defaults_match_backtest_and_validate():
+    settings = paper.load_paper_settings()
+    assert settings["paper_commission_bps"] == 10.0
+    assert settings["paper_slippage_bps"] == 5.0
+    assert settings["paper_fx_spread_bps"] == 10.0
+
+    updated = paper.update_paper_settings({"paper_fx_spread_bps": 12.5})
+    assert updated["paper_fx_spread_bps"] == 12.5
+    with pytest.raises(ValueError, match="paper_fx_spread_bps"):
+        paper.update_paper_settings({"paper_fx_spread_bps": -1})
+    with pytest.raises(ValueError, match="paper_fx_spread_bps"):
+        paper.update_paper_settings({"paper_fx_spread_bps": 1001})

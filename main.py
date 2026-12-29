@@ -5260,7 +5260,8 @@ def paper_status_cmd(
     summary.add_row(
         "Costs",
         f"{status.get('commission_bps', 0):g} bps commission + "
-        f"{status.get('slippage_bps', 0):g} bps slippage",
+        f"{status.get('slippage_bps', 0):g} bps slippage + "
+        f"{status.get('fx_spread_bps', 0):g} bps FX spread (cross-currency)",
     )
     pnl = status.get("pnl") or {}
     if pnl and "error" not in pnl:
@@ -5693,6 +5694,11 @@ def paper_config_cmd(
     slippage_bps: Optional[float] = typer.Option(
         None, "--slippage-bps", help="Slippage cost in basis points."
     ),
+    fx_spread_bps: Optional[float] = typer.Option(
+        None,
+        "--fx-spread-bps",
+        help="FX spread cost in basis points on cross-currency trades.",
+    ),
     as_json: bool = typer.Option(False, "--json", help="Emit machine-readable JSON."),
 ):
     """View or update paper-trading settings (benchmark, costs, min days)."""
@@ -5703,6 +5709,7 @@ def paper_config_cmd(
         "paper_min_days": min_days,
         "paper_commission_bps": commission_bps,
         "paper_slippage_bps": slippage_bps,
+        "paper_fx_spread_bps": fx_spread_bps,
     }
     updates = {key: value for key, value in updates.items() if value is not None}
     try:
@@ -5729,6 +5736,10 @@ def paper_config_cmd(
     table.add_row("Minimum forward-test days", str(settings["paper_min_days"]))
     table.add_row("Commission (bps)", f"{settings['paper_commission_bps']:g}")
     table.add_row("Slippage (bps)", f"{settings['paper_slippage_bps']:g}")
+    table.add_row(
+        "FX spread (bps, cross-currency)",
+        f"{settings['paper_fx_spread_bps']:g}",
+    )
     console.print(table)
     console.print(
         "[dim]Starting cash/currency apply to new or reset paper accounts; "

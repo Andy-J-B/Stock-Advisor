@@ -15,7 +15,7 @@ from statistics import mean
 from typing import Any, Callable, Iterable, Mapping
 
 from src.instruments import infer_currency
-from src.paper import PAPER_KINDS, is_paper_kind
+from src.paper import PAPER_KIND, PAPER_KINDS, is_paper_account, is_paper_kind, paper_accounts
 from src.services import performance as perf
 
 log = logging.getLogger(__name__)
@@ -100,37 +100,102 @@ def _account_multiplier(currency: str | None, fx: float) -> float:
 # ---------------------------------------------------------------------------
 
 
+def _scope_accounts(
+    account_kind: str = "real", account: str | None = None
+) -> list[Any] | None:
+    """Accounts selected by a report scope, or None for the real aggregate."""
+    from src.database import Account, init_db
+
+    init_db()
+    if account:
+        row = Account.get_or_none(Account.name == str(account).strip().upper())
+        return [row] if row is not None else []
+    if str(account_kind or "real").strip().lower() == "paper":
+        return paper_accounts()
+    return None
+
+
+def _scope_snapshot(account_kind: str = "real", account: str | None = None) -> dict[str, Any]:
+    """Live snapshot matching a report scope (real aggregate or paper)."""
+    from src import portfolio
+
+    if account or str(account_kind or "real").strip().lower() == "paper":
+        kind = "paper" if str(account_kind or "").strip().lower() == "paper" else "real"
+        return portfolio.snapshot(account_kind=kind, account=account)
+    return portfolio.snapshot()
+
+
 def load_snapshot_curve(
     start: date | None = None,
     end: date | None = None,
     *,
     include_cash: bool = True,
+    account_kind: str = "real",
+    account: str | None = None,
 ) -> list[dict[str, Any]]:
-    """Aggregate daily ``portfolio_snapshot`` rows (CAD)."""
+    """Aggregate daily ``portfolio_snapshot`` rows (CAD).
+
+    Defaults to the real aggregate series (``account IS NULL``).  Pass
+    ``account_kind="paper"`` (optionally with ``account=``) to read the
+    per-account shadow snapshots instead.
+    """
     from src.database import PortfolioSnapshot, init_db
     from src.money import from_cents, from_e8
 
     init_db()
-    query = PortfolioSnapshot.select().where(PortfolioSnapshot.account.is_null(True))
+    scoped = _scope_accounts(account_kind, account)
+    if scoped is None:
+        query = PortfolioSnapshot.select().where(
+            PortfolioSnapshot.account.is_null(True)
+        )
+    else:
+        if not scoped:
+            return []
+        query = PortfolioSnapshot.select().where(
+            PortfolioSnapshot.account.in_(scoped)
+        )
     if start:
         query = query.where(PortfolioSnapshot.snapshot_date >= start.isoformat())
     if end:
         query = query.where(PortfolioSnapshot.snapshot_date <= end.isoformat())
-    rows = list(query.order_by(PortfolioSnapshot.snapshot_date))
+    rows = list(query.order_by(PortfolioSnapshot.snapshot_date, PortfolioSnapshot.id))
     by_date: dict[date, dict[str, Any]] = {}
     for row in rows:
         when = _to_date(row.snapshot_date)
-        item = {
+        item = by_date.get(when)
+        if item is None:
+            item = {
+                "date": when,
+                "net_worth_cents": 0,
+                "cash_cents": 0,
+                "invested_cents": 0,
+                "fx_rate": float(from_e8(row.fx_rate_e8)),
+            }
+            by_date[when] = item
+        if scoped is None:
+            # Aggregate rows already cover the whole real portfolio.
+            item["net_worth_cents"] = int(row.net_worth_cents or 0)
+            item["cash_cents"] = int(row.cash_cents or 0)
+            item["invested_cents"] = int(row.invested_cents or 0)
+            item["fx_rate"] = float(from_e8(row.fx_rate_e8))
+        else:
+            item["net_worth_cents"] += int(row.net_worth_cents or 0)
+            item["cash_cents"] += int(row.cash_cents or 0)
+            item["invested_cents"] += int(row.invested_cents or 0)
+    out: list[dict[str, Any]] = []
+    for when in sorted(by_date):
+        item = by_date[when]
+        entry = {
             "date": when,
-            "net_worth": float(from_cents(row.net_worth_cents)),
-            "cash": float(from_cents(row.cash_cents)),
-            "invested": float(from_cents(row.invested_cents)),
-            "fx_rate": float(from_e8(row.fx_rate_e8)),
+            "net_worth": float(from_cents(item["net_worth_cents"])),
+            "cash": float(from_cents(item["cash_cents"])),
+            "invested": float(from_cents(item["invested_cents"])),
+            "fx_rate": item["fx_rate"],
         }
         if not include_cash:
-            item["net_worth"] = item["invested"]
-        by_date[when] = item
-    return [by_date[d] for d in sorted(by_date)]
+            entry["net_worth"] = entry["invested"]
+        out.append(entry)
+    return out
 
 
 def _fx_lookup_builder(
@@ -165,6 +230,8 @@ def load_external_flows(
     end: date | None = None,
     *,
     fx_lookup: Callable[[Any], float] | None = None,
+    account_kind: str = "real",
+    account: str | None = None,
 ) -> list[dict[str, Any]]:
     """Investor cash flows (deposits/withdrawals) converted to CAD.
 
@@ -180,14 +247,14 @@ def load_external_flows(
     init_db()
     snapshots = load_snapshot_curve(end=end) if fx_lookup is None else []
     lookup = fx_lookup or _fx_lookup_builder(snapshots, _safe_fx())
-    query = (
-        Transaction.select(Transaction, Account)
-        .join(Account)
-        .where(
-            Transaction.type.in_(["deposit", "withdrawal"])
-            & (Account.kind.not_in(list(PAPER_KINDS)))
-        )
-    )
+    condition = Transaction.type.in_(["deposit", "withdrawal"])
+    if account:
+        condition = condition & (Account.name == str(account).strip().upper())
+    elif str(account_kind or "real").strip().lower() == "paper":
+        condition = condition & (Account.kind == PAPER_KIND)
+    else:
+        condition = condition & (Account.kind.not_in(list(PAPER_KINDS)))
+    query = Transaction.select(Transaction, Account).join(Account).where(condition)
     if start:
         query = query.where(Transaction.trade_date >= start.isoformat())
     if end:
@@ -244,6 +311,8 @@ def load_pnl_components(
     *,
     snap: Mapping[str, Any] | None = None,
     fx: float | None = None,
+    account_kind: str = "real",
+    account: str | None = None,
 ) -> dict[str, Any]:
     """Realized + unrealized + dividends - fees, reconciled to the ledger.
 
@@ -263,18 +332,28 @@ def load_pnl_components(
     snap_data = dict(snap) if snap is not None else None
     if snap_data is None:
         try:
-            from src import portfolio
-
-            snap_data = portfolio.snapshot()
+            snap_data = _scope_snapshot(account_kind=account_kind, account=account)
         except Exception as exc:
             log.warning("Portfolio snapshot unavailable for P&L decomposition: %s", exc)
             snap_data = None
 
     fx_current = float(fx or (snap_data or {}).get("fx_usd_cad") or _safe_fx())
     accounts = {acc.id: acc for acc in Account.select()}
-    real_account_ids = {
-        acc.id for acc in accounts.values() if not is_paper_kind(acc.kind)
-    }
+    if account:
+        wanted = str(account).strip().upper()
+        target_ids = {
+            acc.id for acc in accounts.values() if acc.name == wanted
+        }
+    elif str(account_kind or "real").strip().lower() == "paper":
+        target_ids = {
+            acc.id
+            for acc in accounts.values()
+            if str(acc.kind or "").strip().lower() == PAPER_KIND
+        }
+    else:
+        target_ids = {
+            acc.id for acc in accounts.values() if not is_paper_kind(acc.kind)
+        }
 
     def multiplier(account_id: int) -> float:
         acc = accounts.get(account_id)
@@ -314,7 +393,7 @@ def load_pnl_components(
         sell_fee_cents,
         sell_qty_micros,
     ) in rows:
-        if int(account_id) not in real_account_ids:
+        if int(account_id) not in target_ids:
             continue
         mult = multiplier(int(account_id))
         net_cents = int(realized_cents or 0)
@@ -349,7 +428,7 @@ def load_pnl_components(
     dividends_cad = 0.0
     withholding_cad = 0.0
     for account_id, net_sum, withhold_sum in db.execute_sql(div_sql, div_params).fetchall():
-        if int(account_id) not in real_account_ids:
+        if int(account_id) not in target_ids:
             continue
         mult = multiplier(int(account_id))
         dividends_cad += float(from_cents(int(net_sum or 0))) * mult
@@ -362,7 +441,7 @@ def load_pnl_components(
         " original_quantity_micros FROM lot"
         " WHERE remaining_quantity_micros > 0 AND fee_cents_account > 0"
     ).fetchall():
-        if int(account_id) not in real_account_ids or not original_qty:
+        if int(account_id) not in target_ids or not original_qty:
             continue
         allocated = round(int(fee_cents) * int(remaining_qty) / int(original_qty))
         open_fees_cad += float(from_cents(allocated)) * multiplier(
@@ -376,20 +455,18 @@ def load_pnl_components(
             float(row.get("return_cad") or 0.0)
             for row in snap_data.get("rows") or []
         )
-    else:
-        paper_placeholders = ", ".join("?" for _ in PAPER_KINDS)
+    elif target_ids:
+        id_placeholders = ", ".join("?" for _ in target_ids)
+        id_params = tuple(sorted(target_ids))
         latest = db.execute_sql(
             "SELECT COALESCE(SUM(ps.unrealized_pnl_cents), 0)"
             " FROM position_snapshot ps"
             " JOIN portfolio_snapshot p ON p.id = ps.snapshot_id"
-            " JOIN account a ON a.id = ps.account_id"
-            f" WHERE a.kind NOT IN ({paper_placeholders})"
+            f" WHERE ps.account_id IN ({id_placeholders})"
             "   AND p.account_id IS NOT NULL AND p.snapshot_date = ("
             "     SELECT MAX(p2.snapshot_date) FROM portfolio_snapshot p2"
-            "     JOIN account a2 ON a2.id = p2.account_id"
-            "     WHERE p2.account_id IS NOT NULL"
-            f"       AND a2.kind NOT IN ({paper_placeholders}))",
-            (*PAPER_KINDS, *PAPER_KINDS),
+            f"     WHERE p2.account_id IN ({id_placeholders}))",
+            id_params + id_params,
         ).fetchone()
         if latest is not None and latest[0]:
             net_unrealized_cad = float(from_cents(int(latest[0])))
@@ -543,6 +620,9 @@ def default_fx_loader(start: date, end: date) -> list[tuple[date, float]]:
 def currency_exposure_from_snap(
     snap: Mapping[str, Any] | None,
     fx: float | None = None,
+    *,
+    account_kind: str = "real",
+    account: str | None = None,
 ) -> dict[str, float]:
     """CAD value exposure by currency from a portfolio snapshot.
 
@@ -566,9 +646,19 @@ def currency_exposure_from_snap(
 
         init_db()
         ledger = Ledger()
-        for account in Account.select().where(Account.kind.not_in(list(PAPER_KINDS))):
-            if (account.currency or "CAD").upper() == "USD":
-                usd_cash_cad += float(ledger.get_cash(account)) * fx_rate
+        if account:
+            cash_accounts = Account.select().where(
+                Account.name == str(account).strip().upper()
+            )
+        elif str(account_kind or "real").strip().lower() == "paper":
+            cash_accounts = Account.select().where(Account.kind == PAPER_KIND)
+        else:
+            cash_accounts = Account.select().where(
+                Account.kind.not_in(list(PAPER_KINDS))
+            )
+        for cash_account in cash_accounts:
+            if (cash_account.currency or "CAD").upper() == "USD":
+                usd_cash_cad += float(ledger.get_cash(cash_account)) * fx_rate
     except Exception:
         usd_cash_cad = 0.0
     if total_cash > 0:
@@ -584,10 +674,13 @@ def currency_exposure_from_snap(
     return {}
 
 
-def _exposure_from_db() -> dict[str, float]:
+def _exposure_from_db(
+    account_kind: str = "real", account: str | None = None
+) -> dict[str, float]:
     """Currency exposure from the latest stored snapshot items."""
     try:
         from src.database import (
+            Account,
             Instrument,
             PortfolioSnapshot,
             PositionSnapshot,
@@ -596,36 +689,53 @@ def _exposure_from_db() -> dict[str, float]:
         from src.money import from_cents
 
         init_db()
-        latest = (
-            PortfolioSnapshot.select()
-            .where(PortfolioSnapshot.account.is_null(True))
-            .order_by(PortfolioSnapshot.snapshot_date.desc())
-            .first()
-        )
-        if not latest:
-            return {}
-        total = float(from_cents(latest.net_worth_cents))
+        scoped = _scope_accounts(account_kind, account)
+        if scoped is None:
+            latest = (
+                PortfolioSnapshot.select()
+                .where(PortfolioSnapshot.account.is_null(True))
+                .order_by(PortfolioSnapshot.snapshot_date.desc())
+                .first()
+            )
+            if not latest:
+                return {}
+            latest_date = latest.snapshot_date
+            total = float(from_cents(latest.net_worth_cents))
+            cash = float(from_cents(latest.cash_cents))
+            pos_account_ids = [
+                row.id
+                for row in Account.select(Account.id).where(
+                    Account.kind.not_in(list(PAPER_KINDS))
+                )
+            ]
+        else:
+            if not scoped:
+                return {}
+            rows = list(
+                PortfolioSnapshot.select()
+                .where(PortfolioSnapshot.account.in_(scoped))
+                .order_by(PortfolioSnapshot.snapshot_date.desc(), PortfolioSnapshot.id.desc())
+            )
+            if not rows:
+                return {}
+            latest_date = rows[0].snapshot_date
+            rows_at = [r for r in rows if r.snapshot_date == latest_date]
+            total = sum(float(from_cents(r.net_worth_cents)) for r in rows_at)
+            cash = sum(float(from_cents(r.cash_cents)) for r in rows_at)
+            pos_account_ids = [acc.id for acc in scoped]
         if total <= 0:
             return {}
-        exposure: dict[str, float] = {
-            "CAD": float(from_cents(latest.cash_cents))
-        }
-        from src.database import Account
-
-        real_ids = [
-            row.id
-            for row in Account.select(Account.id).where(
-                Account.kind.not_in(list(PAPER_KINDS))
-            )
-        ]
+        exposure: dict[str, float] = {"CAD": cash}
+        if not pos_account_ids:
+            return {k: v / total for k, v in exposure.items() if v > 0}
         query = (
             PositionSnapshot.select(PositionSnapshot, Instrument)
             .join(Instrument)
             .join(PortfolioSnapshot)
             .where(
-                (PortfolioSnapshot.snapshot_date == latest.snapshot_date)
+                (PortfolioSnapshot.snapshot_date == latest_date)
                 & (PortfolioSnapshot.account.is_null(False))
-                & (PositionSnapshot.account.in_(real_ids))
+                & (PositionSnapshot.account.in_(pos_account_ids))
             )
         )
         for pos in query:
@@ -833,12 +943,28 @@ def build_performance_report(
     fx_loader: Callable[[date, date], list[tuple[date, float]]] | None = None,
     exposure_weights: Mapping[str, float] | None = None,
     today: date | None = None,
+    account_kind: str = "real",
+    account: str | None = None,
 ) -> dict[str, Any]:
-    """Assemble XIRR, true TWR, benchmark and P&L reconciliation."""
+    """Assemble XIRR, true TWR, benchmark and P&L reconciliation.
+
+    Defaults to the real portfolio of record.  Pass ``account_kind="paper"``
+    (optionally ``account=``) to report on shadow-account history instead.
+    """
     today = today or date.today()
     end = _to_date(until) if until else today
     requested_start = resolve_start(since, period, today=today)
     warnings: list[str] = []
+    scope_kind = (
+        "paper" if str(account_kind or "real").strip().lower() == "paper" else "real"
+    )
+    if account:
+        from src.database import Account, init_db
+
+        init_db()
+        row = Account.get_or_none(Account.name == str(account).strip().upper())
+        if row is not None:
+            scope_kind = "paper" if is_paper_account(row) else "real"
 
     # --- Portfolio equity curve ---
     if equity_curve is not None:
@@ -850,7 +976,12 @@ def build_performance_report(
         curve_effective = [(d, v) for d, v in curve_raw if d <= end]
         snapshot_rows: list[dict[str, Any]] = []
     else:
-        snapshot_rows = load_snapshot_curve(start=requested_start, end=end)
+        snapshot_rows = load_snapshot_curve(
+            start=requested_start,
+            end=end,
+            account_kind=scope_kind,
+            account=account,
+        )
         curve_effective = [(row["date"], row["net_worth"]) for row in snapshot_rows]
         if not curve_effective:
             # Fall back to the live portfolio value as a single point so XIRR
@@ -858,9 +989,9 @@ def build_performance_report(
             snap_for_curve = snap
             if snap_for_curve is None:
                 try:
-                    from src import portfolio
-
-                    snap_for_curve = portfolio.snapshot()
+                    snap_for_curve = _scope_snapshot(
+                        account_kind=scope_kind, account=account
+                    )
                 except Exception as exc:
                     log.warning("Portfolio snapshot unavailable: %s", exc)
                     snap_for_curve = None
@@ -886,7 +1017,12 @@ def build_performance_report(
         flows = _normalize_flows(external_flows)
     else:
         flow_start = requested_start
-        flows = load_external_flows(start=flow_start, end=end)
+        flows = load_external_flows(
+            start=flow_start,
+            end=end,
+            account_kind=scope_kind,
+            account=account,
+        )
     flow_tuples = [(row["date"], row["amount_cad"]) for row in flows]
 
     effective_start = curve_effective[0][0] if curve_effective else (requested_start or end)
@@ -933,6 +1069,8 @@ def build_performance_report(
                 start=requested_start,
                 end=end,
                 snap=snap,
+                account_kind=scope_kind,
+                account=account,
             )
         except Exception as exc:
             log.warning("P&L decomposition unavailable: %s", exc)
@@ -944,9 +1082,11 @@ def build_performance_report(
     # --- Currency exposure and benchmark ---
     if exposure_weights is None:
         exposure = (
-            currency_exposure_from_snap(snap)
+            currency_exposure_from_snap(
+                snap, account_kind=scope_kind, account=account
+            )
             if snap is not None
-            else _exposure_from_db()
+            else _exposure_from_db(account_kind=scope_kind, account=account)
         )
     else:
         exposure = dict(exposure_weights)

@@ -788,3 +788,211 @@ def run_paper(
         "executions": executions,
         "snapshot": snap,
     }
+
+
+# ---------------------------------------------------------------------------
+# Status and comparison
+# ---------------------------------------------------------------------------
+
+
+def _paper_start_date(acc: Account, flows: list[dict[str, Any]] | None = None) -> date | None:
+    dates: list[date] = []
+    for flow in flows or []:
+        when = flow.get("date")
+        if isinstance(when, datetime):
+            dates.append(when.date())
+        elif isinstance(when, date):
+            dates.append(when)
+        elif when:
+            try:
+                dates.append(date.fromisoformat(str(when)[:10]))
+            except ValueError:
+                pass
+    if acc.opened_at:
+        try:
+            dates.append(date.fromisoformat(str(acc.opened_at)[:10]))
+        except ValueError:
+            pass
+    try:
+        from src.ledger import Ledger
+
+        txns = Ledger().get_transactions(acc)
+        for txn in txns:
+            try:
+                dates.append(date.fromisoformat(str(txn.trade_date)[:10]))
+            except ValueError:
+                pass
+    except Exception:  # noqa: BLE001 - status should stay available
+        pass
+    return min(dates) if dates else None
+
+
+def paper_status(
+    account: str | None = None,
+    *,
+    snap: Mapping[str, Any] | None = None,
+    today: date | None = None,
+) -> dict[str, Any]:
+    """Current paper portfolio state, track record length and eligibility.
+
+    ``eligible`` requires at least ``paper_min_days`` of forward history AND
+    a positive total return, matching the roadmap gate before any automation.
+    """
+    from src import performance_report as report
+    from src.database import init_db
+
+    settings = load_paper_settings()
+    init_db()
+    acc = get_paper_account(account)
+    if acc is None:
+        return {
+            "exists": False,
+            "account": (account or DEFAULT_PAPER_ACCOUNT).strip().upper(),
+            "benchmark": settings["paper_benchmark"],
+            "min_days": settings["paper_min_days"],
+        }
+    if snap is None:
+        from src import portfolio
+
+        snap = portfolio.snapshot(account_kind="paper", account=acc.name)
+    fx_rate = float(snap.get("fx_usd_cad") or 1.35)
+    flows = report.load_external_flows(
+        fx_lookup=lambda _d: fx_rate,
+        account_kind="paper",
+        account=acc.name,
+    )
+    today_date = today or date.today()
+    start = _paper_start_date(acc, flows)
+    days = max(0, (today_date - start).days) if start else 0
+    min_days = int(settings["paper_min_days"])
+    total_return_pct = float(snap.get("all_time_pct") or 0.0)
+    curve = report.load_snapshot_curve(
+        account_kind="paper", account=acc.name, end=today_date
+    )
+    try:
+        pnl = report.load_pnl_components(
+            snap=snap,
+            fx=fx_rate,
+            account_kind="paper",
+            account=acc.name,
+        )
+    except Exception:  # noqa: BLE001 - status remains useful without P&L
+        pnl = {}
+    eligible = bool(start and days >= min_days and total_return_pct > 0)
+    return {
+        "exists": True,
+        "account": acc.name,
+        "currency": acc.currency,
+        "kind": acc.kind,
+        "start_date": start.isoformat() if start else None,
+        "days": days,
+        "min_days": min_days,
+        "eligible": eligible,
+        "net_worth_cad": float(snap.get("net_worth") or 0.0),
+        "cash_cad": float(snap.get("cash") or 0.0),
+        "invested_cad": float(snap.get("invested") or 0.0),
+        "cost_cad": float(snap.get("cost") or 0.0),
+        "unrealized_pnl_cad": float(snap.get("return_cad") or 0.0),
+        "unrealized_pnl_pct": float(snap.get("return_pct") or 0.0),
+        "total_return_cad": float(snap.get("all_time_cad") or 0.0),
+        "total_return_pct": total_return_pct,
+        "day_chg_cad": float(snap.get("day_chg") or 0.0),
+        "net_contributions_cad": sum(
+            float(flow.get("amount_cad") or 0.0) for flow in flows
+        ),
+        "positions": list(snap.get("rows") or []),
+        "pnl": pnl,
+        "benchmark": settings["paper_benchmark"],
+        "virtual_cash": settings["paper_virtual_cash"],
+        "commission_bps": settings["paper_commission_bps"],
+        "slippage_bps": settings["paper_slippage_bps"],
+        "snapshot_count": len(curve),
+        "snapshots_ready": len(curve) >= 2,
+        "snap": snap,
+    }
+
+
+def compare_paper(
+    account: str | None = None,
+    *,
+    since: Any = None,
+    period: str | None = "1y",
+    benchmark: str | None = None,
+    until: Any = None,
+    price_loader: Any = None,
+    fx_loader: Any = None,
+    today: date | None = None,
+) -> dict[str, Any]:
+    """Compare the paper portfolio against the real portfolio and benchmark.
+
+    Both reports are aligned to the paper account's inception (or the
+    requested later start) so the comparison is over the same window.  The
+    benchmark defaults to the configured ``paper_benchmark`` and is shared
+    with the real report for an apples-to-apples excess return.
+    """
+    from src import performance_report as report
+
+    acc = _paper_account_or_raise(account)
+    settings = load_paper_settings()
+    bench = (benchmark or settings["paper_benchmark"] or DEFAULT_PAPER_BENCHMARK)
+    bench = str(bench).strip().upper()
+    today_date = today or date.today()
+    requested_start = report.resolve_start(since, period, today=today_date)
+    status = paper_status(account=acc.name, today=today_date)
+    paper_start = (
+        date.fromisoformat(status["start_date"]) if status.get("start_date") else None
+    )
+    if requested_start and paper_start:
+        aligned_start = max(requested_start, paper_start)
+    else:
+        aligned_start = requested_start or paper_start
+    common = dict(
+        since=aligned_start,
+        benchmark=bench,
+        until=until,
+        price_loader=price_loader,
+        fx_loader=fx_loader,
+        today=today_date,
+    )
+    paper_report = report.build_performance_report(
+        account_kind="paper", account=acc.name, **common
+    )
+    real_report = report.build_performance_report(account_kind="real", **common)
+
+    paper_twr = float(paper_report.get("twr") or 0.0)
+    real_twr = float(real_report.get("twr") or 0.0)
+    paper_bench = paper_report.get("benchmark", {}).get("total_return")
+    real_bench = real_report.get("benchmark", {}).get("total_return")
+    paper_pnl = paper_report.get("pnl") or {}
+    real_pnl = real_report.get("pnl") or {}
+    comparison = {
+        "benchmark": bench,
+        "paper_twr": paper_twr,
+        "real_twr": real_twr,
+        "paper_xirr": paper_report.get("xirr"),
+        "real_xirr": real_report.get("xirr"),
+        "paper_max_drawdown": paper_report.get("max_drawdown", 0.0),
+        "real_max_drawdown": real_report.get("max_drawdown", 0.0),
+        "benchmark_total_return": paper_bench,
+        "paper_excess_return": (
+            paper_twr - float(paper_bench) if paper_bench is not None else None
+        ),
+        "real_excess_return": (
+            real_twr - float(real_bench) if real_bench is not None else None
+        ),
+        "paper_vs_real": paper_twr - real_twr,
+        "paper_net_pnl_cad": paper_pnl.get("net_pnl_cad"),
+        "real_net_pnl_cad": real_pnl.get("net_pnl_cad"),
+        "paper_pnl_reconciles": paper_pnl.get("reconciles"),
+        "real_pnl_reconciles": real_pnl.get("reconciles"),
+    }
+    return {
+        "account": acc.name,
+        "benchmark": bench,
+        "start": paper_report.get("start"),
+        "end": paper_report.get("end"),
+        "days": paper_report.get("days", 0),
+        "paper": paper_report,
+        "real": real_report,
+        "comparison": comparison,
+    }

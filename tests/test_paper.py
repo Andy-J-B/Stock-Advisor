@@ -630,3 +630,214 @@ def test_run_paper_dry_run_does_not_execute_or_log(monkeypatch):
     assert report["executions"][0]["status"] == "would_execute"
     assert report["snapshot"] is None
     assert PortfolioSnapshot.select().count() == 0
+
+
+# ---------------------------------------------------------------------------
+# Paper-scoped performance data
+# ---------------------------------------------------------------------------
+
+
+def test_snapshot_curve_scopes_to_paper_accounts():
+    ledger = Ledger()
+    paper_acc = ledger.ensure_account("PAPER", "CAD", kind="paper")
+    real = ledger.ensure_account("CAD", "CAD")
+    PortfolioSnapshot.create(
+        snapshot_date="2026-01-02",
+        account=None,
+        net_worth_cents=200_000,
+        invested_cents=100_000,
+        cash_cents=100_000,
+        fx_rate_e8=135_000_000,
+    )
+    PortfolioSnapshot.create(
+        snapshot_date="2026-01-02",
+        account=real,
+        net_worth_cents=200_000,
+        invested_cents=100_000,
+        cash_cents=100_000,
+        fx_rate_e8=135_000_000,
+    )
+    PortfolioSnapshot.create(
+        snapshot_date="2026-01-02",
+        account=paper_acc,
+        net_worth_cents=100_000,
+        invested_cents=50_000,
+        cash_cents=50_000,
+        fx_rate_e8=135_000_000,
+    )
+    PortfolioSnapshot.create(
+        snapshot_date="2026-01-03",
+        account=paper_acc,
+        net_worth_cents=105_000,
+        invested_cents=50_000,
+        cash_cents=55_000,
+        fx_rate_e8=135_000_000,
+    )
+
+    from src import performance_report as report
+
+    real_curve = report.load_snapshot_curve()
+    assert [row["net_worth"] for row in real_curve] == [2_000.0]
+
+    paper_curve = report.load_snapshot_curve(
+        account_kind="paper", account="PAPER"
+    )
+    assert [row["date"] for row in paper_curve] == [
+        date(2026, 1, 2),
+        date(2026, 1, 3),
+    ]
+    assert [row["net_worth"] for row in paper_curve] == [1_000.0, 1_050.0]
+    assert [row["cash"] for row in paper_curve] == [500.0, 550.0]
+
+
+def test_external_flows_and_pnl_scope_to_paper():
+    from src import performance_report as report
+
+    ledger = Ledger()
+    paper_acc = ledger.ensure_account("PAPER", "CAD", kind="paper")
+    ledger.record_deposit(paper_acc, 1_000.0, "CAD", trade_date=date(2026, 1, 2))
+    ledger.record_buy(
+        paper_acc,
+        "AAA.TO",
+        10,
+        50.0,
+        currency="CAD",
+        trade_date=date(2026, 1, 3),
+        fee=2.0,
+    )
+    ledger.record_sell(
+        paper_acc,
+        "AAA.TO",
+        5,
+        60.0,
+        currency="CAD",
+        trade_date=date(2026, 2, 3),
+        fee=1.0,
+    )
+    real = ledger.ensure_account("CAD", "CAD")
+    ledger.record_deposit(real, 5_000.0, "CAD", trade_date=date(2026, 1, 2))
+
+    paper_flows = report.load_external_flows(
+        fx_lookup=lambda d: 1.0, account_kind="paper", account="PAPER"
+    )
+    assert [f["account"] for f in paper_flows] == ["PAPER"]
+    assert paper_flows[0]["amount_cad"] == pytest.approx(1_000.0)
+
+    paper_pnl = report.load_pnl_components(
+        snap={"rows": [], "net_worth": 1_000.0, "cash": 1_000.0, "fx_usd_cad": 1.35},
+        fx=1.35,
+        account_kind="paper",
+        account="PAPER",
+    )
+    assert paper_pnl["realized_pnl_cad"] == pytest.approx(48.0)
+    assert paper_pnl["fees_cad"] == pytest.approx(3.0)
+    assert paper_pnl["dividends_cad"] == pytest.approx(0.0)
+    assert paper_pnl["reconciles"] is True
+
+
+# ---------------------------------------------------------------------------
+# Status / comparison
+# ---------------------------------------------------------------------------
+
+
+def test_paper_status_tracks_days_and_promotion_eligibility(monkeypatch):
+    paper.init_paper(cash=1_000.0, trade_date=date(2026, 1, 2))
+    paper.execute_plans(
+        [_DummyPlan("AAA.TO", "Buy", 50.0, 10)],
+        trade_date=date(2026, 1, 2),
+        settings={"paper_commission_bps": 0.0, "paper_slippage_bps": 0.0},
+    )
+    monkeypatch.setattr(
+        "src.data_client.get_current_prices_batch", lambda tickers: _prices(tickers)
+    )
+    status = paper.paper_status(today=date(2026, 4, 5))
+    assert status["exists"] is True
+    assert status["account"] == "PAPER"
+    assert status["start_date"] == "2026-01-02"
+    assert status["days"] == 93
+    assert status["min_days"] == 90
+    # 10 shares bought at 50, marked at 100 => +50% on 1,000.
+    assert status["net_worth_cad"] == pytest.approx(1_500.0)
+    assert status["total_return_pct"] == pytest.approx(50.0)
+    assert status["eligible"] is True
+    assert status["pnl"]["reconciles"] is True
+
+    early = paper.paper_status(today=date(2026, 2, 1))
+    assert early["days"] == 30
+    assert early["eligible"] is False
+
+    missing = paper.paper_status(account="NOPE")
+    assert missing["exists"] is False
+
+
+def test_compare_paper_aligns_real_paper_and_benchmark():
+    ledger = Ledger()
+    paper.init_paper(cash=1_000.0, trade_date=date(2026, 1, 2))
+    paper_acc = Account.get(Account.name == "PAPER")
+    real = ledger.ensure_account("CAD", "CAD")
+    ledger.record_deposit(real, 1_000.0, "CAD", trade_date=date(2026, 1, 2))
+
+    PortfolioSnapshot.create(
+        snapshot_date="2026-01-02",
+        account=None,
+        net_worth_cents=100_000,
+        invested_cents=100_000,
+        cash_cents=0,
+        fx_rate_e8=135_000_000,
+    )
+    PortfolioSnapshot.create(
+        snapshot_date="2026-01-04",
+        account=None,
+        net_worth_cents=110_000,
+        invested_cents=110_000,
+        cash_cents=0,
+        fx_rate_e8=135_000_000,
+    )
+    PortfolioSnapshot.create(
+        snapshot_date="2026-01-02",
+        account=paper_acc,
+        net_worth_cents=100_000,
+        invested_cents=0,
+        cash_cents=100_000,
+        fx_rate_e8=135_000_000,
+    )
+    PortfolioSnapshot.create(
+        snapshot_date="2026-01-04",
+        account=paper_acc,
+        net_worth_cents=105_000,
+        invested_cents=0,
+        cash_cents=105_000,
+        fx_rate_e8=135_000_000,
+    )
+
+    def price_loader(ticker, start, end):
+        assert ticker == "VFV.TO"
+        return [
+            (date(2026, 1, 2), 100.0),
+            (date(2026, 1, 4), 110.0),
+        ]
+
+    def fx_loader(start, end):
+        return []
+
+    result = paper.compare_paper(
+        since=date(2026, 1, 2),
+        benchmark="VFV.TO",
+        price_loader=price_loader,
+        fx_loader=fx_loader,
+        today=date(2026, 1, 5),
+    )
+    comp = result["comparison"]
+    assert result["start"] == "2026-01-02"
+    assert result["end"] == "2026-01-04"
+    assert comp["paper_twr"] == pytest.approx(0.05)
+    assert comp["real_twr"] == pytest.approx(0.10)
+    assert comp["benchmark_total_return"] == pytest.approx(0.10)
+    assert comp["paper_excess_return"] == pytest.approx(-0.05)
+    assert comp["real_excess_return"] == pytest.approx(0.0)
+    assert comp["paper_vs_real"] == pytest.approx(-0.05)
+    assert result["paper"]["benchmark"]["symbols"] == ["VFV.TO"]
+    assert result["real"]["benchmark"]["symbols"] == ["VFV.TO"]
+    # Paper flows only include the virtual cash deposit.
+    assert [f["account"] for f in result["paper"]["cash_flows"]] == ["PAPER"]
+    assert [f["account"] for f in result["real"]["cash_flows"]] == ["CAD"]

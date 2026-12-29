@@ -765,13 +765,18 @@ def run_paper(
         from src import portfolio
 
         try:
-            portfolio.log_paper_snapshots()
-        except Exception as exc:  # noqa: BLE001 - snapshot logging is best effort
-            log.warning("Could not log paper snapshot: %s", exc)
-        try:
             snap = portfolio.snapshot(account_kind="paper", account=acc.name)
         except Exception as exc:  # noqa: BLE001
             log.warning("Could not build paper snapshot: %s", exc)
+        if snap is not None:
+            try:
+                portfolio.log_paper_snapshots(
+                    snap,
+                    account=acc.name,
+                    snapshot_date=trade_date or date.today(),
+                )
+            except Exception as exc:  # noqa: BLE001 - snapshot logging is best effort
+                log.warning("Could not log paper snapshot: %s", exc)
     return {
         "account": acc.name,
         "trade_date": _trade_date_iso(trade_date),

@@ -600,9 +600,38 @@ def test_run_paper_plans_and_logs_shadow_snapshot(monkeypatch):
     paper_row = PortfolioSnapshot.get(
         PortfolioSnapshot.account == Account.get(Account.name == "PAPER")
     )
+    assert paper_row.snapshot_date == "2026-02-05"
     assert paper_row.net_worth_cents == round(
         report["snapshot"]["net_worth"] * 100
     )
+
+
+def test_log_paper_snapshots_scopes_account_and_date(monkeypatch):
+    ledger = Ledger()
+    acc1 = _seed_paper_account(ledger, name="PAPER", cash=1_000.0)
+    _seed_paper_account(ledger, name="PAPER2", cash=500.0)
+    monkeypatch.setattr(
+        "src.data_client.get_current_prices_batch",
+        lambda tickers: _prices(tickers),
+    )
+
+    snap = portfolio.snapshot(account_kind="paper", account="PAPER")
+    portfolio.log_paper_snapshots(
+        snap, account="PAPER", snapshot_date=date(2026, 2, 5)
+    )
+    rows = list(
+        PortfolioSnapshot.select().where(PortfolioSnapshot.account.is_null(False))
+    )
+    assert len(rows) == 1
+    assert rows[0].account_id == acc1.id
+    assert rows[0].snapshot_date == "2026-02-05"
+    assert PortfolioSnapshot.select().where(
+        PortfolioSnapshot.account.is_null(True)
+    ).count() == 0
+
+    # Unknown or real account names are ignored rather than falling back to all.
+    assert portfolio.log_paper_snapshots(account="NOPE") is None
+    assert portfolio.log_paper_snapshots(account="CAD") is None
 
 
 def test_run_paper_dry_run_does_not_execute_or_log(monkeypatch):

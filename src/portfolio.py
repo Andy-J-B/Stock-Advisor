@@ -480,20 +480,45 @@ def _write_account_snapshot(acc: Account, snap: dict, today: str) -> None:
         pos_snap.save()
 
 
-def log_paper_snapshots(snap: dict | None = None) -> dict | None:
+def log_paper_snapshots(
+    snap: dict | None = None,
+    *,
+    account: str | Account | None = None,
+    snapshot_date=None,
+) -> dict | None:
     """Log per-account daily snapshots for paper accounts only.
 
     Paper snapshots never touch the aggregate (``account IS NULL``) series, so
-    real net-worth history and performance reports stay clean.
+    real net-worth history and performance reports stay clean.  Pass
+    ``account`` to write only one paper account and ``snapshot_date`` to stamp
+    a historical or simulated run on its trade date.
     """
     init_db()
     accounts = paper_accounts()
+    if account is not None:
+        wanted = (
+            account.strip().upper()
+            if isinstance(account, str)
+            else str(getattr(account, "name", "") or "").strip().upper()
+        )
+        accounts = [acc for acc in accounts if acc.name == wanted]
     if not accounts:
         return None
-    paper_snap = snap if snap is not None else snapshot(account_kind="paper")
-    today = date.today().isoformat()
+    if snap is None:
+        paper_snap = snapshot(
+            account_kind="paper",
+            account=accounts[0].name if len(accounts) == 1 else None,
+        )
+    else:
+        paper_snap = snap
+    if snapshot_date is None:
+        day = date.today().isoformat()
+    elif hasattr(snapshot_date, "isoformat"):
+        day = snapshot_date.isoformat()[:10]
+    else:
+        day = str(snapshot_date)[:10]
     for acc in accounts:
-        _write_account_snapshot(acc, paper_snap, today)
+        _write_account_snapshot(acc, paper_snap, day)
     return paper_snap
 
 

@@ -78,18 +78,18 @@ Without `GEMINI_API_KEY`, commands fall back to locally-computed analysis.
 | `remove-stock TICKER --account USD [--price]`  | Remove shares: a sale with `--price`, otherwise a write-off |
 | `set-initial AMOUNT --account USD`             | Set initial cash balance                          |
 | `update-cash AMOUNT --account USD [--date]`    | Adjust cash balance via an adjustment transaction |
-| `export [--transactions] [--lots]`             | Export holdings, ledger transactions or lots to CSV |
+| `export [--transactions] [--lots] [--include-paper]` | Export holdings, ledger transactions or lots to CSV |
 | `dividends` | Show projected annual dividend income |
-| `history [--account] [--ticker] [--from] [--to]` | List ledger transactions |
-| `lots [--account] [--ticker] [--all]`          | Show open (or all) tax lots with lot IDs |
+| `history [--account] [--ticker] [--from] [--to] [--include-paper]` | List ledger transactions |
+| `lots [--account] [--ticker] [--all] [--include-paper]` | Show open (or all) tax lots with lot IDs |
 | `lots edit LOT_ID [--date] [--cost] [--total-cost] [--fx-rate] [--yes]` | Correct an estimated/legacy lot's acquired date and cost basis (re-prices existing disposals and writes an audit transaction) |
-| `realized [--account] [--ticker] [--year]`     | Show realized P&L per disposal and totals |
-| `dividend add/list`                            | Record and review actual cash dividends |
+| `realized [--account] [--ticker] [--year] [--include-paper]` | Show realized P&L per disposal and totals |
+| `dividend add/list [--include-paper]`          | Record and review actual cash dividends |
 | `transfer AMOUNT --from CAD --to USD [--date]` | Move cash between accounts with linked transactions |
 | `reconcile [--account]`                        | Verify cash, positions and lots against the ledger |
 | `migrate-db [--drop-legacy]`                   | Apply migrations / drop archived `legacy_*` tables |
 | `import-csv FILE [--account]`                  | Import broker transactions idempotently via `external_id` |
-| `paper <action> [...]`                         | Paper trading / shadow portfolio: `init`, `status`, `run`, `compare`, `config` |
+| `paper <action> [...]`                         | Paper trading / shadow portfolio: `init`, `status`, `run`, `compare`, `alerts`, `config` |
 
 ### Paper trading / shadow portfolio (`paper`)
 
@@ -98,7 +98,10 @@ the same append-only ledger, FIFO lots, deposits, prices, FX rules, deterministi
 trade plans and alert engine as the real portfolio. It is deliberately excluded
 from real net worth, aggregate snapshots, auto-sync, risk limits, performance
 reports, the nightly brief and alerts unless you run the paper-scoped commands
-explicitly.
+explicitly. Ledger listings (`history`, `lots`, `realized`, `dividend list`,
+`export`, and repository/service queries) also exclude paper and archived-paper
+accounts by default; pass `--include-paper` or an explicit `--account PAPER`
+(e.g. `history --account PAPER`, `export --account PAPER`) to inspect them.
 
 ```bash
 python main.py paper init [--cash 100000] [--currency CAD] [--benchmark VFV.TO] [--reset]

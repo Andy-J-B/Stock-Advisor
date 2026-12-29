@@ -15,11 +15,17 @@ import cycles (``src.portfolio`` imports this module for the kind helpers).
 
 from __future__ import annotations
 
-from typing import Any, Mapping
+import logging
+from datetime import date, datetime
+from typing import Any, Iterable, Mapping
 
 from src.database import Account, Setting, init_db
 
+log = logging.getLogger(__name__)
+
 PAPER_KIND = "paper"
+ARCHIVED_PAPER_KIND = "paper_archived"
+PAPER_KINDS = (PAPER_KIND, ARCHIVED_PAPER_KIND)
 DEFAULT_PAPER_ACCOUNT = "PAPER"
 DEFAULT_PAPER_CURRENCY = "CAD"
 DEFAULT_PAPER_CASH = 100_000.0
@@ -46,8 +52,13 @@ DEFAULT_PAPER_SETTINGS: dict[str, Any] = {
 # ---------------------------------------------------------------------------
 
 
+def is_paper_kind(kind: Any) -> bool:
+    """True for active or archived paper ledger kinds."""
+    return str(kind or "").strip().lower() in PAPER_KINDS
+
+
 def is_paper_account(account: Account | str | None) -> bool:
-    """Return True when *account* is a paper/shadow account."""
+    """Return True when *account* is an active paper/shadow account."""
     if account is None:
         return False
     if isinstance(account, str):
@@ -59,7 +70,7 @@ def is_paper_account(account: Account | str | None) -> bool:
 
 
 def paper_accounts() -> list[Account]:
-    """All paper accounts, ordered by name."""
+    """All active paper accounts, ordered by name."""
     init_db()
     return list(
         Account.select()
@@ -73,7 +84,7 @@ def real_accounts() -> list[Account]:
     init_db()
     return list(
         Account.select()
-        .where(Account.kind != PAPER_KIND)
+        .where(Account.kind.not_in(list(PAPER_KINDS)))
         .order_by(Account.name)
     )
 
@@ -166,3 +177,614 @@ def update_paper_settings(updates: Mapping[str, Any]) -> dict[str, Any]:
             row.value = str(value)
             row.save()
     return load_paper_settings()
+
+
+# ---------------------------------------------------------------------------
+# Account lifecycle
+# ---------------------------------------------------------------------------
+
+
+def _trade_date_iso(trade_date: Any = None) -> str:
+    if trade_date is None:
+        return date.today().isoformat()
+    if isinstance(trade_date, datetime):
+        return trade_date.date().isoformat()
+    if isinstance(trade_date, date):
+        return trade_date.isoformat()
+    return str(trade_date)[:10]
+
+
+def _paper_account_or_raise(account: str | None = None) -> Account:
+    acc = get_paper_account(account)
+    if acc is None:
+        name = (account or DEFAULT_PAPER_ACCOUNT).strip().upper()
+        raise ValueError(
+            f"No paper account '{name}'. Run 'paper init' first."
+        )
+    return acc
+
+
+def _archive_paper_account(acc: Account) -> str:
+    """Retire an existing paper account without deleting ledger history."""
+    base = f"{acc.name}_ARCHIVED_{date.today():%Y%m%d}"
+    candidate = base
+    suffix = 2
+    while Account.get_or_none(Account.name == candidate) is not None:
+        candidate = f"{base}_{suffix}"
+        suffix += 1
+    acc.name = candidate
+    acc.kind = ARCHIVED_PAPER_KIND
+    acc.save()
+    return candidate
+
+
+def init_paper(
+    account: str | None = None,
+    *,
+    cash: float | None = None,
+    currency: str | None = None,
+    benchmark: str | None = None,
+    reset: bool = False,
+    trade_date: Any = None,
+) -> dict[str, Any]:
+    """Create the paper account with virtual starting cash.
+
+    Idempotent by default: an existing paper account is returned untouched.
+    ``reset=True`` archives the old paper account (keeping its ledger history)
+    and starts a fresh one with the same name.
+    """
+    from src.ledger import Ledger
+
+    settings = load_paper_settings()
+    if benchmark:
+        settings = update_paper_settings({"paper_benchmark": benchmark})
+    name = (account or DEFAULT_PAPER_ACCOUNT).strip().upper()
+    ccy = (currency or settings["paper_currency"] or DEFAULT_PAPER_CURRENCY).strip().upper()
+    if ccy not in ("CAD", "USD"):
+        raise ValueError("Paper account currency must be CAD or USD.")
+    amount = float(cash if cash is not None else settings["paper_virtual_cash"])
+    if amount <= 0:
+        raise ValueError("Virtual starting cash must be positive.")
+
+    init_db()
+    existing = Account.get_or_none(Account.name == name)
+    archived = None
+    if existing is not None:
+        if not is_paper_account(existing):
+            raise ValueError(
+                f"Account '{name}' already exists and is not a paper account."
+            )
+        if not reset:
+            return {
+                "account": existing.name,
+                "created": False,
+                "currency": existing.currency,
+                "virtual_cash": amount,
+                "archived": None,
+                "benchmark": settings["paper_benchmark"],
+            }
+        archived = _archive_paper_account(existing)
+
+    ledger = Ledger()
+    acc = ledger.ensure_account(name, ccy, kind=PAPER_KIND)
+    if (acc.currency or "").upper() != ccy:
+        acc.currency = ccy
+        acc.save()
+    ledger.record_deposit(
+        acc,
+        amount,
+        ccy,
+        trade_date=trade_date or date.today(),
+        note="Paper virtual starting cash",
+        external_id=f"paper-init:{acc.name}",
+    )
+    return {
+        "account": acc.name,
+        "created": True,
+        "currency": acc.currency,
+        "virtual_cash": amount,
+        "archived": archived,
+        "benchmark": settings["paper_benchmark"],
+    }
+
+
+# ---------------------------------------------------------------------------
+# Plan execution
+# ---------------------------------------------------------------------------
+
+
+def _plan_value(plan: Any, key: str, default: Any = None) -> Any:
+    if isinstance(plan, Mapping):
+        return plan.get(key, default)
+    return getattr(plan, key, default)
+
+
+def _merge_cost_settings(settings: Mapping[str, Any] | None) -> dict[str, Any]:
+    merged = load_paper_settings()
+    if settings:
+        for key in ("paper_commission_bps", "paper_slippage_bps"):
+            if key in settings and settings[key] is not None:
+                merged[key] = max(0.0, float(settings[key]))
+    return merged
+
+
+def _fx_usd_cad(fx_usd_cad: float | None = None) -> float:
+    if fx_usd_cad is not None:
+        try:
+            value = float(fx_usd_cad)
+        except (TypeError, ValueError):
+            value = 0.0
+        if value > 0:
+            return value
+    try:
+        from src import data_client
+
+        value = float(data_client.get_usd_to_cad())
+        if value > 0:
+            return value
+    except Exception:  # noqa: BLE001 - offline fallback
+        pass
+    return 1.0
+
+
+def fx_rate_to_account(
+    account_currency: str,
+    instrument_currency: str,
+    fx_usd_cad: float = 1.0,
+) -> float:
+    """Conversion multiplier from instrument currency to account currency."""
+    source = (instrument_currency or account_currency or "CAD").upper()
+    target = (account_currency or "CAD").upper()
+    if source == target:
+        return 1.0
+    if {source, target} == {"USD", "CAD"}:
+        rate = float(fx_usd_cad or 1.0)
+        return rate if (source == "USD" and target == "CAD") else (1.0 / rate)
+    return 1.0
+
+
+def _held_shares(ledger: Any, account: Account, ticker: str) -> float:
+    for position in ledger.get_positions(account):
+        if position.symbol.upper() == ticker.upper():
+            return float(position.shares)
+    return 0.0
+
+
+def _execution_result(
+    *,
+    ticker: str,
+    action: str,
+    side: str | None,
+    status: str,
+    shares: int = 0,
+    price: float | None = None,
+    fee: float = 0.0,
+    notional_account: float = 0.0,
+    currency: str | None = None,
+    external_id: str | None = None,
+    reason: str = "",
+    txn_id: int | None = None,
+    realized_pnl: float | None = None,
+) -> dict[str, Any]:
+    return {
+        "ticker": ticker,
+        "action": action,
+        "side": side,
+        "status": status,
+        "shares": int(shares),
+        "price": round(float(price), 6) if price is not None else None,
+        "fee": round(float(fee), 4),
+        "notional_account": round(float(notional_account), 2),
+        "currency": currency,
+        "external_id": external_id,
+        "reason": reason,
+        "txn_id": txn_id,
+        "realized_pnl": (
+            round(float(realized_pnl), 2) if realized_pnl is not None else None
+        ),
+    }
+
+
+def _existing_paper_txn(acc: Account, external_id: str) -> Any | None:
+    from src.database import Transaction
+
+    return Transaction.get_or_none(
+        (Transaction.account == acc) & (Transaction.external_id == external_id)
+    )
+
+
+def execute_plans(
+    plans: Iterable[Any],
+    *,
+    account: str | None = None,
+    trade_date: Any = None,
+    dry_run: bool = False,
+    settings: Mapping[str, Any] | None = None,
+    fx_usd_cad: float | None = None,
+) -> list[dict[str, Any]]:
+    """Apply deterministic trade plans to the paper account.
+
+    BUY/ADD plans are executed only when ``accepted`` and sized above zero;
+    TRIM plans sell the suggested shares (capped at the paper holding).
+    Execution applies adverse slippage (buy up / sell down) and a commission
+    fee, both in basis points from the paper settings.  Each trade carries a
+    deterministic ``external_id`` so re-running the same day's plans is
+    idempotent.
+    """
+    from src.instruments import infer_currency
+    from src.ledger import Ledger
+
+    acc = _paper_account_or_raise(account)
+    costs = _merge_cost_settings(settings)
+    commission_bps = float(costs["paper_commission_bps"])
+    slippage_bps = float(costs["paper_slippage_bps"])
+    trade_iso = _trade_date_iso(trade_date)
+    fx_global = _fx_usd_cad(fx_usd_cad)
+    ledger = Ledger()
+    results: list[dict[str, Any]] = []
+
+    for plan in plans:
+        ticker = str(_plan_value(plan, "ticker", "") or "").strip().upper()
+        action = str(_plan_value(plan, "action", "") or "").strip()
+        action_key = action.lower()
+        side = None
+        if action_key in ("buy", "add"):
+            side = "buy"
+        elif action_key in ("trim", "sell", "reduce"):
+            side = "sell"
+        if not ticker or side is None:
+            if ticker:
+                results.append(
+                    _execution_result(
+                        ticker=ticker,
+                        action=action,
+                        side=None,
+                        status="ignored",
+                        reason=f"No trade for action {action or '-'}.",
+                    )
+                )
+            continue
+
+        external_id = f"paper:{trade_iso}:{ticker}:{action_key}"
+        currency = str(
+            _plan_value(plan, "currency", "") or infer_currency(ticker) or "CAD"
+        ).upper()
+        try:
+            raw_price = float(_plan_value(plan, "price", 0) or 0.0)
+        except (TypeError, ValueError):
+            raw_price = 0.0
+        if raw_price <= 0:
+            results.append(
+                _execution_result(
+                    ticker=ticker,
+                    action=action,
+                    side=side,
+                    status="skipped",
+                    currency=currency,
+                    external_id=external_id,
+                    reason="Plan has no valid price.",
+                )
+            )
+            continue
+
+        if side == "buy" and not bool(_plan_value(plan, "accepted", True)):
+            results.append(
+                _execution_result(
+                    ticker=ticker,
+                    action=action,
+                    side=side,
+                    status="skipped",
+                    currency=currency,
+                    external_id=external_id,
+                    reason="Plan not accepted (R:R below minimum).",
+                )
+            )
+            continue
+
+        try:
+            shares = int(_plan_value(plan, "suggested_shares", 0) or 0)
+        except (TypeError, ValueError):
+            shares = 0
+        if shares <= 0:
+            results.append(
+                _execution_result(
+                    ticker=ticker,
+                    action=action,
+                    side=side,
+                    status="skipped",
+                    currency=currency,
+                    external_id=external_id,
+                    reason="Plan suggests no shares.",
+                )
+            )
+            continue
+
+        if side == "sell":
+            held = _held_shares(ledger, acc, ticker)
+            if held <= 0:
+                results.append(
+                    _execution_result(
+                        ticker=ticker,
+                        action=action,
+                        side=side,
+                        status="skipped",
+                        currency=currency,
+                        external_id=external_id,
+                        reason="Not held in the paper account.",
+                    )
+                )
+                continue
+            shares = min(shares, int(held + 1e-9))
+            if shares <= 0:
+                results.append(
+                    _execution_result(
+                        ticker=ticker,
+                        action=action,
+                        side=side,
+                        status="skipped",
+                        currency=currency,
+                        external_id=external_id,
+                        reason="No whole shares available to sell.",
+                    )
+                )
+                continue
+
+        slip = slippage_bps / 10_000.0
+        exec_price = raw_price * (1 + slip) if side == "buy" else raw_price * (1 - slip)
+        if exec_price <= 0:
+            results.append(
+                _execution_result(
+                    ticker=ticker,
+                    action=action,
+                    side=side,
+                    status="skipped",
+                    currency=currency,
+                    external_id=external_id,
+                    reason="Slippage-adjusted price is not positive.",
+                )
+            )
+            continue
+
+        fx_rate = fx_rate_to_account(acc.currency, currency, fx_global)
+        notional_account = shares * exec_price * fx_rate
+        fee = notional_account * commission_bps / 10_000.0
+
+        existing = _existing_paper_txn(acc, external_id)
+        if existing is not None:
+            results.append(
+                _execution_result(
+                    ticker=ticker,
+                    action=action,
+                    side=side,
+                    status="duplicate",
+                    shares=shares,
+                    price=exec_price,
+                    fee=fee,
+                    notional_account=notional_account,
+                    currency=currency,
+                    external_id=external_id,
+                    reason="Already executed for this date.",
+                    txn_id=existing.id,
+                )
+            )
+            continue
+
+        if side == "buy":
+            total_cost = notional_account + fee
+            cash = float(ledger.get_cash(acc))
+            if total_cost > cash + 1e-6:
+                results.append(
+                    _execution_result(
+                        ticker=ticker,
+                        action=action,
+                        side=side,
+                        status="skipped",
+                        shares=shares,
+                        price=exec_price,
+                        fee=fee,
+                        notional_account=notional_account,
+                        currency=currency,
+                        external_id=external_id,
+                        reason=(
+                            f"Insufficient paper cash (need {total_cost:,.2f}, "
+                            f"have {cash:,.2f} {acc.currency})."
+                        ),
+                    )
+                )
+                continue
+
+        if dry_run:
+            results.append(
+                _execution_result(
+                    ticker=ticker,
+                    action=action,
+                    side=side,
+                    status="would_execute",
+                    shares=shares,
+                    price=exec_price,
+                    fee=fee,
+                    notional_account=notional_account,
+                    currency=currency,
+                    external_id=external_id,
+                    reason="Dry run.",
+                )
+            )
+            continue
+
+        try:
+            if side == "buy":
+                txn, _lot = ledger.record_buy(
+                    acc,
+                    ticker,
+                    shares,
+                    exec_price,
+                    currency=currency,
+                    trade_date=trade_iso,
+                    fee=fee,
+                    fx_rate=fx_rate,
+                    external_id=external_id,
+                    note=f"Paper shadow {action}",
+                )
+                results.append(
+                    _execution_result(
+                        ticker=ticker,
+                        action=action,
+                        side=side,
+                        status="executed",
+                        shares=shares,
+                        price=exec_price,
+                        fee=fee,
+                        notional_account=notional_account,
+                        currency=currency,
+                        external_id=external_id,
+                        reason=f"Bought {shares} {ticker}.",
+                        txn_id=txn.id,
+                    )
+                )
+            else:
+                summary = ledger.record_sell(
+                    acc,
+                    ticker,
+                    shares,
+                    exec_price,
+                    currency=currency,
+                    trade_date=trade_iso,
+                    fee=fee,
+                    fx_rate=fx_rate,
+                    method=getattr(acc, "cost_basis_method", None) or "fifo",
+                    external_id=external_id,
+                    note=f"Paper shadow {action}",
+                )
+                txn = summary["txn"]
+                results.append(
+                    _execution_result(
+                        ticker=ticker,
+                        action=action,
+                        side=side,
+                        status="executed",
+                        shares=shares,
+                        price=exec_price,
+                        fee=fee,
+                        notional_account=notional_account,
+                        currency=currency,
+                        external_id=external_id,
+                        reason=f"Sold {shares} {ticker}.",
+                        txn_id=txn.id,
+                        realized_pnl=float(summary["realized_pnl"]),
+                    )
+                )
+        except Exception as exc:  # noqa: BLE001 - one bad plan is isolated
+            log.warning("Paper execution failed for %s %s: %s", action, ticker, exc)
+            results.append(
+                _execution_result(
+                    ticker=ticker,
+                    action=action,
+                    side=side,
+                    status="error",
+                    shares=shares,
+                    price=exec_price,
+                    fee=fee,
+                    notional_account=notional_account,
+                    currency=currency,
+                    external_id=external_id,
+                    reason=str(exc),
+                )
+            )
+    return results
+
+
+# ---------------------------------------------------------------------------
+# Daily shadow run
+# ---------------------------------------------------------------------------
+
+
+def _default_run_tickers(ctx: Any, include_watchlist: bool) -> list[str]:
+    tickers: list[str] = []
+    for raw in ctx.holdings:
+        symbol = str(raw or "").strip().upper()
+        if symbol and symbol not in tickers:
+            tickers.append(symbol)
+    if include_watchlist:
+        try:
+            from src.database import get_watchlist
+
+            for raw in get_watchlist() or []:
+                symbol = str(raw or "").strip().upper()
+                if symbol and symbol not in tickers:
+                    tickers.append(symbol)
+        except Exception as exc:  # noqa: BLE001 - watchlist is optional
+            log.debug("Paper run watchlist unavailable: %s", exc)
+    return tickers
+
+
+def run_paper(
+    *,
+    account: str | None = None,
+    tickers: Iterable[str] | None = None,
+    include_watchlist: bool = True,
+    dry_run: bool = False,
+    trade_date: Any = None,
+    ignore_earnings: bool = False,
+    execute: bool = True,
+) -> dict[str, Any]:
+    """Build the same trade plans for the paper portfolio and execute them."""
+    from src import planning
+
+    acc = _paper_account_or_raise(account)
+    ctx = planning.build_context(account=acc.name)
+    explicit = []
+    for raw in tickers or []:
+        symbol = str(raw or "").strip().upper()
+        if symbol and symbol not in explicit:
+            explicit.append(symbol)
+    symbols = explicit or _default_run_tickers(ctx, include_watchlist)
+    plans = (
+        planning.plan_tickers(
+            symbols,
+            context=ctx,
+            ignore_earnings_block=ignore_earnings,
+        )
+        if symbols
+        else []
+    )
+    executions = (
+        execute_plans(
+            plans,
+            account=acc.name,
+            trade_date=trade_date,
+            dry_run=dry_run,
+            fx_usd_cad=float(
+                (ctx.snapshot or {}).get("fx_usd_cad") or ctx.fx_usd_cad or 1.35
+            ),
+        )
+        if execute
+        else []
+    )
+    snap = None
+    if not dry_run:
+        from src import portfolio
+
+        try:
+            portfolio.log_paper_snapshots()
+        except Exception as exc:  # noqa: BLE001 - snapshot logging is best effort
+            log.warning("Could not log paper snapshot: %s", exc)
+        try:
+            snap = portfolio.snapshot(account_kind="paper", account=acc.name)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Could not build paper snapshot: %s", exc)
+    return {
+        "account": acc.name,
+        "trade_date": _trade_date_iso(trade_date),
+        "dry_run": bool(dry_run),
+        "tickers": symbols,
+        "context": {
+            "net_worth_cad": ctx.net_worth_cad,
+            "cash_cad": ctx.cash_cad,
+            "holdings": list(ctx.holdings.keys()),
+        },
+        "plans": [
+            p.to_dict() if hasattr(p, "to_dict") else dict(p) for p in plans
+        ],
+        "executions": executions,
+        "snapshot": snap,
+    }

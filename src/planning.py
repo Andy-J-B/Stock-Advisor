@@ -687,6 +687,7 @@ class PlanContext:
     sector_exposure_cad: dict[str, float] = field(default_factory=dict)
     risk: dict[str, Any] = field(default_factory=dict)
     snapshot: dict[str, Any] | None = None
+    account: str | None = None
 
     def exposure_for(self, sector: str) -> float:
         if not sector:
@@ -709,16 +710,35 @@ def _sector_lookup_default(ticker: str) -> str:
 def build_context(
     snap: Mapping[str, Any] | None = None,
     *,
+    account: str | None = None,
     sector_lookup: Callable[[str], str] | Mapping[str, str] | None = None,
     risk: Mapping[str, Any] | None = None,
 ) -> PlanContext:
-    """Build portfolio context (net worth, cash, holdings, sector exposure)."""
+    """Build portfolio context (net worth, cash, holdings, sector exposure).
+
+    ``account`` scopes sizing and holdings to a single ledger account.  A
+    paper account (``Account.kind == 'paper'``) uses the shadow portfolio
+    snapshot while every other account and the default use the real
+    portfolio of record.
+    """
+    scoped_account = (account or "").strip().upper() or None
     if snap is None:
         from src.database import Account, init_db
+        from src.paper import is_paper_account, real_accounts
 
         init_db()
-        if Account.select().count() == 0:
-            # Empty local portfolio: avoid a network snapshot just to learn
+        if scoped_account is not None:
+            row = Account.get_or_none(Account.name == scoped_account)
+            if row is None:
+                raise ValueError(f"Account '{scoped_account}' not found.")
+            from src import portfolio
+
+            snap = portfolio.snapshot(
+                account_kind="paper" if is_paper_account(row) else "real",
+                account=row.name,
+            )
+        elif not real_accounts():
+            # Empty real portfolio: avoid a network snapshot just to learn
             # that there is nothing to size against.
             snap = {
                 "net_worth": 0.0,
@@ -780,17 +800,26 @@ def build_context(
         sector_exposure_cad=exposure,
         risk=dict(risk or load_risk_settings()),
         snapshot=dict(snap),
+        account=scoped_account,
     )
 
 
-def _default_lots(ticker: str) -> list[dict[str, Any]]:
+def _default_lots(
+    ticker: str, account: str | None = None
+) -> list[dict[str, Any]]:
     try:
         from src.database import init_db
         from src.ledger import Ledger
         from src.money import from_cents, from_micros
+        from src.paper import is_paper_kind
 
         init_db()
-        lots = Ledger().get_lots(symbol=ticker, open_only=True)
+        lots = Ledger().get_lots(
+            account=account, symbol=ticker, open_only=True
+        )
+        if account is None:
+            # Real planning must never see paper lots (tax note, lot labels).
+            lots = [lot for lot in lots if not is_paper_kind(lot.account.kind)]
         return [
             {
                 "acquired_date": lot.acquired_date,
@@ -843,6 +872,7 @@ def plan_ticker(
     ticker: str,
     *,
     context: PlanContext | None = None,
+    account: str | None = None,
     price: float | None = None,
     history: pd.DataFrame | None = None,
     conviction: float | None = None,
@@ -858,10 +888,11 @@ def plan_ticker(
     ignore_earnings_block: bool = False,
 ) -> TradePlan:
     """Gather context for *ticker* and return a :class:`TradePlan`."""
-    ctx = context or build_context()
+    ctx = context or build_context(account=account)
     symbol = (ticker or "").strip().upper()
     if not symbol:
         raise ValueError("Ticker is required.")
+    lots_account = (account or ctx.account or "").strip().upper() or None
 
     if history is None or price is None:
         live_price, live_history = _default_price_and_history(symbol)
@@ -885,7 +916,11 @@ def plan_ticker(
             log.debug("Earnings lookup failed for %s: %s", symbol, exc)
             earnings_date = None
     if lots is None and fetch_lots:
-        lots = _default_lots(symbol)
+        lots = (
+            _default_lots(symbol, account=lots_account)
+            if lots_account
+            else _default_lots(symbol)
+        )
 
     holding = ctx.holdings.get(symbol) or {"shares": 0.0, "value_cad": 0.0}
     currency = infer_currency(symbol)

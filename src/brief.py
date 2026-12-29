@@ -1808,7 +1808,7 @@ def _upsert_ledger(client, rest_url, headers, snap: dict) -> None:
     accounts (fresh CI runner), so it can never wipe the remote mirror.
     """
     from src.ledger import Ledger
-    from src.paper import real_accounts
+    from src.paper import is_paper_kind, real_accounts
 
     init_db()
     accounts = real_accounts()
@@ -1855,13 +1855,13 @@ def _upsert_ledger(client, rest_url, headers, snap: dict) -> None:
             "created_at": txn.created_at,
         }
         for txn in ledger.get_transactions()
-        if str(txn.account.kind or "").strip().lower() != "paper"
+        if not is_paper_kind(txn.account.kind)
     ]
     _push(_SUPABASE_TABLE_TXN, txn_payloads)
 
     lot_payloads = []
     for lot in ledger.get_lots(open_only=False):
-        if str(lot.account.kind or "").strip().lower() == "paper":
+        if is_paper_kind(lot.account.kind):
             continue
         lot_fx = _account_fx(lot.account)
         lot_payloads.append(
@@ -1910,7 +1910,7 @@ def _upsert_ledger(client, rest_url, headers, snap: dict) -> None:
             "realized_at": d.realized_at,
         }
         for d in ledger.get_realized_pnl()
-        if str(d.account.kind or "").strip().lower() != "paper"
+        if not is_paper_kind(d.account.kind)
     ]
     _push(_SUPABASE_TABLE_DISPOSALS, disposal_payloads)
 
@@ -1930,7 +1930,7 @@ def _upsert_ledger(client, rest_url, headers, snap: dict) -> None:
             "fx_rate": _num(from_e8(d.fx_rate_e8)),
         }
         for d in ledger.get_dividends()
-        if str(d.account.kind or "").strip().lower() != "paper"
+        if not is_paper_kind(d.account.kind)
     ]
     _push(_SUPABASE_TABLE_DIVIDENDS, dividend_payloads)
 

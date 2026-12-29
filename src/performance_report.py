@@ -15,7 +15,7 @@ from statistics import mean
 from typing import Any, Callable, Iterable, Mapping
 
 from src.instruments import infer_currency
-from src.paper import PAPER_KIND
+from src.paper import PAPER_KINDS, is_paper_kind
 from src.services import performance as perf
 
 log = logging.getLogger(__name__)
@@ -185,7 +185,7 @@ def load_external_flows(
         .join(Account)
         .where(
             Transaction.type.in_(["deposit", "withdrawal"])
-            & (Account.kind != PAPER_KIND)
+            & (Account.kind.not_in(list(PAPER_KINDS)))
         )
     )
     if start:
@@ -273,9 +273,7 @@ def load_pnl_components(
     fx_current = float(fx or (snap_data or {}).get("fx_usd_cad") or _safe_fx())
     accounts = {acc.id: acc for acc in Account.select()}
     real_account_ids = {
-        acc.id
-        for acc in accounts.values()
-        if str(acc.kind or "").strip().lower() != PAPER_KIND
+        acc.id for acc in accounts.values() if not is_paper_kind(acc.kind)
     }
 
     def multiplier(account_id: int) -> float:
@@ -379,17 +377,19 @@ def load_pnl_components(
             for row in snap_data.get("rows") or []
         )
     else:
+        paper_placeholders = ", ".join("?" for _ in PAPER_KINDS)
         latest = db.execute_sql(
             "SELECT COALESCE(SUM(ps.unrealized_pnl_cents), 0)"
             " FROM position_snapshot ps"
             " JOIN portfolio_snapshot p ON p.id = ps.snapshot_id"
             " JOIN account a ON a.id = ps.account_id"
-            " WHERE a.kind != ?"
+            f" WHERE a.kind NOT IN ({paper_placeholders})"
             "   AND p.account_id IS NOT NULL AND p.snapshot_date = ("
             "     SELECT MAX(p2.snapshot_date) FROM portfolio_snapshot p2"
             "     JOIN account a2 ON a2.id = p2.account_id"
-            "     WHERE p2.account_id IS NOT NULL AND a2.kind != ?)",
-            (PAPER_KIND, PAPER_KIND),
+            "     WHERE p2.account_id IS NOT NULL"
+            f"       AND a2.kind NOT IN ({paper_placeholders}))",
+            (*PAPER_KINDS, *PAPER_KINDS),
         ).fetchone()
         if latest is not None and latest[0]:
             net_unrealized_cad = float(from_cents(int(latest[0])))
@@ -566,7 +566,7 @@ def currency_exposure_from_snap(
 
         init_db()
         ledger = Ledger()
-        for account in Account.select().where(Account.kind != PAPER_KIND):
+        for account in Account.select().where(Account.kind.not_in(list(PAPER_KINDS))):
             if (account.currency or "CAD").upper() == "USD":
                 usd_cash_cad += float(ledger.get_cash(account)) * fx_rate
     except Exception:
@@ -614,7 +614,9 @@ def _exposure_from_db() -> dict[str, float]:
 
         real_ids = [
             row.id
-            for row in Account.select(Account.id).where(Account.kind != PAPER_KIND)
+            for row in Account.select(Account.id).where(
+                Account.kind.not_in(list(PAPER_KINDS))
+            )
         ]
         query = (
             PositionSnapshot.select(PositionSnapshot, Instrument)

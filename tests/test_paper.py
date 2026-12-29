@@ -294,3 +294,339 @@ def test_brief_ledger_mirror_excludes_paper_accounts(monkeypatch):
     for rows in pushed.values():
         assert all(row["account"] != "PAPER" for row in rows)
     assert any(row["account"] == "CAD" for row in pushed.get("ledger_transactions", []))
+
+
+# ---------------------------------------------------------------------------
+# Planning context and lots
+# ---------------------------------------------------------------------------
+
+
+def test_build_context_scopes_to_paper_account(monkeypatch):
+    from src import planning
+
+    ledger = Ledger()
+    _seed_paper_account(ledger, cash=10_000.0)
+    real = ledger.ensure_account("CAD", "CAD")
+    ledger.record_deposit(real, 2_000.0, "CAD", trade_date=date(2026, 1, 2))
+    ledger.record_buy(
+        real, "BBB.TO", 5, 100.0, currency="CAD", trade_date=date(2026, 1, 3)
+    )
+
+    monkeypatch.setattr(
+        "src.data_client.get_current_prices_batch", lambda tickers: _prices(tickers)
+    )
+
+    real_ctx = planning.build_context(sector_lookup={})
+    assert real_ctx.account is None
+    assert real_ctx.net_worth_cad == pytest.approx(2_000.0)
+    assert "AAA.TO" not in real_ctx.holdings
+    assert "BBB.TO" in real_ctx.holdings
+
+    paper_ctx = planning.build_context(account="PAPER", sector_lookup={})
+    assert paper_ctx.account == "PAPER"
+    assert paper_ctx.net_worth_cad == pytest.approx(10_500.0)
+    assert paper_ctx.cash_cad == pytest.approx(9_500.0)
+    assert paper_ctx.holdings["AAA.TO"]["shares"] == pytest.approx(10.0)
+    assert "BBB.TO" not in paper_ctx.holdings
+
+
+def test_default_lots_are_scoped_to_account_kind():
+    from src import planning
+
+    ledger = Ledger()
+    paper_acc = ledger.ensure_account("PAPER", "CAD", kind="paper")
+    ledger.record_deposit(paper_acc, 1_000.0, "CAD", trade_date=date(2026, 1, 2))
+    ledger.record_buy(
+        paper_acc, "AAA.TO", 10, 50.0, currency="CAD", trade_date=date(2026, 1, 3)
+    )
+    real = ledger.ensure_account("CAD", "CAD")
+    ledger.record_deposit(real, 1_000.0, "CAD", trade_date=date(2026, 1, 2))
+    ledger.record_buy(
+        real, "AAA.TO", 4, 40.0, currency="CAD", trade_date=date(2026, 1, 4)
+    )
+
+    paper_lots = planning._default_lots("AAA.TO", account="PAPER")
+    assert len(paper_lots) == 1
+    assert paper_lots[0]["remaining_quantity"] == pytest.approx(10.0)
+    assert paper_lots[0]["cost_per_share"] == pytest.approx(50.0)
+
+    real_lots = planning._default_lots("AAA.TO")
+    assert len(real_lots) == 1
+    assert real_lots[0]["remaining_quantity"] == pytest.approx(4.0)
+    assert real_lots[0]["cost_per_share"] == pytest.approx(40.0)
+
+    bad = Account.get(Account.name == "PAPER")
+    bad.kind = paper.ARCHIVED_PAPER_KIND
+    bad.save()
+    assert planning._default_lots("AAA.TO") == real_lots
+
+
+# ---------------------------------------------------------------------------
+# Init / reset
+# ---------------------------------------------------------------------------
+
+
+def test_init_paper_is_idempotent():
+    first = paper.init_paper(cash=5_000.0, currency="CAD", benchmark="XEQT.TO")
+    assert first["created"] is True
+    assert first["virtual_cash"] == 5_000.0
+    assert first["benchmark"] == "XEQT.TO"
+    acc = Account.get(Account.name == "PAPER")
+    assert acc.kind == paper.PAPER_KIND
+    assert acc.currency == "CAD"
+    assert portfolio.load(include_paper=True)["accounts"]["PAPER"]["cash"] == 5_000.0
+
+    second = paper.init_paper(cash=999.0)
+    assert second["created"] is False
+    assert second["virtual_cash"] == 999.0
+    # No duplicate deposit was written.
+    from src.ledger import Ledger
+
+    assert float(Ledger().get_cash(acc)) == pytest.approx(5_000.0)
+
+
+def test_init_paper_reset_archives_old_account():
+    paper.init_paper(cash=5_000.0)
+    result = paper.init_paper(cash=2_500.0, reset=True)
+    assert result["created"] is True
+    assert result["archived"] and result["archived"].startswith("PAPER_ARCHIVED_")
+
+    active = Account.get(Account.name == "PAPER")
+    assert active.kind == paper.PAPER_KIND
+    archived = Account.get(Account.name == result["archived"])
+    assert archived.kind == paper.ARCHIVED_PAPER_KIND
+
+    from src.ledger import Ledger
+
+    ledger = Ledger()
+    assert float(ledger.get_cash(active)) == pytest.approx(2_500.0)
+    assert float(ledger.get_cash(archived)) == pytest.approx(5_000.0)
+    # Archived paper accounts are neither real accounts nor active paper.
+    assert [a.name for a in paper.real_accounts()] == []
+    assert [a.name for a in paper.paper_accounts()] == ["PAPER"]
+    assert "PAPER" not in portfolio.load(include_paper=True)["accounts"] or (
+        portfolio.load(include_paper=True)["accounts"]["PAPER"]["cash"] == 2_500.0
+    )
+
+
+def test_init_paper_refuses_existing_real_account():
+    ledger = Ledger()
+    ledger.ensure_account("PAPER", "CAD")
+    with pytest.raises(ValueError, match="not a paper account"):
+        paper.init_paper()
+
+
+# ---------------------------------------------------------------------------
+# Execution
+# ---------------------------------------------------------------------------
+
+
+class _DummyPlan:
+    def __init__(
+        self,
+        ticker,
+        action,
+        price,
+        shares,
+        *,
+        currency="CAD",
+        accepted=True,
+    ):
+        self.ticker = ticker
+        self.action = action
+        self.price = price
+        self.suggested_shares = shares
+        self.currency = currency
+        self.accepted = accepted
+
+    def to_dict(self):
+        return {
+            "ticker": self.ticker,
+            "action": self.action,
+            "price": self.price,
+            "suggested_shares": self.suggested_shares,
+            "currency": self.currency,
+            "accepted": self.accepted,
+        }
+
+
+def test_execute_plans_buy_applies_costs_and_is_idempotent():
+    paper.init_paper(cash=10_000.0)
+    plans = [_DummyPlan("AAA.TO", "Buy", 100.0, 10)]
+
+    results = paper.execute_plans(
+        plans,
+        trade_date=date(2026, 2, 2),
+        settings={"paper_commission_bps": 10.0, "paper_slippage_bps": 5.0},
+    )
+    assert len(results) == 1
+    res = results[0]
+    assert res["status"] == "executed"
+    assert res["side"] == "buy"
+    assert res["shares"] == 10
+    assert res["price"] == pytest.approx(100.0 * 1.0005)
+    assert res["notional_account"] == pytest.approx(10 * 100.0 * 1.0005)
+    assert res["fee"] == pytest.approx(10 * 100.0 * 1.0005 * 0.001)
+    assert res["txn_id"] is not None
+
+    from src.ledger import Ledger
+
+    ledger = Ledger()
+    acc = Account.get(Account.name == "PAPER")
+    cash = float(ledger.get_cash(acc))
+    assert cash == pytest.approx(10_000.0 - res["notional_account"] - res["fee"])
+    pos = ledger.get_positions(acc)
+    assert [(p.symbol, float(p.shares)) for p in pos] == [("AAA.TO", 10.0)]
+
+    again = paper.execute_plans(plans, trade_date=date(2026, 2, 2))
+    assert again[0]["status"] == "duplicate"
+    assert again[0]["txn_id"] == res["txn_id"]
+    assert float(ledger.get_cash(acc)) == pytest.approx(cash)
+    assert len(ledger.get_transactions(acc)) == 2  # deposit + buy
+
+
+def test_execute_plans_trim_sells_and_caps_at_holding():
+    paper.init_paper(cash=10_000.0)
+    paper.execute_plans(
+        [_DummyPlan("AAA.TO", "Buy", 100.0, 10)],
+        trade_date=date(2026, 2, 2),
+        settings={"paper_commission_bps": 0.0, "paper_slippage_bps": 0.0},
+    )
+    res = paper.execute_plans(
+        [_DummyPlan("AAA.TO", "Trim", 120.0, 15)],
+        trade_date=date(2026, 2, 3),
+        settings={"paper_commission_bps": 0.0, "paper_slippage_bps": 0.0},
+    )[0]
+    assert res["status"] == "executed"
+    assert res["side"] == "sell"
+    assert res["shares"] == 10  # capped at holding
+    assert res["realized_pnl"] == pytest.approx(200.0)
+
+    from src.ledger import Ledger
+
+    ledger = Ledger()
+    acc = Account.get(Account.name == "PAPER")
+    assert ledger.get_positions(acc) == []
+
+    missing = paper.execute_plans(
+        [_DummyPlan("AAA.TO", "Trim", 120.0, 5)],
+        trade_date=date(2026, 2, 4),
+    )[0]
+    assert missing["status"] == "skipped"
+    assert "Not held" in missing["reason"]
+
+
+def test_execute_plans_skips_unaccepted_insufficient_and_dry_run():
+    paper.init_paper(cash=500.0)
+    unaccepted = paper.execute_plans(
+        [_DummyPlan("AAA.TO", "Buy", 100.0, 1, accepted=False)],
+        trade_date=date(2026, 2, 2),
+    )[0]
+    assert unaccepted["status"] == "skipped"
+    assert "not accepted" in unaccepted["reason"].lower()
+
+    too_big = paper.execute_plans(
+        [_DummyPlan("AAA.TO", "Buy", 100.0, 10)],
+        trade_date=date(2026, 2, 2),
+    )[0]
+    assert too_big["status"] == "skipped"
+    assert "Insufficient paper cash" in too_big["reason"]
+
+    dry = paper.execute_plans(
+        [_DummyPlan("AAA.TO", "Buy", 10.0, 5)],
+        trade_date=date(2026, 2, 2),
+        dry_run=True,
+    )[0]
+    assert dry["status"] == "would_execute"
+    assert dry["txn_id"] is None
+    from src.ledger import Ledger
+
+    acc = Account.get(Account.name == "PAPER")
+    assert float(Ledger().get_cash(acc)) == pytest.approx(500.0)
+
+    ignored = paper.execute_plans(
+        [_DummyPlan("AAA.TO", "Hold", 10.0, 0)], trade_date=date(2026, 2, 2)
+    )
+    assert ignored[0]["status"] == "ignored"
+
+
+def test_execute_plans_requires_paper_account():
+    with pytest.raises(ValueError, match="No paper account"):
+        paper.execute_plans([_DummyPlan("AAA.TO", "Buy", 10.0, 1)])
+
+
+def test_run_paper_plans_and_logs_shadow_snapshot(monkeypatch):
+    from src import planning
+
+    paper.init_paper(cash=10_000.0)
+    captured = {}
+
+    def fake_build_context(*args, **kwargs):
+        captured["context_kwargs"] = kwargs
+        return planning.PlanContext(
+            net_worth_cad=10_000.0,
+            cash_cad=10_000.0,
+            fx_usd_cad=1.35,
+            holdings={},
+            account=kwargs.get("account"),
+        )
+
+    def fake_plan_tickers(tickers, *, context=None, **kwargs):
+        captured["tickers"] = tickers
+        captured["plan_account"] = context.account
+        return [_DummyPlan("AAA.TO", "Buy", 50.0, 2)]
+
+    monkeypatch.setattr(planning, "build_context", fake_build_context)
+    monkeypatch.setattr(planning, "plan_tickers", fake_plan_tickers)
+    monkeypatch.setattr("src.database.get_watchlist", lambda: ["W1.TO"])
+    monkeypatch.setattr(
+        "src.data_client.get_current_prices_batch", lambda tickers: _prices(tickers)
+    )
+
+    report = paper.run_paper(trade_date=date(2026, 2, 5), ignore_earnings=True)
+
+    assert captured["context_kwargs"] == {"account": "PAPER"}
+    assert captured["tickers"] == ["W1.TO"]
+    assert captured["plan_account"] == "PAPER"
+    assert report["account"] == "PAPER"
+    assert report["trade_date"] == "2026-02-05"
+    assert report["plans"][0]["ticker"] == "AAA.TO"
+    assert report["executions"][0]["status"] == "executed"
+    # Post-trade snapshot values the 2 shares at 100 while paying ~50 each.
+    assert report["snapshot"]["net_worth"] == pytest.approx(10_099.84, abs=0.5)
+    assert PortfolioSnapshot.select().where(
+        PortfolioSnapshot.account.is_null(True)
+    ).count() == 0
+    paper_row = PortfolioSnapshot.get(
+        PortfolioSnapshot.account == Account.get(Account.name == "PAPER")
+    )
+    assert paper_row.net_worth_cents == round(
+        report["snapshot"]["net_worth"] * 100
+    )
+
+
+def test_run_paper_dry_run_does_not_execute_or_log(monkeypatch):
+    from src import planning
+
+    paper.init_paper(cash=1_000.0)
+    monkeypatch.setattr(
+        planning,
+        "build_context",
+        lambda **kwargs: planning.PlanContext(
+            net_worth_cad=1_000.0,
+            cash_cad=1_000.0,
+            holdings={},
+            account=kwargs.get("account"),
+        ),
+    )
+    monkeypatch.setattr(
+        planning,
+        "plan_tickers",
+        lambda tickers, **kwargs: [_DummyPlan("AAA.TO", "Buy", 10.0, 1)],
+    )
+    report = paper.run_paper(
+        tickers=["AAA.TO"], dry_run=True, trade_date=date(2026, 2, 5)
+    )
+    assert report["executions"][0]["status"] == "would_execute"
+    assert report["snapshot"] is None
+    assert PortfolioSnapshot.select().count() == 0

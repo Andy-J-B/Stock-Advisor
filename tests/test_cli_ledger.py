@@ -204,7 +204,7 @@ def test_import_csv_reports_bad_rows(runner, tmp_path):
 def test_migrate_db_reports_version(runner):
     result = runner.invoke(app, ["migrate-db"])
     assert result.exit_code == 0
-    assert "schema version: 6" in result.output
+    assert "schema version: 7" in result.output
 
 
 def _seed_paper_for_listing():

@@ -15,6 +15,7 @@ import cycles (``src.portfolio`` imports this module for the kind helpers).
 
 from __future__ import annotations
 
+import json
 import logging
 from datetime import date, datetime
 from typing import Any, Callable, Iterable, Mapping
@@ -947,6 +948,216 @@ def paper_status(
     }
 
 
+def _coerce_capture_date(value: Any) -> date:
+    if value is None:
+        return date.today()
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    try:
+        return date.fromisoformat(str(value)[:10])
+    except ValueError:
+        return date.today()
+
+
+def _compare_metric_snapshot(result: Mapping[str, Any]) -> dict[str, Any]:
+    """Scalar comparison metrics worth diffing between captures."""
+    raw = result.get("comparison") or {}
+    metrics: dict[str, Any] = {}
+    for key, value in raw.items():
+        if value is None or isinstance(value, (bool, int, float)):
+            metrics[str(key)] = value
+    return metrics
+
+
+def _load_compare_payload(raw: Any) -> dict[str, Any]:
+    try:
+        data = json.loads(str(raw or "{}"))
+    except (TypeError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _current_compare_holdings(acc: Account) -> dict[str, dict[str, float]]:
+    """Current paper and real share maps, without live prices or network calls."""
+    from src.ledger import Ledger
+
+    ledger = Ledger()
+
+    def _aggregate(positions: Iterable[Any]) -> dict[str, float]:
+        out: dict[str, float] = {}
+        for position in positions:
+            ticker = str(getattr(position, "symbol", "") or "").strip().upper()
+            if not ticker:
+                continue
+            out[ticker] = out.get(ticker, 0.0) + float(position.shares)
+        return out
+
+    return {
+        "paper": _aggregate(ledger.get_positions(acc)),
+        "real": _aggregate(ledger.get_positions()),
+    }
+
+
+def _holdings_change(
+    previous: Any, current: Any
+) -> dict[str, list[dict[str, Any]]]:
+    try:
+        prev_map = {
+            str(k).upper(): float(v)
+            for k, v in (previous or {}).items()
+            if str(k or "").strip()
+        }
+        cur_map = {
+            str(k).upper(): float(v)
+            for k, v in (current or {}).items()
+            if str(k or "").strip()
+        }
+    except (AttributeError, TypeError, ValueError):
+        prev_map, cur_map = {}, {}
+    added = [
+        {"ticker": ticker, "shares": cur_map[ticker]}
+        for ticker in sorted(set(cur_map) - set(prev_map))
+    ]
+    removed = [
+        {"ticker": ticker, "shares": prev_map[ticker]}
+        for ticker in sorted(set(prev_map) - set(cur_map))
+    ]
+    changed = []
+    for ticker in sorted(set(prev_map) & set(cur_map)):
+        delta = cur_map[ticker] - prev_map[ticker]
+        if abs(delta) > 1e-9:
+            changed.append(
+                {
+                    "ticker": ticker,
+                    "previous_shares": prev_map[ticker],
+                    "current_shares": cur_map[ticker],
+                    "delta_shares": delta,
+                }
+            )
+    return {"added": added, "removed": removed, "changed": changed}
+
+
+def _build_compare_diff(
+    result: Mapping[str, Any],
+    previous_row: Any | None,
+    current_holdings: Mapping[str, Any],
+    *,
+    captured_on: date,
+) -> dict[str, Any]:
+    current_metrics = _compare_metric_snapshot(result)
+    previous_payload = (
+        _load_compare_payload(getattr(previous_row, "payload", None))
+        if previous_row is not None
+        else {}
+    )
+    previous_metrics = previous_payload.get("metrics") or {}
+    if not isinstance(previous_metrics, Mapping):
+        previous_metrics = {}
+    metric_keys = list(
+        dict.fromkeys([*current_metrics.keys(), *previous_metrics.keys()])
+    )
+    metrics: dict[str, dict[str, Any]] = {}
+    for key in metric_keys:
+        prev_val = previous_metrics.get(key)
+        cur_val = current_metrics.get(key)
+        delta: float | None = None
+        if (
+            prev_val is not None
+            and cur_val is not None
+            and not isinstance(prev_val, bool)
+            and not isinstance(cur_val, bool)
+        ):
+            try:
+                delta = float(cur_val) - float(prev_val)
+            except (TypeError, ValueError):
+                delta = None
+        metrics[key] = {
+            "previous": prev_val,
+            "current": cur_val,
+            "delta": delta,
+        }
+    previous_holdings = previous_payload.get("holdings") or {}
+    if not isinstance(previous_holdings, Mapping):
+        previous_holdings = {}
+    holdings_diff = {
+        "paper": _holdings_change(
+            previous_holdings.get("paper"), current_holdings.get("paper")
+        ),
+        "real": _holdings_change(
+            previous_holdings.get("real"), current_holdings.get("real")
+        ),
+    }
+    previous_on = (
+        str(getattr(previous_row, "captured_on", "") or "") or None
+        if previous_row is not None
+        else None
+    )
+    days_between = 0
+    if previous_on:
+        try:
+            days_between = max(
+                0, (captured_on - date.fromisoformat(previous_on[:10])).days
+            )
+        except ValueError:
+            days_between = 0
+    return {
+        "has_previous": previous_row is not None,
+        "previous_captured_on": previous_on,
+        "current_captured_on": captured_on.isoformat(),
+        "days_between": days_between,
+        "previous_report_end": (
+            getattr(previous_row, "report_end", None)
+            if previous_row is not None
+            else None
+        ),
+        "current_report_end": result.get("end"),
+        "metrics": metrics,
+        "holdings": holdings_diff,
+    }
+
+
+def _save_compare_snapshot(
+    acc: Account,
+    result: Mapping[str, Any],
+    *,
+    captured_on: date,
+) -> Any:
+    from src.database import PaperCompareSnapshot, db, init_db
+    from src.money import utc_now_iso
+
+    init_db()
+    captured_iso = captured_on.isoformat()
+    metrics = _compare_metric_snapshot(result)
+    holdings = _current_compare_holdings(acc)
+    payload = json.dumps(
+        {"metrics": metrics, "holdings": holdings}, sort_keys=True
+    )
+    report_end = str(result.get("end") or "") or None
+    benchmark = str(result.get("benchmark") or "") or None
+    with db.atomic():
+        row = PaperCompareSnapshot.get_or_none(
+            (PaperCompareSnapshot.account == acc.name)
+            & (PaperCompareSnapshot.captured_on == captured_iso)
+        )
+        if row is None:
+            return PaperCompareSnapshot.create(
+                account=acc.name,
+                captured_on=captured_iso,
+                report_end=report_end,
+                benchmark=benchmark,
+                payload=payload,
+                captured_at=utc_now_iso(),
+            )
+        row.report_end = report_end
+        row.benchmark = benchmark
+        row.payload = payload
+        row.captured_at = utc_now_iso()
+        row.save()
+        return row
+
+
 def compare_paper(
     account: str | None = None,
     *,
@@ -957,6 +1168,8 @@ def compare_paper(
     price_loader: Any = None,
     fx_loader: Any = None,
     today: date | None = None,
+    capture: bool = True,
+    captured_on: Any = None,
 ) -> dict[str, Any]:
     """Compare the paper portfolio against the real portfolio and benchmark.
 
@@ -964,6 +1177,11 @@ def compare_paper(
     requested later start) so the comparison is over the same window.  The
     benchmark defaults to the configured ``paper_benchmark`` and is shared
     with the real report for an apples-to-apples excess return.
+
+    By default the scalar metrics and holdings are captured in
+    ``paper_compare_snapshot`` (one row per account/date) and the result
+    includes a ``diff`` against the previous capture.  Pass ``capture=False``
+    to compute the diff without storing a new snapshot.
     """
     from src import performance_report as report
 
@@ -1009,6 +1227,9 @@ def compare_paper(
         "paper_max_drawdown": paper_report.get("max_drawdown", 0.0),
         "real_max_drawdown": real_report.get("max_drawdown", 0.0),
         "benchmark_total_return": paper_bench,
+        "benchmark_max_drawdown": (
+            paper_report.get("benchmark") or {}
+        ).get("max_drawdown"),
         "paper_excess_return": (
             paper_twr - float(paper_bench) if paper_bench is not None else None
         ),
@@ -1021,7 +1242,7 @@ def compare_paper(
         "paper_pnl_reconciles": paper_pnl.get("reconciles"),
         "real_pnl_reconciles": real_pnl.get("reconciles"),
     }
-    return {
+    result = {
         "account": acc.name,
         "benchmark": bench,
         "start": paper_report.get("start"),
@@ -1031,6 +1252,53 @@ def compare_paper(
         "real": real_report,
         "comparison": comparison,
     }
+
+    capture_date = _coerce_capture_date(captured_on or today_date)
+    captured_iso = capture_date.isoformat()
+    previous_row = None
+    saved = False
+    try:
+        from src.database import PaperCompareSnapshot, init_db
+
+        init_db()
+        previous_row = (
+            PaperCompareSnapshot.select()
+            .where(
+                (PaperCompareSnapshot.account == acc.name)
+                & (PaperCompareSnapshot.captured_on < captured_iso)
+            )
+            .order_by(
+                PaperCompareSnapshot.captured_on.desc(),
+                PaperCompareSnapshot.id.desc(),
+            )
+            .first()
+        )
+        holdings = _current_compare_holdings(acc)
+        diff = _build_compare_diff(
+            result,
+            previous_row,
+            holdings,
+            captured_on=capture_date,
+        )
+        if capture:
+            _save_compare_snapshot(acc, result, captured_on=capture_date)
+            saved = True
+    except Exception as exc:  # noqa: BLE001 - compare remains useful without history
+        log.warning("Could not read/write paper compare snapshots: %s", exc)
+        holdings = _current_compare_holdings(acc)
+        diff = _build_compare_diff(
+            result,
+            previous_row,
+            holdings,
+            captured_on=capture_date,
+        )
+    result["capture"] = {
+        "captured": bool(capture),
+        "saved": bool(saved),
+        "captured_on": captured_iso,
+    }
+    result["diff"] = diff
+    return result
 
 
 # ---------------------------------------------------------------------------

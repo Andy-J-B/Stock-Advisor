@@ -16,6 +16,7 @@ from src.migrations import (
     m004_outcome_pending_state,
     m005_predictor_dimension,
     m006_alerts,
+    m007_paper_compare,
 )
 
 MIGRATIONS: list = [
@@ -25,4 +26,5 @@ MIGRATIONS: list = [
     m004_outcome_pending_state,
     m005_predictor_dimension,
     m006_alerts,
+    m007_paper_compare,
 ]

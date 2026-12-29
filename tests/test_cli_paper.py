@@ -314,6 +314,85 @@ def test_paper_compare_cli_renders_and_json(monkeypatch):
     assert captured["benchmark"] == "XEQT.TO"
 
 
+def test_paper_compare_cli_renders_diff_and_no_capture(monkeypatch):
+    base = _sample_compare()
+    base["capture"] = {
+        "captured": True,
+        "saved": True,
+        "captured_on": "2026-04-03",
+    }
+    base["diff"] = {
+        "has_previous": True,
+        "previous_captured_on": "2026-04-02",
+        "current_captured_on": "2026-04-03",
+        "days_between": 1,
+        "metrics": {
+            "paper_twr": {
+                "previous": 0.05,
+                "current": 0.06,
+                "delta": 0.01,
+            },
+            "benchmark_total_return": {
+                "previous": 0.04,
+                "current": 0.05,
+                "delta": 0.01,
+            },
+            "paper_net_pnl_cad": {
+                "previous": 250.0,
+                "current": 280.0,
+                "delta": 30.0,
+            },
+            "paper_pnl_reconciles": {
+                "previous": True,
+                "current": True,
+                "delta": None,
+            },
+        },
+        "holdings": {
+            "paper": {
+                "added": [{"ticker": "NVDA", "shares": 2.0}],
+                "removed": [],
+                "changed": [
+                    {
+                        "ticker": "AAA.TO",
+                        "previous_shares": 10.0,
+                        "current_shares": 12.0,
+                        "delta_shares": 2.0,
+                    }
+                ],
+            },
+            "real": {"added": [], "removed": [], "changed": []},
+        },
+    }
+    captured = {}
+
+    def fake_compare(**kwargs):
+        captured.update(kwargs)
+        return base
+
+    monkeypatch.setattr(paper, "compare_paper", fake_compare)
+    runner = CliRunner()
+    text = runner.invoke(app, ["paper", "compare"])
+    assert text.exit_code == 0, text.output
+    assert "Changes since 2026-04-02 (1 day ago)" in text.output
+    assert "Paper TWR" in text.output
+    assert "+1.00 pp" in text.output
+    assert "Holdings changes since 2026-04-02" in text.output
+    assert "NVDA" in text.output
+    assert "AAA.TO" in text.output
+    assert captured["capture"] is True
+
+    no_capture = runner.invoke(app, ["paper", "compare", "--no-capture"])
+    assert no_capture.exit_code == 0, no_capture.output
+    assert captured["capture"] is False
+    base["capture"]["captured"] = False
+    show_diff_only = runner.invoke(app, ["paper", "compare", "--json"])
+    assert show_diff_only.exit_code == 0, show_diff_only.output
+    data = json.loads(show_diff_only.output)
+    assert data["diff"]["has_previous"] is True
+    assert data["diff"]["metrics"]["paper_twr"]["delta"] == pytest.approx(0.01)
+
+
 def test_paper_compare_cli_errors():
     missing = CliRunner().invoke(app, ["paper", "compare"])
     assert missing.exit_code == 1

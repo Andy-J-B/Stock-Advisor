@@ -5541,6 +5541,163 @@ def paper_run_cmd(
         console.print("[yellow]Dry run — no trades or snapshots were recorded.[/yellow]")
 
 
+def _fmt_signed_money(value: float | None) -> str:
+    if value is None:
+        return "[dim]—[/dim]"
+    color = "green" if value >= 0 else "red"
+    sign = "+" if value >= 0 else "-"
+    return f"[{color}]{sign}${abs(value):,.2f}[/{color}]"
+
+
+def _print_paper_compare_diff(result: dict) -> None:
+    diff = result.get("diff")
+    if not isinstance(diff, dict):
+        return
+    if not diff.get("has_previous"):
+        captured = result.get("capture") or {}
+        if captured.get("captured"):
+            console.print(
+                f"[dim]Captured first compare snapshot for "
+                f"{diff.get('current_captured_on')} — future runs will show "
+                "changes since this baseline.[/dim]"
+            )
+        return
+    previous_on = diff.get("previous_captured_on")
+    days_between = diff.get("days_between", 0)
+    metrics = diff.get("metrics") or {}
+    metric_rows = [
+        ("paper_twr", "Paper TWR", "pct"),
+        ("real_twr", "Real TWR", "pct"),
+        ("benchmark_total_return", "Benchmark return", "pct"),
+        ("paper_vs_real", "Paper minus real", "pct"),
+        ("paper_excess_return", "Paper excess", "pct"),
+        ("real_excess_return", "Real excess", "pct"),
+        ("paper_max_drawdown", "Paper max drawdown", "pct"),
+        ("real_max_drawdown", "Real max drawdown", "pct"),
+        ("benchmark_max_drawdown", "Benchmark max drawdown", "pct"),
+        ("paper_xirr", "Paper XIRR", "pct"),
+        ("real_xirr", "Real XIRR", "pct"),
+        ("paper_net_pnl_cad", "Paper net P&L", "money"),
+        ("real_net_pnl_cad", "Real net P&L", "money"),
+    ]
+
+    def _pct_text(value) -> str:
+        if value is None:
+            return "[dim]—[/dim]"
+        return _fmt_signed_pct(float(value) * 100.0)
+
+    def _pp_text(value) -> str:
+        if value is None:
+            return "[dim]—[/dim]"
+        color = "green" if value >= 0 else "red"
+        return f"[{color}]{float(value) * 100.0:+.2f} pp[/{color}]"
+
+    diff_table = Table(
+        title=(
+            f"Changes since {previous_on} ({days_between} "
+            f"day{'s' if days_between != 1 else ''} ago)"
+        ),
+        border_style="bright_blue",
+    )
+    diff_table.add_column("Metric", style="bold cyan")
+    diff_table.add_column("Previous", justify="right")
+    diff_table.add_column("Current", justify="right")
+    diff_table.add_column("Change", justify="right")
+    added_row = False
+    for key, label, kind in metric_rows:
+        item = metrics.get(key) or {}
+        prev_value = item.get("previous")
+        cur_value = item.get("current")
+        delta = item.get("delta")
+        if prev_value is None and cur_value is None:
+            continue
+        if kind == "money":
+            prev_text = _fmt_money(prev_value)
+            cur_text = _fmt_money(cur_value)
+            delta_text = _fmt_signed_money(delta)
+        else:
+            prev_text = _pct_text(prev_value)
+            cur_text = _pct_text(cur_value)
+            delta_text = _pp_text(delta)
+        diff_table.add_row(label, prev_text, cur_text, delta_text)
+        added_row = True
+    if added_row:
+        console.print(diff_table)
+
+    reconcile_parts = []
+    for key, label in (
+        ("paper_pnl_reconciles", "paper"),
+        ("real_pnl_reconciles", "real"),
+    ):
+        item = metrics.get(key) or {}
+        if item.get("current") is not None:
+            prev_ok = "yes" if item.get("previous") else "no"
+            cur_ok = "yes" if item.get("current") else "no"
+            reconcile_parts.append(f"{label} {prev_ok}→{cur_ok}")
+    if reconcile_parts:
+        console.print(f"[dim]P&L reconciles: {', '.join(reconcile_parts)}[/dim]")
+
+    holdings_rows: list[tuple[str, str, str, str, str, str]] = []
+    holdings = diff.get("holdings") or {}
+    for side, label in (("paper", "Paper"), ("real", "Real")):
+        change = holdings.get(side) or {}
+        for item in change.get("added") or []:
+            shares = float(item.get("shares") or 0)
+            holdings_rows.append(
+                (
+                    label,
+                    str(item.get("ticker") or ""),
+                    "[green]added[/green]",
+                    "[dim]—[/dim]",
+                    f"{shares:g}",
+                    f"[green]+{shares:g}[/green]",
+                )
+            )
+        for item in change.get("removed") or []:
+            shares = float(item.get("shares") or 0)
+            holdings_rows.append(
+                (
+                    label,
+                    str(item.get("ticker") or ""),
+                    "[red]removed[/red]",
+                    f"{shares:g}",
+                    "[dim]—[/dim]",
+                    f"[red]-{shares:g}[/red]",
+                )
+            )
+        for item in change.get("changed") or []:
+            prev_shares = float(item.get("previous_shares") or 0)
+            cur_shares = float(item.get("current_shares") or 0)
+            delta = float(item.get("delta_shares") or 0)
+            color = "green" if delta >= 0 else "red"
+            holdings_rows.append(
+                (
+                    label,
+                    str(item.get("ticker") or ""),
+                    "changed",
+                    f"{prev_shares:g}",
+                    f"{cur_shares:g}",
+                    f"[{color}]{delta:+g}[/{color}]",
+                )
+            )
+    if holdings_rows:
+        holdings_table = Table(
+            title=f"Holdings changes since {previous_on}",
+            border_style="bright_blue",
+        )
+        holdings_table.add_column("Side", style="bold cyan")
+        holdings_table.add_column("Ticker", style="bold cyan")
+        holdings_table.add_column("Change")
+        holdings_table.add_column("Previous", justify="right")
+        holdings_table.add_column("Current", justify="right")
+        holdings_table.add_column("Delta", justify="right")
+        for row in holdings_rows:
+            holdings_table.add_row(*row)
+        console.print(holdings_table)
+    if (result.get("capture") or {}).get("captured") is False:
+        console.print("[dim]Diff only — compare snapshot not saved.[/dim]")
+
+
 @paper_app.command("compare")
 def paper_compare_cmd(
     account: Optional[str] = typer.Option(
@@ -5560,6 +5717,11 @@ def paper_compare_cmd(
     ),
     until: Optional[str] = typer.Option(
         None, "--until", help="ISO end date (inclusive)."
+    ),
+    capture: bool = typer.Option(
+        True,
+        "--capture/--no-capture",
+        help="Save this compare snapshot and diff against the previous capture.",
     ),
     as_json: bool = typer.Option(False, "--json", help="Emit machine-readable JSON."),
 ):
@@ -5583,6 +5745,7 @@ def paper_compare_cmd(
                 period=period,
                 benchmark=benchmark,
                 until=until_date,
+                capture=capture,
             )
     except ValueError as exc:
         console.print(f"[red]{exc}[/red]")
@@ -5671,6 +5834,7 @@ def paper_compare_cmd(
         console.print(f"[yellow]! paper P&L: {paper_pnl['error']}[/yellow]")
     if real_pnl.get("error"):
         console.print(f"[yellow]! real P&L: {real_pnl['error']}[/yellow]")
+    _print_paper_compare_diff(result)
     console.print(
         "[dim]Shadow portfolios use the same plans and cost settings as the "
         "real planner; paper results are a forward test, not financial advice.[/dim]"

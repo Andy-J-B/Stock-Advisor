@@ -444,6 +444,26 @@ class AlertEvent(BaseModel):
         )
 
 
+class PaperCompareSnapshot(BaseModel):
+    """Daily paper-vs-real-vs-benchmark capture used for compare diffs (P2.2).
+
+    One row per paper account per capture date.  ``payload`` is a JSON blob
+    holding the scalar comparison metrics and current share holdings so later
+    ``paper compare`` runs can report what changed since this capture.
+    """
+
+    account = CharField(max_length=32)
+    captured_on = TextField()
+    report_end = TextField(null=True)
+    benchmark = CharField(max_length=32, null=True)
+    payload = TextField()
+    captured_at = TextField(default=utc_now_iso)
+
+    class Meta:
+        table_name = "paper_compare_snapshot"
+        indexes = ((("account", "captured_on"), True),)
+
+
 ALL_MODELS = [
     Account,
     Instrument,
@@ -464,6 +484,7 @@ ALL_MODELS = [
     Prediction,
     AlertRule,
     AlertEvent,
+    PaperCompareSnapshot,
 ]
 
 

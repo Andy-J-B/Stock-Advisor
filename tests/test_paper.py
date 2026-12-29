@@ -9,7 +9,14 @@ import pytest
 from src import paper
 from src import performance_report as report
 from src import portfolio
-from src.database import ALL_MODELS, Account, PortfolioSnapshot, db, init_db
+from src.database import (
+    ALL_MODELS,
+    Account,
+    PaperCompareSnapshot,
+    PortfolioSnapshot,
+    db,
+    init_db,
+)
 from src.ledger import Ledger
 
 
@@ -885,6 +892,168 @@ def test_compare_paper_aligns_real_paper_and_benchmark():
     # Paper flows only include the virtual cash deposit.
     assert [f["account"] for f in result["paper"]["cash_flows"]] == ["PAPER"]
     assert [f["account"] for f in result["real"]["cash_flows"]] == ["CAD"]
+
+
+def test_compare_paper_captures_daily_snapshot_and_reports_diff(monkeypatch):
+    ledger = Ledger()
+    monkeypatch.setattr(
+        "src.data_client.get_current_prices_batch", lambda tickers: _prices(tickers)
+    )
+    paper.init_paper(cash=1_000.0, trade_date=date(2026, 1, 2))
+    paper_acc = Account.get(Account.name == "PAPER")
+    real = ledger.ensure_account("CAD", "CAD")
+    ledger.record_deposit(real, 1_000.0, "CAD", trade_date=date(2026, 1, 2))
+    ledger.record_buy(
+        paper_acc, "AAA.TO", 10, 50.0, currency="CAD", trade_date=date(2026, 1, 3)
+    )
+    ledger.record_buy(
+        real, "BBB.TO", 4, 25.0, currency="CAD", trade_date=date(2026, 1, 3)
+    )
+
+    def add_snaps(day: str, paper_cents: int, real_cents: int):
+        PortfolioSnapshot.create(
+            snapshot_date=day,
+            account=None,
+            net_worth_cents=real_cents,
+            invested_cents=real_cents,
+            cash_cents=0,
+            fx_rate_e8=135_000_000,
+        )
+        PortfolioSnapshot.create(
+            snapshot_date=day,
+            account=paper_acc,
+            net_worth_cents=paper_cents,
+            invested_cents=0,
+            cash_cents=paper_cents,
+            fx_rate_e8=135_000_000,
+        )
+
+    add_snaps("2026-01-02", 100_000, 100_000)
+    add_snaps("2026-01-04", 105_000, 110_000)
+
+    def price_loader(ticker, start, end):
+        assert ticker == "VFV.TO"
+        return [
+            (date(2026, 1, 2), 100.0),
+            (date(2026, 1, 4), 110.0),
+            (date(2026, 1, 6), 120.0),
+        ]
+
+    def fx_loader(start, end):
+        return []
+
+    first = paper.compare_paper(
+        since=date(2026, 1, 2),
+        benchmark="VFV.TO",
+        price_loader=price_loader,
+        fx_loader=fx_loader,
+        today=date(2026, 1, 5),
+        captured_on=date(2026, 1, 5),
+    )
+    assert first["capture"] == {
+        "captured": True,
+        "saved": True,
+        "captured_on": "2026-01-05",
+    }
+    assert first["diff"]["has_previous"] is False
+    assert first["diff"]["current_captured_on"] == "2026-01-05"
+    assert PaperCompareSnapshot.select().count() == 1
+    baseline = PaperCompareSnapshot.get()
+    assert baseline.account == "PAPER"
+    assert baseline.captured_on == "2026-01-05"
+    assert baseline.payload
+
+    # Next trading day: new snapshots, changed holdings and an added ticker.
+    add_snaps("2026-01-06", 110_250, 115_500)
+    ledger.record_buy(
+        paper_acc, "AAA.TO", 5, 50.0, currency="CAD", trade_date=date(2026, 1, 5)
+    )
+    ledger.record_buy(
+        paper_acc, "CCC.TO", 2, 25.0, currency="CAD", trade_date=date(2026, 1, 5)
+    )
+    ledger.record_buy(
+        real, "BBB.TO", 6, 20.0, currency="CAD", trade_date=date(2026, 1, 5)
+    )
+    ledger.record_buy(
+        real, "DDD.TO", 1, 10.0, currency="CAD", trade_date=date(2026, 1, 5)
+    )
+
+    second = paper.compare_paper(
+        since=date(2026, 1, 2),
+        benchmark="VFV.TO",
+        price_loader=price_loader,
+        fx_loader=fx_loader,
+        today=date(2026, 1, 7),
+        captured_on=date(2026, 1, 7),
+    )
+    assert second["capture"]["saved"] is True
+    assert PaperCompareSnapshot.select().count() == 2
+    diff = second["diff"]
+    assert diff["has_previous"] is True
+    assert diff["previous_captured_on"] == "2026-01-05"
+    assert diff["current_captured_on"] == "2026-01-07"
+    assert diff["days_between"] == 2
+    paper_twr = diff["metrics"]["paper_twr"]
+    assert paper_twr["previous"] == pytest.approx(0.05)
+    assert paper_twr["current"] == pytest.approx(0.1025)
+    assert paper_twr["delta"] == pytest.approx(0.0525)
+    benchmark = diff["metrics"]["benchmark_total_return"]
+    assert benchmark["previous"] == pytest.approx(0.10)
+    assert benchmark["current"] == pytest.approx(0.20)
+    assert benchmark["delta"] == pytest.approx(0.10)
+
+    paper_holdings = diff["holdings"]["paper"]
+    assert [item["ticker"] for item in paper_holdings["added"]] == ["CCC.TO"]
+    assert paper_holdings["added"][0]["shares"] == pytest.approx(2.0)
+    assert paper_holdings["changed"] == [
+        {
+            "ticker": "AAA.TO",
+            "previous_shares": 10.0,
+            "current_shares": 15.0,
+            "delta_shares": 5.0,
+        }
+    ]
+    real_holdings = diff["holdings"]["real"]
+    assert [item["ticker"] for item in real_holdings["added"]] == ["DDD.TO"]
+    assert real_holdings["changed"] == [
+        {
+            "ticker": "BBB.TO",
+            "previous_shares": 4.0,
+            "current_shares": 10.0,
+            "delta_shares": 6.0,
+        }
+    ]
+
+    # A repeat capture on the same day updates in place and never self-diffs.
+    same_day = paper.compare_paper(
+        since=date(2026, 1, 2),
+        benchmark="VFV.TO",
+        price_loader=price_loader,
+        fx_loader=fx_loader,
+        today=date(2026, 1, 7),
+        captured_on=date(2026, 1, 7),
+    )
+    assert PaperCompareSnapshot.select().count() == 2
+    assert same_day["diff"]["previous_captured_on"] == "2026-01-05"
+
+    # --no-capture computes the diff against the previous stored capture only.
+    diff_only = paper.compare_paper(
+        since=date(2026, 1, 2),
+        benchmark="VFV.TO",
+        price_loader=price_loader,
+        fx_loader=fx_loader,
+        today=date(2026, 1, 8),
+        captured_on=date(2026, 1, 8),
+        capture=False,
+    )
+    assert diff_only["capture"] == {
+        "captured": False,
+        "saved": False,
+        "captured_on": "2026-01-08",
+    }
+    assert diff_only["diff"]["previous_captured_on"] == "2026-01-07"
+    assert PaperCompareSnapshot.select().count() == 2
+
 
 
 # ---------------------------------------------------------------------------

@@ -84,7 +84,7 @@ Never edit committed runtime data under `data/`.
 ## Data model and invariants
 
 SQLite lives at `data/portfolio.db` (override with `STOCK_ADVISOR_DB`). The
-schema is at version **6**; see `src/migrations/__init__.py`.
+schema is at version **7**; see `src/migrations/__init__.py`.
 
 Core tables:
 

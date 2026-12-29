@@ -1,0 +1,336 @@
+"""CLI tests for `main.py paper` (P2.2 paper trading)."""
+
+from __future__ import annotations
+
+import json
+from datetime import date
+
+import pytest
+from typer.testing import CliRunner
+
+from main import app, console
+from src import paper, planning
+from src.database import ALL_MODELS, Setting, db, init_db
+
+
+@pytest.fixture(autouse=True)
+def memory_db(monkeypatch):
+    if not db.is_closed():
+        db.close()
+    original = db.database
+    db.init(":memory:")
+    db.connect()
+    init_db(skip_migration=True)
+    Setting.get_or_create(
+        key="risk_allocation",
+        defaults={"value": json.dumps({"conservative": 30, "moderate": 40, "aggressive": 30})},
+    )
+    Setting.get_or_create(key="currency", defaults={"value": "USD"})
+    monkeypatch.setattr(console, "_width", 240)
+    monkeypatch.setattr("src.data_client.get_usd_to_cad", lambda: 1.35)
+    monkeypatch.setattr(
+        "src.data_client.get_current_prices_batch",
+        lambda tickers: {t: (100.0, 99.0) for t in tickers},
+    )
+    monkeypatch.setattr("src.portfolio._auto_sync_portfolio", lambda: None)
+    yield
+    db.drop_tables(list(reversed(ALL_MODELS)), safe=True)
+    db.close()
+    db.init(original)
+
+
+class _DummyPlan:
+    def __init__(self, ticker, action, price, shares, currency="CAD", accepted=True):
+        self.ticker = ticker
+        self.action = action
+        self.price = price
+        self.suggested_shares = shares
+        self.currency = currency
+        self.accepted = accepted
+
+    def to_dict(self):
+        return {
+            "ticker": self.ticker,
+            "action": self.action,
+            "price": self.price,
+            "suggested_shares": self.suggested_shares,
+            "currency": self.currency,
+            "accepted": self.accepted,
+            "warnings": [],
+        }
+
+
+def test_paper_init_status_and_reset_cli():
+    runner = CliRunner()
+    result = runner.invoke(
+        app,
+        [
+            "paper",
+            "init",
+            "--cash",
+            "5000",
+            "--benchmark",
+            "XEQT.TO",
+            "--json",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    data = json.loads(result.output)
+    assert data["account"] == "PAPER"
+    assert data["created"] is True
+    assert data["virtual_cash"] == 5000.0
+    assert data["benchmark"] == "XEQT.TO"
+
+    again = runner.invoke(app, ["paper", "init"])
+    assert again.exit_code == 0
+    assert "already exists" in again.output
+
+    status_json = runner.invoke(app, ["paper", "status", "--json"])
+    assert status_json.exit_code == 0, status_json.output
+    status = json.loads(status_json.output)
+    assert status["exists"] is True
+    assert status["net_worth_cad"] == pytest.approx(5000.0)
+    assert status["benchmark"] == "XEQT.TO"
+    assert status["min_days"] == 90
+    assert status["eligible"] is False
+
+    status_text = runner.invoke(app, ["paper", "status"])
+    assert status_text.exit_code == 0
+    assert "Paper Portfolio" in status_text.output
+    assert "PAPER" in status_text.output
+    assert "not yet" in status_text.output
+
+    reset = runner.invoke(
+        app, ["paper", "init", "--cash", "2500", "--reset", "--json"]
+    )
+    assert reset.exit_code == 0, reset.output
+    reset_data = json.loads(reset.output)
+    assert reset_data["created"] is True
+    assert reset_data["archived"].startswith("PAPER_ARCHIVED_")
+    assert reset_data["virtual_cash"] == 2500.0
+
+    bad = runner.invoke(app, ["paper", "init", "--cash", "0"])
+    assert bad.exit_code == 1
+    assert "positive" in bad.output
+
+
+def test_paper_status_without_account_is_informative():
+    result = CliRunner().invoke(app, ["paper", "status"])
+    assert result.exit_code == 0
+    assert "No paper account" in result.output
+    as_json = CliRunner().invoke(app, ["paper", "status", "--json"])
+    assert json.loads(as_json.output)["exists"] is False
+
+
+def test_paper_run_cli_executes_and_is_idempotent(monkeypatch):
+    paper.init_paper(cash=5000.0)
+    monkeypatch.setattr(
+        planning,
+        "plan_tickers",
+        lambda tickers, **kwargs: [_DummyPlan("AAA.TO", "Buy", 50.0, 10)],
+    )
+    runner = CliRunner()
+    args = [
+        "paper",
+        "run",
+        "--tickers",
+        "AAA.TO",
+        "--no-watchlist",
+        "--date",
+        "2026-02-02",
+        "--json",
+    ]
+    first = runner.invoke(app, args)
+    assert first.exit_code == 0, first.output
+    report = json.loads(first.output)
+    assert report["account"] == "PAPER"
+    assert report["trade_date"] == "2026-02-02"
+    assert report["executions"][0]["status"] == "executed"
+    assert report["snapshot"]["net_worth"] > 0
+
+    second = runner.invoke(app, args)
+    assert second.exit_code == 0, second.output
+    repeat = json.loads(second.output)
+    assert repeat["executions"][0]["status"] == "duplicate"
+
+    dry = runner.invoke(
+        app,
+        [
+            "paper",
+            "run",
+            "--tickers",
+            "AAA.TO",
+            "--no-watchlist",
+            "--date",
+            "2026-02-03",
+            "--dry-run",
+        ],
+    )
+    assert dry.exit_code == 0, dry.output
+    assert "Paper run (dry run)" in dry.output
+    assert "Shadow Plans" in dry.output
+    assert "would_execute" in dry.output
+    assert "Dry run" in dry.output
+
+
+def test_paper_run_requires_account_and_valid_date(monkeypatch):
+    missing = CliRunner().invoke(app, ["paper", "run", "--tickers", "AAA.TO"])
+    assert missing.exit_code == 1
+    assert "No paper account" in missing.output
+
+    paper.init_paper(cash=1000.0)
+    bad_date = CliRunner().invoke(
+        app, ["paper", "run", "--tickers", "AAA.TO", "--date", "not-a-date"]
+    )
+    assert bad_date.exit_code == 1
+    assert "Invalid --date" in bad_date.output
+
+
+def _sample_compare():
+    paper_report = {
+        "start": "2026-01-02",
+        "end": "2026-04-02",
+        "days": 90,
+        "twr": 0.05,
+        "xirr": 0.10,
+        "max_drawdown": -0.03,
+        "benchmark": {
+            "label": "XEQT.TO",
+            "symbols": ["XEQT.TO"],
+            "max_drawdown": -0.02,
+        },
+        "pnl": {"net_pnl_cad": 250.0, "reconciles": True},
+        "cash_flows": [],
+        "warnings": ["paper-only warning"],
+    }
+    real_report = {
+        "start": "2026-01-02",
+        "end": "2026-04-02",
+        "days": 90,
+        "twr": 0.08,
+        "xirr": 0.12,
+        "max_drawdown": -0.04,
+        "benchmark": {
+            "label": "XEQT.TO",
+            "symbols": ["XEQT.TO"],
+            "max_drawdown": -0.02,
+        },
+        "pnl": {"net_pnl_cad": 400.0, "reconciles": True},
+        "cash_flows": [],
+        "warnings": [],
+    }
+    return {
+        "account": "PAPER",
+        "benchmark": "XEQT.TO",
+        "start": "2026-01-02",
+        "end": "2026-04-02",
+        "days": 90,
+        "paper": paper_report,
+        "real": real_report,
+        "comparison": {
+            "paper_twr": 0.05,
+            "real_twr": 0.08,
+            "paper_xirr": 0.10,
+            "real_xirr": 0.12,
+            "paper_max_drawdown": -0.03,
+            "real_max_drawdown": -0.04,
+            "benchmark_total_return": 0.04,
+            "paper_excess_return": 0.01,
+            "real_excess_return": 0.04,
+            "paper_vs_real": -0.03,
+            "paper_net_pnl_cad": 250.0,
+            "real_net_pnl_cad": 400.0,
+            "paper_pnl_reconciles": True,
+            "real_pnl_reconciles": True,
+        },
+    }
+
+
+def test_paper_compare_cli_renders_and_json(monkeypatch):
+    captured = {}
+
+    def fake_compare(**kwargs):
+        captured.update(kwargs)
+        return _sample_compare()
+
+    monkeypatch.setattr(paper, "compare_paper", fake_compare)
+    runner = CliRunner()
+    result = runner.invoke(app, ["paper", "compare", "--json", "--period", "6m"])
+    assert result.exit_code == 0, result.output
+    data = json.loads(result.output)
+    assert data["account"] == "PAPER"
+    assert captured["period"] == "6m"
+    assert captured["since"] is None
+    assert captured["account"] is None
+
+    text = runner.invoke(
+        app,
+        [
+            "paper",
+            "compare",
+            "--since",
+            "2026-01-02",
+            "--benchmark",
+            "XEQT.TO",
+        ],
+    )
+    assert text.exit_code == 0, text.output
+    assert "Paper vs Real vs Benchmark" in text.output
+    assert "PAPER" in text.output
+    assert "+5.00%" in text.output
+    assert "-3.00%" in text.output
+    assert "paper-only warning" in text.output
+    assert captured["since"] == date(2026, 1, 2)
+    assert captured["benchmark"] == "XEQT.TO"
+
+
+def test_paper_compare_cli_errors():
+    missing = CliRunner().invoke(app, ["paper", "compare"])
+    assert missing.exit_code == 1
+    assert "No paper account" in missing.output
+
+    paper.init_paper(cash=1000.0)
+    bad_period = CliRunner().invoke(app, ["paper", "compare", "--period", "bogus"])
+    assert bad_period.exit_code == 1
+    assert "Invalid period" in bad_period.output
+
+    bad_date = CliRunner().invoke(
+        app, ["paper", "compare", "--since", "nope"]
+    )
+    assert bad_date.exit_code == 1
+    assert "Invalid --since" in bad_date.output
+
+
+def test_paper_config_cli_updates_and_validates():
+    runner = CliRunner()
+    updated = runner.invoke(
+        app,
+        [
+            "paper",
+            "config",
+            "--benchmark",
+            "xeqt.to",
+            "--commission-bps",
+            "15",
+            "--slippage-bps",
+            "5",
+            "--min-days",
+            "60",
+            "--json",
+        ],
+    )
+    assert updated.exit_code == 0, updated.output
+    settings = json.loads(updated.output)
+    assert settings["paper_benchmark"] == "XEQT.TO"
+    assert settings["paper_commission_bps"] == 15.0
+    assert settings["paper_slippage_bps"] == 5.0
+    assert settings["paper_min_days"] == 60
+
+    text = runner.invoke(app, ["paper", "config"])
+    assert text.exit_code == 0
+    assert "Paper Settings" in text.output
+    assert "XEQT.TO" in text.output
+
+    invalid = runner.invoke(app, ["paper", "config", "--currency", "EUR"])
+    assert invalid.exit_code == 1
+    assert "paper_currency must be CAD or USD" in invalid.output

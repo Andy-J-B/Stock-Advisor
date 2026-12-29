@@ -17,6 +17,7 @@ from src import setup, portfolio, advisor, config, data_client, __version__
 from src import risk, indicators, optimizer, features, ml_model, anomaly, ticker_map
 from src import screener, brief, newsletter, market_leaders, track_record, predictions
 from src import supabase_maintenance, market_calendar, planning, event_calendar, alerts, watchlist_zones
+from src import paper
 from src.database import (
     get_watchlist,
     add_to_watchlist,
@@ -5106,6 +5107,553 @@ def advisor_chat(
             "[dim]This is not financial advice. Always do your own research and consult a qualified advisor.[/dim]",
             border_style="dim",
         )
+    )
+
+
+# ---------------------------------------------------------------------------
+# Commands – Paper trading / shadow portfolio (P2.2)
+# ---------------------------------------------------------------------------
+
+paper_app = typer.Typer(
+    help=(
+        "Paper trading / shadow portfolio: forward-test the same plans, sizing "
+        "and alerts without real money. Paper accounts are excluded from real "
+        "net worth, snapshots, sync and reports."
+    )
+)
+app.add_typer(paper_app, name="paper")
+
+
+def _parse_iso_date_option(value: str | None, label: str) -> date | None:
+    if value is None:
+        return None
+    try:
+        return date.fromisoformat(value.strip()[:10])
+    except ValueError:
+        console.print(
+            f"[red]Invalid {label} date {value!r}. Use ISO format (YYYY-MM-DD).[/red]"
+        )
+        raise typer.Exit(code=1) from None
+
+
+@paper_app.command("init")
+def paper_init_cmd(
+    account: Optional[str] = typer.Option(
+        None, "--account", "-a", help="Paper account name (default: PAPER)."
+    ),
+    cash: Optional[float] = typer.Option(
+        None, "--cash", help="Virtual starting cash (default: paper_virtual_cash)."
+    ),
+    currency: Optional[str] = typer.Option(
+        None, "--currency", help="Account currency: CAD or USD."
+    ),
+    benchmark: Optional[str] = typer.Option(
+        None, "--benchmark", "-b", help="Benchmark ticker for comparisons."
+    ),
+    reset: bool = typer.Option(
+        False,
+        "--reset",
+        help="Archive the existing paper account and start a fresh one.",
+    ),
+    as_json: bool = typer.Option(False, "--json", help="Emit machine-readable JSON."),
+):
+    """Create the paper account with virtual cash (idempotent unless --reset)."""
+    try:
+        result = paper.init_paper(
+            account=account,
+            cash=cash,
+            currency=currency,
+            benchmark=benchmark,
+            reset=reset,
+        )
+    except ValueError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=1) from None
+
+    if as_json:
+        typer.echo(json.dumps(result, indent=2, default=str))
+        return
+
+    if result["created"]:
+        title = "Paper account created"
+        if result.get("archived"):
+            title = f"Paper account reset (archived {result['archived']})"
+        console.print(
+            Panel(
+                f"Account: [bold cyan]{result['account']}[/bold cyan]\n"
+                f"Virtual cash: {_fmt_money(result['virtual_cash'])} "
+                f"{result['currency']}\n"
+                f"Benchmark: [bold]{result['benchmark']}[/bold]\n"
+                "Paper accounts are excluded from real net worth, snapshots, "
+                "sync and performance reports.",
+                title=title,
+                border_style="green",
+            )
+        )
+        console.print(
+            "[dim]Next: 'paper run' to generate and execute the same trade "
+            "plans in the shadow account, then 'paper status' / "
+            "'paper compare'.[/dim]"
+        )
+    else:
+        console.print(
+            f"[yellow]Paper account {result['account']} already exists "
+            "(use --reset to archive and start fresh).[/yellow]"
+        )
+
+
+@paper_app.command("status")
+def paper_status_cmd(
+    account: Optional[str] = typer.Option(
+        None, "--account", "-a", help="Paper account name (default: first paper account)."
+    ),
+    as_json: bool = typer.Option(False, "--json", help="Emit machine-readable JSON."),
+):
+    """Show paper portfolio value, returns, positions and promotion eligibility."""
+    status = paper.paper_status(account=account)
+    if as_json:
+        typer.echo(json.dumps(status, indent=2, default=str))
+        return
+    if not status.get("exists"):
+        console.print(
+            f"[yellow]No paper account '{status['account']}'. "
+            "Run 'paper init' first.[/yellow]"
+        )
+        return
+
+    summary = Table(
+        title=f"Paper Portfolio — {status['account']}",
+        border_style="bright_blue",
+    )
+    summary.add_column("Metric", style="bold cyan")
+    summary.add_column("Value", justify="right")
+    summary.add_row("Currency", str(status.get("currency") or "CAD"))
+    summary.add_row("Started", str(status.get("start_date") or "—"))
+    summary.add_row(
+        "Track record",
+        f"{status['days']}d / {status['min_days']}d required",
+    )
+    summary.add_row(
+        "Promotion gate",
+        "[green]eligible[/green]"
+        if status.get("eligible")
+        else "[yellow]not yet[/yellow]",
+    )
+    summary.add_row("Net worth (CAD)", _fmt_money(status.get("net_worth_cad")))
+    summary.add_row("Cash (CAD)", _fmt_money(status.get("cash_cad")))
+    summary.add_row("Invested (CAD)", _fmt_money(status.get("invested_cad")))
+    summary.add_row(
+        "Unrealized P&L",
+        f"{_fmt_money(status.get('unrealized_pnl_cad'))} "
+        f"({_fmt_signed_pct(status.get('unrealized_pnl_pct'))})",
+    )
+    summary.add_row(
+        "Total return",
+        f"{_fmt_money(status.get('total_return_cad'))} "
+        f"({_fmt_signed_pct(status.get('total_return_pct'))})",
+    )
+    summary.add_row("Day change (CAD)", _fmt_money(status.get("day_chg_cad")))
+    summary.add_row(
+        "Net contributions (CAD)", _fmt_money(status.get("net_contributions_cad"))
+    )
+    summary.add_row("Benchmark", str(status.get("benchmark") or "—"))
+    summary.add_row(
+        "Costs",
+        f"{status.get('commission_bps', 0):g} bps commission + "
+        f"{status.get('slippage_bps', 0):g} bps slippage",
+    )
+    pnl = status.get("pnl") or {}
+    if pnl and "error" not in pnl:
+        summary.add_row(
+            "Ledger P&L reconciles",
+            "[green]yes[/green]" if pnl.get("reconciles") else "[yellow]check[/yellow]",
+        )
+    console.print(summary)
+
+    rows = status.get("positions") or []
+    if rows:
+        table = Table(title="Paper Holdings", border_style="bright_blue")
+        table.add_column("Ticker", style="bold cyan")
+        table.add_column("Shares", justify="right")
+        table.add_column("Avg price", justify="right")
+        table.add_column("Price", justify="right")
+        table.add_column("Value (CAD)", justify="right")
+        table.add_column("Return (CAD)", justify="right")
+        table.add_column("Return %", justify="right")
+        for row in rows:
+            table.add_row(
+                str(row.get("ticker")),
+                f"{float(row.get('shares') or 0):g}",
+                f"{float(row.get('avg_price') or 0):,.2f}",
+                f"{float(row.get('price_account') or row.get('price') or 0):,.2f}",
+                _fmt_money(row.get("value_cad")),
+                _fmt_money(row.get("return_cad")),
+                _fmt_signed_pct(row.get("return_pct")),
+            )
+        console.print(table)
+    else:
+        console.print("[dim]No paper holdings yet.[/dim]")
+
+    if not status.get("snapshots_ready"):
+        console.print(
+            "[dim]Daily paper snapshots are logged by 'paper run'; TWR in "
+            "'paper compare' needs at least two days.[/dim]"
+        )
+    if status.get("eligible"):
+        console.print(
+            "[green]Paper account meets the forward-test gate "
+            "(positive return over the minimum period).[/green]"
+        )
+    else:
+        console.print(
+            "[dim]Promotion gate requires a positive total return after "
+            f"{status['min_days']} days of paper history.[/dim]"
+        )
+
+
+@paper_app.command("run")
+def paper_run_cmd(
+    account: Optional[str] = typer.Option(
+        None, "--account", "-a", help="Paper account name (default: first paper account)."
+    ),
+    tickers: Optional[str] = typer.Option(
+        None,
+        "--tickers",
+        "-t",
+        help="Comma-separated tickers (default: paper holdings + watchlist).",
+    ),
+    watchlist: bool = typer.Option(
+        True,
+        "--watchlist/--no-watchlist",
+        help="Include watchlist tickers in the default plan universe.",
+    ),
+    dry_run: bool = typer.Option(
+        False, "--dry-run", help="Show executions without writing trades."
+    ),
+    ignore_earnings: bool = typer.Option(
+        False,
+        "--ignore-earnings",
+        help="Override the earnings blackout for shadow buys.",
+    ),
+    trade_date: Optional[str] = typer.Option(
+        None,
+        "--date",
+        help="Trade date in ISO format (default: today).",
+    ),
+    as_json: bool = typer.Option(False, "--json", help="Emit machine-readable JSON."),
+):
+    """Build today's plans for the paper account and execute them idempotently."""
+    day = _parse_iso_date_option(trade_date, "--date")
+    ticker_list = (
+        [part.strip() for part in tickers.split(",") if part.strip()]
+        if tickers
+        else None
+    )
+    try:
+        with console.status("[bold cyan]Running paper shadow cycle...[/bold cyan]"):
+            result = paper.run_paper(
+                account=account,
+                tickers=ticker_list,
+                include_watchlist=watchlist,
+                dry_run=dry_run,
+                trade_date=day,
+                ignore_earnings=ignore_earnings,
+            )
+    except ValueError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=1) from None
+
+    if as_json:
+        typer.echo(json.dumps(result, indent=2, default=str))
+        return
+
+    mode = " (dry run)" if result.get("dry_run") else ""
+    context = result.get("context") or {}
+    console.print(
+        f"[bold]Paper run{mode} — {result['account']} · {result['trade_date']}[/bold] "
+        f"(net worth {_fmt_money(context.get('net_worth_cad'))}, "
+        f"cash {_fmt_money(context.get('cash_cad'))})"
+    )
+
+    plans = result.get("plans") or []
+    if plans:
+        plan_table = Table(
+            title=f"Shadow Plans ({len(plans)})", border_style="bright_blue"
+        )
+        plan_table.add_column("Ticker", style="bold cyan")
+        plan_table.add_column("Action")
+        plan_table.add_column("Price", justify="right")
+        plan_table.add_column("Shares", justify="right")
+        plan_table.add_column("Accepted")
+        for plan in plans:
+            action = str(plan.get("action") or "")
+            style = _plan_action_style(action)
+            price = plan.get("price")
+            currency = plan.get("currency") or ""
+            plan_table.add_row(
+                str(plan.get("ticker") or ""),
+                f"[{style}]{action}[/{style}]",
+                f"{float(price):,.2f} {currency}" if price is not None else "—",
+                str(plan.get("suggested_shares", 0)),
+                "yes" if plan.get("accepted") else "no",
+            )
+            for warning in plan.get("warnings") or []:
+                console.print(
+                    f"[yellow]! {plan.get('ticker')}: {warning}[/yellow]"
+                )
+        console.print(plan_table)
+    else:
+        console.print("[dim]No plans generated for the paper universe.[/dim]")
+
+    executions = result.get("executions") or []
+    if executions:
+        exec_table = Table(title="Shadow Executions", border_style="bright_blue")
+        exec_table.add_column("Ticker", style="bold cyan")
+        exec_table.add_column("Plan")
+        exec_table.add_column("Side")
+        exec_table.add_column("Status")
+        exec_table.add_column("Shares", justify="right")
+        exec_table.add_column("Fill", justify="right")
+        exec_table.add_column("Fee", justify="right")
+        exec_table.add_column("Notional (CAD)", justify="right")
+        exec_table.add_column("Reason")
+        status_colors = {
+            "executed": "green",
+            "would_execute": "cyan",
+            "duplicate": "dim",
+            "skipped": "yellow",
+            "ignored": "dim",
+            "error": "red",
+        }
+        for item in executions:
+            status_text = str(item.get("status") or "")
+            color = status_colors.get(status_text, "white")
+            side = str(item.get("side") or "")
+            side_text = (
+                f"[{'green' if side == 'buy' else 'red'}]{side}[/]"
+                if side
+                else "—"
+            )
+            price = item.get("price")
+            exec_table.add_row(
+                str(item.get("ticker") or ""),
+                str(item.get("action") or ""),
+                side_text,
+                f"[{color}]{status_text}[/{color}]",
+                str(item.get("shares") or 0),
+                f"{float(price):,.2f}" if price is not None else "—",
+                _fmt_money(item.get("fee")),
+                _fmt_money(item.get("notional_account")),
+                str(item.get("reason") or ""),
+            )
+        console.print(exec_table)
+
+    snapshot = result.get("snapshot")
+    if snapshot:
+        console.print(
+            f"[dim]Post-run paper net worth: {_fmt_money(snapshot.get('net_worth'))} CAD · "
+            f"cash {_fmt_money(snapshot.get('cash'))} CAD[/dim]"
+        )
+    elif result.get("dry_run"):
+        console.print("[yellow]Dry run — no trades or snapshots were recorded.[/yellow]")
+
+
+@paper_app.command("compare")
+def paper_compare_cmd(
+    account: Optional[str] = typer.Option(
+        None, "--account", "-a", help="Paper account name (default: first paper account)."
+    ),
+    since: Optional[str] = typer.Option(
+        None, "--since", help="ISO start date (inclusive)."
+    ),
+    period: str = typer.Option(
+        "1y", "--period", "-p", help="Lookback window: 30d, 6m, 1y, ytd or max."
+    ),
+    benchmark: Optional[str] = typer.Option(
+        None,
+        "--benchmark",
+        "-b",
+        help="Benchmark ticker (default: configured paper_benchmark).",
+    ),
+    until: Optional[str] = typer.Option(
+        None, "--until", help="ISO end date (inclusive)."
+    ),
+    as_json: bool = typer.Option(False, "--json", help="Emit machine-readable JSON."),
+):
+    """Compare paper performance with the real portfolio and benchmark."""
+    from src import performance_report
+
+    since_date = _parse_iso_date_option(since, "--since")
+    until_date = _parse_iso_date_option(until, "--until")
+    if period:
+        try:
+            performance_report.parse_period(period)
+        except ValueError as exc:
+            console.print(f"[red]{exc}[/red]")
+            raise typer.Exit(code=1) from None
+
+    try:
+        with console.status("[bold cyan]Comparing paper, real and benchmark...[/bold cyan]"):
+            result = paper.compare_paper(
+                account=account,
+                since=since_date,
+                period=period,
+                benchmark=benchmark,
+                until=until_date,
+            )
+    except ValueError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=1) from None
+
+    if as_json:
+        typer.echo(json.dumps(result, indent=2, default=str))
+        return
+
+    comp = result.get("comparison") or {}
+    paper_report = result.get("paper") or {}
+    real_report = result.get("real") or {}
+    paper_pnl = paper_report.get("pnl") or {}
+    real_pnl = real_report.get("pnl") or {}
+    paper_bench = paper_report.get("benchmark") or {}
+    bench_return = comp.get("benchmark_total_return")
+
+    table = Table(
+        title=(
+            f"Paper vs Real vs Benchmark — {result['account']} "
+            f"({result.get('start')} to {result.get('end')})"
+        ),
+        border_style="bright_blue",
+    )
+    table.add_column("Metric", style="bold cyan")
+    table.add_column("Paper", justify="right")
+    table.add_column("Real", justify="right")
+    table.add_column("Benchmark", justify="right")
+
+    def _pct(value) -> str:
+        return _fmt_signed_pct(
+            float(value) * 100.0 if value is not None else None
+        )
+
+    table.add_row(
+        "TWR (cumulative)",
+        _pct(comp.get("paper_twr")),
+        _pct(comp.get("real_twr")),
+        _pct(bench_return),
+    )
+    table.add_row(
+        "XIRR (annualized)",
+        _pct(comp.get("paper_xirr")),
+        _pct(comp.get("real_xirr")),
+        "[dim]—[/dim]",
+    )
+    table.add_row(
+        "Max drawdown",
+        _pct(comp.get("paper_max_drawdown")),
+        _pct(comp.get("real_max_drawdown")),
+        _pct(paper_bench.get("max_drawdown")),
+    )
+    table.add_row(
+        "Net P&L (CAD)",
+        _fmt_money(comp.get("paper_net_pnl_cad")),
+        _fmt_money(comp.get("real_net_pnl_cad")),
+        "[dim]—[/dim]",
+    )
+    table.add_row(
+        "Excess vs benchmark",
+        _pct(comp.get("paper_excess_return")),
+        _pct(comp.get("real_excess_return")),
+        "[dim]—[/dim]",
+    )
+    table.add_row(
+        "P&L reconciles",
+        "yes" if comp.get("paper_pnl_reconciles") else "no",
+        "yes" if comp.get("real_pnl_reconciles") else "no",
+        "[dim]—[/dim]",
+    )
+    console.print(table)
+    console.print(
+        f"Paper minus real (TWR): {_pct(comp.get('paper_vs_real'))}  "
+        f"[dim]benchmark {result.get('benchmark')} · window aligned to paper "
+        f"start · {result.get('days', 0)}d[/dim]"
+    )
+    seen: set[str] = set()
+    for label, report in (("paper", paper_report), ("real", real_report)):
+        for warning in report.get("warnings") or []:
+            key = f"{label}:{warning}"
+            if key in seen:
+                continue
+            seen.add(key)
+            console.print(f"[yellow]! {key}[/yellow]")
+    if paper_pnl.get("error"):
+        console.print(f"[yellow]! paper P&L: {paper_pnl['error']}[/yellow]")
+    if real_pnl.get("error"):
+        console.print(f"[yellow]! real P&L: {real_pnl['error']}[/yellow]")
+    console.print(
+        "[dim]Shadow portfolios use the same plans and cost settings as the "
+        "real planner; paper results are a forward test, not financial advice.[/dim]"
+    )
+
+
+@paper_app.command("config")
+def paper_config_cmd(
+    virtual_cash: Optional[float] = typer.Option(
+        None, "--virtual-cash", help="Virtual starting cash for new paper accounts."
+    ),
+    currency: Optional[str] = typer.Option(
+        None, "--currency", help="Currency for new paper accounts: CAD or USD."
+    ),
+    benchmark: Optional[str] = typer.Option(
+        None, "--benchmark", "-b", help="Benchmark ticker for comparison."
+    ),
+    min_days: Optional[int] = typer.Option(
+        None, "--min-days", help="Minimum forward-test days before promotion."
+    ),
+    commission_bps: Optional[float] = typer.Option(
+        None, "--commission-bps", help="Commission cost in basis points."
+    ),
+    slippage_bps: Optional[float] = typer.Option(
+        None, "--slippage-bps", help="Slippage cost in basis points."
+    ),
+    as_json: bool = typer.Option(False, "--json", help="Emit machine-readable JSON."),
+):
+    """View or update paper-trading settings (benchmark, costs, min days)."""
+    updates = {
+        "paper_virtual_cash": virtual_cash,
+        "paper_currency": currency,
+        "paper_benchmark": benchmark,
+        "paper_min_days": min_days,
+        "paper_commission_bps": commission_bps,
+        "paper_slippage_bps": slippage_bps,
+    }
+    updates = {key: value for key, value in updates.items() if value is not None}
+    try:
+        settings = (
+            paper.update_paper_settings(updates)
+            if updates
+            else paper.load_paper_settings()
+        )
+    except ValueError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=1) from None
+
+    if as_json:
+        typer.echo(json.dumps(settings, indent=2, default=str))
+        return
+    if updates:
+        console.print("[green]Paper settings updated.[/green]")
+    table = Table(title="Paper Settings", border_style="bright_blue")
+    table.add_column("Setting", style="bold cyan")
+    table.add_column("Value", justify="right")
+    table.add_row("Virtual starting cash", _fmt_money(settings["paper_virtual_cash"]))
+    table.add_row("Currency", str(settings["paper_currency"]))
+    table.add_row("Benchmark", str(settings["paper_benchmark"]))
+    table.add_row("Minimum forward-test days", str(settings["paper_min_days"]))
+    table.add_row("Commission (bps)", f"{settings['paper_commission_bps']:g}")
+    table.add_row("Slippage (bps)", f"{settings['paper_slippage_bps']:g}")
+    console.print(table)
+    console.print(
+        "[dim]Starting cash/currency apply to new or reset paper accounts; "
+        "benchmark and costs apply immediately.[/dim]"
     )
 
 

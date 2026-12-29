@@ -908,7 +908,6 @@ def paper_status(
         "slippage_bps": settings["paper_slippage_bps"],
         "snapshot_count": len(curve),
         "snapshots_ready": len(curve) >= 2,
-        "snap": snap,
     }
 
 

@@ -1693,11 +1693,11 @@ def _upsert_portfolio_holdings(client, rest_url, headers, snap: dict) -> None:
     instead of trusting ``load()``'s defaults.
     """
     from src import portfolio
-    from src.database import Account
+    from src.paper import real_accounts
 
     init_db()
 
-    if Account.select().count() == 0:
+    if not real_accounts():
         # Fresh CI runner: never write placeholder zero accounts and never
         # prune the remote holdings. If a snapshot was rebuilt from history,
         # re-seed holdings only (no deletes, no account writes) so the mirror
@@ -1807,11 +1807,11 @@ def _upsert_ledger(client, rest_url, headers, snap: dict) -> None:
     instead of duplicating history.  Skipped entirely when the local DB has no
     accounts (fresh CI runner), so it can never wipe the remote mirror.
     """
-    from src.database import Account
     from src.ledger import Ledger
+    from src.paper import real_accounts
 
     init_db()
-    accounts = list(Account.select())
+    accounts = real_accounts()
     if not accounts:
         log.info("No local accounts — skipping ledger mirror (CI).")
         return
@@ -1855,11 +1855,14 @@ def _upsert_ledger(client, rest_url, headers, snap: dict) -> None:
             "created_at": txn.created_at,
         }
         for txn in ledger.get_transactions()
+        if str(txn.account.kind or "").strip().lower() != "paper"
     ]
     _push(_SUPABASE_TABLE_TXN, txn_payloads)
 
     lot_payloads = []
     for lot in ledger.get_lots(open_only=False):
+        if str(lot.account.kind or "").strip().lower() == "paper":
+            continue
         lot_fx = _account_fx(lot.account)
         lot_payloads.append(
             {
@@ -1907,6 +1910,7 @@ def _upsert_ledger(client, rest_url, headers, snap: dict) -> None:
             "realized_at": d.realized_at,
         }
         for d in ledger.get_realized_pnl()
+        if str(d.account.kind or "").strip().lower() != "paper"
     ]
     _push(_SUPABASE_TABLE_DISPOSALS, disposal_payloads)
 
@@ -1926,6 +1930,7 @@ def _upsert_ledger(client, rest_url, headers, snap: dict) -> None:
             "fx_rate": _num(from_e8(d.fx_rate_e8)),
         }
         for d in ledger.get_dividends()
+        if str(d.account.kind or "").strip().lower() != "paper"
     ]
     _push(_SUPABASE_TABLE_DIVIDENDS, dividend_payloads)
 

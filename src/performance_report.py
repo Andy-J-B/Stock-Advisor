@@ -15,6 +15,7 @@ from statistics import mean
 from typing import Any, Callable, Iterable, Mapping
 
 from src.instruments import infer_currency
+from src.paper import PAPER_KIND
 from src.services import performance as perf
 
 log = logging.getLogger(__name__)
@@ -182,7 +183,10 @@ def load_external_flows(
     query = (
         Transaction.select(Transaction, Account)
         .join(Account)
-        .where(Transaction.type.in_(["deposit", "withdrawal"]))
+        .where(
+            Transaction.type.in_(["deposit", "withdrawal"])
+            & (Account.kind != PAPER_KIND)
+        )
     )
     if start:
         query = query.where(Transaction.trade_date >= start.isoformat())
@@ -268,6 +272,11 @@ def load_pnl_components(
 
     fx_current = float(fx or (snap_data or {}).get("fx_usd_cad") or _safe_fx())
     accounts = {acc.id: acc for acc in Account.select()}
+    real_account_ids = {
+        acc.id
+        for acc in accounts.values()
+        if str(acc.kind or "").strip().lower() != PAPER_KIND
+    }
 
     def multiplier(account_id: int) -> float:
         acc = accounts.get(account_id)
@@ -307,6 +316,8 @@ def load_pnl_components(
         sell_fee_cents,
         sell_qty_micros,
     ) in rows:
+        if int(account_id) not in real_account_ids:
+            continue
         mult = multiplier(int(account_id))
         net_cents = int(realized_cents or 0)
         qty = int(qty_micros or 0)
@@ -340,6 +351,8 @@ def load_pnl_components(
     dividends_cad = 0.0
     withholding_cad = 0.0
     for account_id, net_sum, withhold_sum in db.execute_sql(div_sql, div_params).fetchall():
+        if int(account_id) not in real_account_ids:
+            continue
         mult = multiplier(int(account_id))
         dividends_cad += float(from_cents(int(net_sum or 0))) * mult
         withholding_cad += float(from_cents(int(withhold_sum or 0))) * mult
@@ -351,7 +364,7 @@ def load_pnl_components(
         " original_quantity_micros FROM lot"
         " WHERE remaining_quantity_micros > 0 AND fee_cents_account > 0"
     ).fetchall():
-        if not original_qty:
+        if int(account_id) not in real_account_ids or not original_qty:
             continue
         allocated = round(int(fee_cents) * int(remaining_qty) / int(original_qty))
         open_fees_cad += float(from_cents(allocated)) * multiplier(
@@ -370,9 +383,13 @@ def load_pnl_components(
             "SELECT COALESCE(SUM(ps.unrealized_pnl_cents), 0)"
             " FROM position_snapshot ps"
             " JOIN portfolio_snapshot p ON p.id = ps.snapshot_id"
-            " WHERE p.account_id IS NOT NULL AND p.snapshot_date = ("
-            "   SELECT MAX(snapshot_date) FROM portfolio_snapshot"
-            "   WHERE account_id IS NOT NULL)"
+            " JOIN account a ON a.id = ps.account_id"
+            " WHERE a.kind != ?"
+            "   AND p.account_id IS NOT NULL AND p.snapshot_date = ("
+            "     SELECT MAX(p2.snapshot_date) FROM portfolio_snapshot p2"
+            "     JOIN account a2 ON a2.id = p2.account_id"
+            "     WHERE p2.account_id IS NOT NULL AND a2.kind != ?)",
+            (PAPER_KIND, PAPER_KIND),
         ).fetchone()
         if latest is not None and latest[0]:
             net_unrealized_cad = float(from_cents(int(latest[0])))
@@ -549,7 +566,7 @@ def currency_exposure_from_snap(
 
         init_db()
         ledger = Ledger()
-        for account in Account.select():
+        for account in Account.select().where(Account.kind != PAPER_KIND):
             if (account.currency or "CAD").upper() == "USD":
                 usd_cash_cad += float(ledger.get_cash(account)) * fx_rate
     except Exception:
@@ -593,6 +610,12 @@ def _exposure_from_db() -> dict[str, float]:
         exposure: dict[str, float] = {
             "CAD": float(from_cents(latest.cash_cents))
         }
+        from src.database import Account
+
+        real_ids = [
+            row.id
+            for row in Account.select(Account.id).where(Account.kind != PAPER_KIND)
+        ]
         query = (
             PositionSnapshot.select(PositionSnapshot, Instrument)
             .join(Instrument)
@@ -600,6 +623,7 @@ def _exposure_from_db() -> dict[str, float]:
             .where(
                 (PortfolioSnapshot.snapshot_date == latest.snapshot_date)
                 & (PortfolioSnapshot.account.is_null(False))
+                & (PositionSnapshot.account.in_(real_ids))
             )
         )
         for pos in query:

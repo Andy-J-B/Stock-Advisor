@@ -23,6 +23,7 @@ from src.database import (
 from src.instruments import infer_currency
 from src.ledger import Ledger, Position
 from src.money import from_cents, to_cents, to_e8
+from src.paper import is_paper_account, paper_accounts, real_accounts
 
 _ONE_E8 = 100_000_000
 
@@ -67,12 +68,22 @@ def _baseline(account: Account) -> Decimal:
     return _net_contributions(account)
 
 
-def load() -> dict:
-    """Return the legacy portfolio dict, derived from the ledger."""
+def load(include_paper: bool = False) -> dict:
+    """Return the legacy portfolio dict, derived from the ledger.
+
+    Paper/shadow accounts (``Account.kind == 'paper'``) are excluded by
+    default so every caller that thinks it is looking at the portfolio of
+    record (brief, newsletter, advisor, sync) never includes virtual money.
+    """
     init_db()
     ledger = _ledger()
     result: dict = {"accounts": {}}
-    for acc in Account.select().order_by(Account.name):
+    accounts = (
+        list(Account.select().order_by(Account.name))
+        if include_paper
+        else real_accounts()
+    )
+    for acc in accounts:
         holdings = {}
         for position in ledger.get_positions(acc):
             holdings[position.symbol] = {
@@ -99,13 +110,26 @@ def load() -> dict:
     return result
 
 
-def snapshot() -> dict:
-    """Live portfolio snapshot (all aggregate values in CAD)."""
+def snapshot(account_kind: str = "real", account: str | None = None) -> dict:
+    """Live portfolio snapshot (all aggregate values in CAD).
+
+    ``account_kind`` scopes the snapshot to ``"real"`` (default, excludes
+    paper accounts), ``"paper"`` (shadow accounts only) or ``"all"``.
+    ``account`` optionally restricts to one account name.
+    """
     init_db()
     ledger = _ledger()
     fx = data_client.get_usd_to_cad()
 
-    accounts = list(Account.select().order_by(Account.name))
+    if account_kind == "all":
+        accounts = list(Account.select().order_by(Account.name))
+    elif account_kind == "paper":
+        accounts = paper_accounts()
+    else:
+        accounts = real_accounts()
+    if account:
+        wanted = account.strip().upper()
+        accounts = [acc for acc in accounts if acc.name == wanted]
     tickers: list[str] = []
     positions_by_account: dict[str, list[Position]] = {}
     for acc in accounts:
@@ -211,12 +235,24 @@ def ensure_account_exists(portfolio_data: dict, account_name: str) -> tuple[dict
     return portfolio_data, account_name
 
 
+def _account_for_sync(account: str) -> Account | None:
+    return Account.get_or_none(Account.name == (account or "").strip().upper())
+
+
+def _sync_if_real(account: str):
+    acc = _account_for_sync(account)
+    if acc is not None and is_paper_account(acc):
+        return
+    _auto_sync_portfolio()
+
+
 def set_initial_cash(account: str, amount: float):
     init_db()
     acc = _ledger().ensure_account(account, _default_account_currency(account))
     acc.initial_cash_cents = to_cents(amount)
     acc.save()
-    _auto_sync_portfolio()
+    if not is_paper_account(acc):
+        _auto_sync_portfolio()
 
 
 def deposit_cash(
@@ -231,7 +267,8 @@ def deposit_cash(
     _, final_amount, display_rate = _ledger().record_deposit(
         acc, amount, currency, trade_date=trade_date or date.today()
     )
-    _auto_sync_portfolio()
+    if not is_paper_account(acc):
+        _auto_sync_portfolio()
     return float(final_amount), float(display_rate)
 
 
@@ -259,7 +296,7 @@ def sell_position_details(
         method=method,
         note=note,
     )
-    _auto_sync_portfolio()
+    _sync_if_real(account)
     return result
 
 
@@ -292,7 +329,8 @@ def update_cash(account: str, amount: float, trade_date=None):
     init_db()
     acc = _ledger().ensure_account(account, _default_account_currency(account))
     _ledger().adjust_cash(acc, amount, trade_date=trade_date or date.today())
-    _auto_sync_portfolio()
+    if not is_paper_account(acc):
+        _auto_sync_portfolio()
 
 
 def get_cash(account: str) -> float:
@@ -340,7 +378,8 @@ def add_position(
         fx_rate=fx_rate,
         note=note,
     )
-    _auto_sync_portfolio()
+    if not is_paper_account(acc):
+        _auto_sync_portfolio()
 
 
 def remove_position(
@@ -363,10 +402,10 @@ def remove_position(
         result = _ledger().record_sell(
             account, ticker, shares, price, trade_date=trade_date, note="Position removal"
         )
-        _auto_sync_portfolio()
+        _sync_if_real(account)
         return result
     result = _ledger().record_write_off(account, ticker, shares, trade_date=trade_date)
-    _auto_sync_portfolio()
+    _sync_if_real(account)
     return result
 
 
@@ -387,12 +426,87 @@ def get_account_holdings(account: str) -> dict:
     }
 
 
+def _write_account_snapshot(acc: Account, snap: dict, today: str) -> None:
+    """Upsert the per-account + per-position daily snapshot rows for *acc*."""
+    ledger = _ledger()
+    fx = snap["fx_usd_cad"]
+    fx_e8 = to_e8(fx)
+    rows_by_account: dict[str, list[dict]] = {}
+    for row in snap.get("rows") or []:
+        rows_by_account.setdefault(row["account"], []).append(row)
+    account_multiplier = fx if acc.currency.upper() == "USD" else 1.0
+    cash_cad = float(ledger.get_cash(acc)) * account_multiplier
+    acc_rows = rows_by_account.get(acc.name, [])
+    invested = sum(r["value_cad"] for r in acc_rows)
+    cost = sum(r["value_cad"] - r["return_cad"] for r in acc_rows)
+    day = sum(r["day_chg_cad"] for r in acc_rows)
+    snapshot_row, _ = PortfolioSnapshot.get_or_create(
+        snapshot_date=today,
+        account=acc,
+        defaults={
+            "net_worth_cents": to_cents(invested + cash_cad),
+            "invested_cents": to_cents(invested),
+            "cash_cents": to_cents(cash_cad),
+            "cost_basis_cents": to_cents(cost),
+            "day_change_cents": to_cents(day),
+            "fx_rate_e8": fx_e8,
+        },
+    )
+    snapshot_row.net_worth_cents = to_cents(invested + cash_cad)
+    snapshot_row.invested_cents = to_cents(invested)
+    snapshot_row.cash_cents = to_cents(cash_cad)
+    snapshot_row.cost_basis_cents = to_cents(cost)
+    snapshot_row.day_change_cents = to_cents(day)
+    snapshot_row.fx_rate_e8 = fx_e8
+    snapshot_row.save()
+
+    total_value = invested or 1.0
+    for position in ledger.get_positions(acc):
+        row = next((r for r in acc_rows if r["ticker"] == position.symbol), None)
+        value_cad = row["value_cad"] if row else float(position.cost_basis) * account_multiplier
+        cost_cad = value_cad - (row["return_cad"] if row else 0.0)
+        pos_snap, _ = PositionSnapshot.get_or_create(
+            snapshot=snapshot_row,
+            account=acc,
+            instrument=position.instrument_id,
+            defaults={},
+        )
+        pos_snap.shares_micros = position.shares_micros
+        pos_snap.price_cents = to_cents(row["price_account"]) if row else None
+        pos_snap.value_cents = to_cents(value_cad)
+        pos_snap.cost_basis_cents = to_cents(cost_cad)
+        pos_snap.unrealized_pnl_cents = to_cents(value_cad - cost_cad)
+        pos_snap.weight_e6 = int(round(value_cad / total_value * 1_000_000))
+        pos_snap.save()
+
+
+def log_paper_snapshots(snap: dict | None = None) -> dict | None:
+    """Log per-account daily snapshots for paper accounts only.
+
+    Paper snapshots never touch the aggregate (``account IS NULL``) series, so
+    real net-worth history and performance reports stay clean.
+    """
+    init_db()
+    accounts = paper_accounts()
+    if not accounts:
+        return None
+    paper_snap = snap if snap is not None else snapshot(account_kind="paper")
+    today = date.today().isoformat()
+    for acc in accounts:
+        _write_account_snapshot(acc, paper_snap, today)
+    return paper_snap
+
+
 def log_net_worth(snap: dict | None = None):
-    """Write an aggregate + per-account + per-position daily snapshot."""
+    """Write an aggregate + per-account + per-position daily snapshot.
+
+    The aggregate and real account rows use *snap* (real portfolio only);
+    paper accounts get their own per-account snapshot rows without touching
+    the aggregate net-worth series.
+    """
     init_db()
     snap = snap if snap is not None else snapshot()
     today = date.today().isoformat()
-    ledger = _ledger()
     fx = snap["fx_usd_cad"]
     fx_e8 = to_e8(fx)
 
@@ -416,55 +530,12 @@ def log_net_worth(snap: dict | None = None):
     aggregate.fx_rate_e8 = fx_e8
     aggregate.save()
 
-    rows_by_account: dict[str, list[dict]] = {}
-    for row in snap["rows"]:
-        rows_by_account.setdefault(row["account"], []).append(row)
-
-    for acc in Account.select():
-        account_multiplier = fx if acc.currency.upper() == "USD" else 1.0
-        cash_cad = float(ledger.get_cash(acc)) * account_multiplier
-        acc_rows = rows_by_account.get(acc.name, [])
-        invested = sum(r["value_cad"] for r in acc_rows)
-        cost = sum(r["value_cad"] - r["return_cad"] for r in acc_rows)
-        day = sum(r["day_chg_cad"] for r in acc_rows)
-        snapshot_row, _ = PortfolioSnapshot.get_or_create(
-            snapshot_date=today,
-            account=acc,
-            defaults={
-                "net_worth_cents": to_cents(invested + cash_cad),
-                "invested_cents": to_cents(invested),
-                "cash_cents": to_cents(cash_cad),
-                "cost_basis_cents": to_cents(cost),
-                "day_change_cents": to_cents(day),
-                "fx_rate_e8": fx_e8,
-            },
-        )
-        snapshot_row.net_worth_cents = to_cents(invested + cash_cad)
-        snapshot_row.invested_cents = to_cents(invested)
-        snapshot_row.cash_cents = to_cents(cash_cad)
-        snapshot_row.cost_basis_cents = to_cents(cost)
-        snapshot_row.day_change_cents = to_cents(day)
-        snapshot_row.fx_rate_e8 = fx_e8
-        snapshot_row.save()
-
-        total_value = invested or 1.0
-        for position in ledger.get_positions(acc):
-            row = next((r for r in acc_rows if r["ticker"] == position.symbol), None)
-            value_cad = row["value_cad"] if row else float(position.cost_basis) * account_multiplier
-            cost_cad = value_cad - (row["return_cad"] if row else 0.0)
-            pos_snap, _ = PositionSnapshot.get_or_create(
-                snapshot=snapshot_row,
-                account=acc,
-                instrument=position.instrument_id,
-                defaults={},
-            )
-            pos_snap.shares_micros = position.shares_micros
-            pos_snap.price_cents = to_cents(row["price_account"]) if row else None
-            pos_snap.value_cents = to_cents(value_cad)
-            pos_snap.cost_basis_cents = to_cents(cost_cad)
-            pos_snap.unrealized_pnl_cents = to_cents(value_cad - cost_cad)
-            pos_snap.weight_e6 = int(round(value_cad / total_value * 1_000_000))
-            pos_snap.save()
+    for acc in real_accounts():
+        _write_account_snapshot(acc, snap, today)
+    try:
+        log_paper_snapshots()
+    except Exception:
+        pass
 
 
 def log_daily_snapshot() -> dict | None:
@@ -473,16 +544,25 @@ def log_daily_snapshot() -> dict | None:
     Called automatically from the nightly brief (and newsletter) so the
     ``portfolio_snapshot`` history used by TWR/XIRR grows every trading day.
     Returns ``None`` without writing when the local database is empty (e.g. a
-    fresh CI runner), avoiding meaningless $0 snapshots.
+    fresh CI runner), avoiding meaningless $0 snapshots.  Paper accounts are
+    logged separately via per-account rows only.  Returns the real snapshot
+    when one was written (or ``None``).
     """
     init_db()
-    if not Account.select().count():
+    if not real_accounts() and not paper_accounts():
         return None
-    snap = snapshot()
-    if not snap["rows"] and float(snap.get("net_worth") or 0.0) <= 0:
-        return None
-    log_net_worth(snap)
-    return snap
+    snap = None
+    if real_accounts():
+        snap = snapshot()
+    if snap is not None and (snap["rows"] or float(snap.get("net_worth") or 0.0) > 0):
+        log_net_worth(snap)
+        return snap
+    if paper_accounts():
+        try:
+            log_paper_snapshots()
+        except Exception:
+            pass
+    return None
 
 
 def get_history() -> dict:

@@ -841,3 +841,137 @@ def test_compare_paper_aligns_real_paper_and_benchmark():
     # Paper flows only include the virtual cash deposit.
     assert [f["account"] for f in result["paper"]["cash_flows"]] == ["PAPER"]
     assert [f["account"] for f in result["real"]["cash_flows"]] == ["CAD"]
+
+
+# ---------------------------------------------------------------------------
+# Paper alerts (same rules, paper portfolio/equity/plan inputs, no writes)
+# ---------------------------------------------------------------------------
+
+
+def test_paper_alerts_uses_paper_snapshot_equity_and_plan_without_persisting(
+    monkeypatch,
+):
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+
+    from src import alerts, planning
+    from src.database import AlertEvent, AlertRule
+
+    ledger = Ledger()
+    acc = _seed_paper_account(ledger, cash=1_000.0)
+    # 10 shares bought at 50, marked at 100 => value 1,000 vs net worth 1,500.
+    # Add two paper snapshots with a 30% drawdown to exercise equity_fn.
+    PortfolioSnapshot.create(
+        snapshot_date="2026-01-02",
+        account=acc,
+        net_worth_cents=100_000,
+        invested_cents=0,
+        cash_cents=100_000,
+        fx_rate_e8=135_000_000,
+    )
+    PortfolioSnapshot.create(
+        snapshot_date="2026-01-03",
+        account=acc,
+        net_worth_cents=70_000,
+        invested_cents=0,
+        cash_cents=70_000,
+        fx_rate_e8=135_000_000,
+    )
+    # A real aggregate curve that would not breach either threshold.
+    PortfolioSnapshot.create(
+        snapshot_date="2026-01-02",
+        account=None,
+        net_worth_cents=1_000_000,
+        invested_cents=0,
+        cash_cents=1_000_000,
+        fx_rate_e8=135_000_000,
+    )
+    PortfolioSnapshot.create(
+        snapshot_date="2026-01-03",
+        account=None,
+        net_worth_cents=990_000,
+        invested_cents=0,
+        cash_cents=990_000,
+        fx_rate_e8=135_000_000,
+    )
+    concentration = alerts.create_rule(
+        kind="concentration_breach",
+        threshold=10.0,
+        cooldown_minutes=60,
+        mirror=False,
+    )
+    drawdown = alerts.create_rule(
+        kind="drawdown_breach",
+        threshold=20.0,
+        cooldown_minutes=60,
+        mirror=False,
+    )
+
+    monkeypatch.setattr(
+        "src.data_client.get_current_prices_batch",
+        lambda tickers: {t: (100.0, 99.0) for t in tickers},
+    )
+    delivered = []
+    monkeypatch.setattr(
+        "src.alerts.deliver_alert",
+        lambda *a, **k: delivered.append((a, k)) or True,
+    )
+
+    report_data = paper.paper_alerts(
+        now=datetime(2026, 6, 15, 15, 0, tzinfo=timezone.utc),
+        market_open_fn=lambda ticker, now: True,
+    )
+    assert report_data["scope"] == "paper"
+    assert report_data["account"] == "PAPER"
+    assert report_data["dry_run"] is True
+    assert report_data["snapshot"]["net_worth_cad"] == pytest.approx(1_500.0)
+    fired_ids = {item["rule_id"] for item in report_data["would_fire"]}
+    assert fired_ids == {concentration.id, drawdown.id}
+    messages = " ".join(item["message"] for item in report_data["would_fire"])
+    assert "AAA.TO" in messages
+    assert "drawdown 30.0%" in messages
+
+    # Dry run only: no events, no cooldown writes and no delivery attempt.
+    assert AlertEvent.select().count() == 0
+    assert AlertRule.get_by_id(concentration.id).last_fired_at is None
+    assert AlertRule.get_by_id(drawdown.id).last_fired_at is None
+    assert delivered == []
+
+    calls = []
+
+    def fake_plan_ticker(ticker, **kwargs):
+        calls.append((ticker, kwargs))
+        return SimpleNamespace(
+            entry_low=95.0,
+            entry_high=105.0,
+            stop=90.0,
+            target_1=120.0,
+            target_2=140.0,
+            rr=2.5,
+            action="Buy",
+        )
+
+    monkeypatch.setattr(planning, "plan_ticker", fake_plan_ticker)
+    zone = alerts.create_rule(
+        kind="entry_zone",
+        ticker="AAA.TO",
+        cooldown_minutes=60,
+        mirror=False,
+    )
+    zone_report = paper.paper_alerts(
+        now=datetime(2026, 6, 15, 15, 0, tzinfo=timezone.utc),
+        quote_fn=lambda ticker: (100.0, 99.0),
+        market_open_fn=lambda ticker, now: True,
+    )
+    zone_hits = [
+        item for item in zone_report["would_fire"] if item["rule_id"] == zone.id
+    ]
+    assert len(zone_hits) == 1
+    assert "entered buy zone" in zone_hits[0]["message"]
+    assert calls
+    assert calls[0] == ("AAA.TO", {"account": "PAPER", "fetch_lots": False})
+
+
+def test_paper_alerts_requires_paper_account():
+    with pytest.raises(ValueError, match="No paper account"):
+        paper.paper_alerts(account="NOPE")

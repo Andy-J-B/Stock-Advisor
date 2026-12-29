@@ -5594,6 +5594,85 @@ def paper_compare_cmd(
     )
 
 
+@paper_app.command("alerts")
+def paper_alerts_cmd(
+    account: Optional[str] = typer.Option(
+        None, "--account", "-a", help="Paper account name (default: first paper account)."
+    ),
+    now: Optional[str] = typer.Option(
+        None, "--now", help="Override evaluation timestamp (ISO-8601)."
+    ),
+    as_json: bool = typer.Option(False, "--json", help="Emit machine-readable JSON."),
+):
+    """Evaluate active alert rules against the paper account (dry run only)."""
+    try:
+        result = paper.paper_alerts(account=account, now=now)
+    except ValueError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=1) from None
+
+    if as_json:
+        typer.echo(json.dumps(result, indent=2, default=str))
+        return
+
+    if result.get("suppressed"):
+        console.print(
+            f"[yellow]Paper alert check suppressed: {result['suppressed']}.[/yellow]"
+        )
+        return
+
+    snap = result.get("snapshot") or {}
+    console.print(
+        f"[bold]Paper alert check — {result.get('account')} · "
+        f"{result.get('checked_at')}[/bold] "
+        f"(rules={result.get('rules_total', 0)}, "
+        f"evaluated={result.get('evaluated', 0)}, "
+        f"triggered={result.get('triggered', 0)}; "
+        f"paper net worth {_fmt_money(snap.get('net_worth_cad'))} CAD)"
+    )
+    if result.get("cooldowns"):
+        cooled = ", ".join(
+            f"#{item['rule_id']} {item['remaining_minutes']}m"
+            for item in result["cooldowns"]
+        )
+        console.print(f"[dim]Cooldown skip: {cooled}[/dim]")
+    if result.get("skipped"):
+        console.print(
+            f"[dim]Market-closed skips: {len(result['skipped'])}[/dim]"
+        )
+    rows = result.get("would_fire") or []
+    if rows:
+        table = Table(
+            title="Would Fire Against Paper Portfolio (dry run)",
+            border_style="bright_blue",
+        )
+        table.add_column("Rule", justify="right")
+        table.add_column("Ticker", style="bold cyan")
+        table.add_column("Type")
+        table.add_column("Severity")
+        table.add_column("Price", justify="right")
+        table.add_column("Message")
+        for item in rows:
+            price = item.get("price")
+            table.add_row(
+                str(item.get("rule_id", "")),
+                str(item.get("ticker") or "portfolio"),
+                str(item.get("kind") or ""),
+                str(item.get("severity") or ""),
+                f"{float(price):,.2f}" if price is not None else "-",
+                str(item.get("message") or ""),
+            )
+        console.print(table)
+    elif not result.get("triggered"):
+        console.print("[dim]No active alert conditions triggered for paper.[/dim]")
+    for warning in result.get("warnings") or []:
+        console.print(f"[yellow]! {warning}[/yellow]")
+    console.print(
+        "[yellow]Dry run — paper alerts are evaluated only; no alerts were "
+        "sent, recorded, or counted against real rule cooldowns.[/yellow]"
+    )
+
+
 @paper_app.command("config")
 def paper_config_cmd(
     virtual_cash: Optional[float] = typer.Option(

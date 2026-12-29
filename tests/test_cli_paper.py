@@ -9,8 +9,8 @@ import pytest
 from typer.testing import CliRunner
 
 from main import app, console
-from src import paper, planning
-from src.database import ALL_MODELS, Setting, db, init_db
+from src import alerts, paper, planning
+from src.database import ALL_MODELS, AlertEvent, AlertRule, Setting, db, init_db
 
 
 @pytest.fixture(autouse=True)
@@ -334,3 +334,50 @@ def test_paper_config_cli_updates_and_validates():
     invalid = runner.invoke(app, ["paper", "config", "--currency", "EUR"])
     assert invalid.exit_code == 1
     assert "paper_currency must be CAD or USD" in invalid.output
+
+
+def test_paper_alerts_cli_runs_dry_run_against_paper_account(monkeypatch):
+    paper.init_paper(cash=1_000.0)
+    paper.execute_plans(
+        [_DummyPlan("AAA.TO", "Buy", 50.0, 10)],
+        trade_date=date(2026, 2, 2),
+        settings={"paper_commission_bps": 0.0, "paper_slippage_bps": 0.0},
+    )
+    # 10 shares marked at 100 vs 1,500 net worth => concentration breach.
+    rule = alerts.create_rule(
+        kind="concentration_breach",
+        threshold=10.0,
+        cooldown_minutes=60,
+        mirror=False,
+    )
+    monkeypatch.setattr(
+        alerts, "is_market_open_for_ticker", lambda ticker, now: (True, "open")
+    )
+    runner = CliRunner()
+
+    result = runner.invoke(app, ["paper", "alerts", "--json"])
+    assert result.exit_code == 0, result.output
+    data = json.loads(result.output)
+    assert data["scope"] == "paper"
+    assert data["account"] == "PAPER"
+    assert data["dry_run"] is True
+    hits = [item for item in data["would_fire"] if item["rule_id"] == rule.id]
+    assert len(hits) == 1
+    assert "AAA.TO" in hits[0]["message"]
+    assert data["snapshot"]["net_worth_cad"] == pytest.approx(1_500.0)
+    # Nothing is persisted or counted against real cooldowns.
+    assert AlertEvent.select().count() == 0
+    assert AlertRule.get_by_id(rule.id).last_fired_at is None
+
+    text = runner.invoke(app, ["paper", "alerts"])
+    assert text.exit_code == 0, text.output
+    assert "Paper alert check — PAPER" in text.output
+    assert "Would Fire Against Paper Portfolio (dry run)" in text.output
+    assert "AAA.TO" in text.output
+    assert "Dry run" in text.output
+
+    missing = runner.invoke(
+        app, ["paper", "alerts", "--account", "NOPE"]
+    )
+    assert missing.exit_code == 1
+    assert "No paper account" in missing.output

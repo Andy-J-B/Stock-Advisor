@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import logging
 from datetime import date, datetime
-from typing import Any, Iterable, Mapping
+from typing import Any, Callable, Iterable, Mapping
 
 from src.database import Account, Setting, init_db
 
@@ -995,3 +995,95 @@ def compare_paper(
         "real": real_report,
         "comparison": comparison,
     }
+
+
+# ---------------------------------------------------------------------------
+# Paper alert evaluation
+# ---------------------------------------------------------------------------
+
+
+def _paper_plan_levels(account_name: str) -> Callable[[str], dict[str, Any]]:
+    """Plan-level resolver whose sizing context is the paper account."""
+
+    def resolve(ticker: str) -> dict[str, Any]:
+        from src import planning
+
+        plan = planning.plan_ticker(
+            ticker, account=account_name, fetch_lots=False
+        )
+        return {
+            "entry_low": float(plan.entry_low),
+            "entry_high": float(plan.entry_high),
+            "stop": float(plan.stop),
+            "target_1": float(plan.target_1),
+            "target_2": float(plan.target_2),
+            "rr": float(plan.rr),
+            "action": plan.action,
+        }
+
+    return resolve
+
+
+def paper_alerts(
+    account: str | None = None,
+    *,
+    now: Any = None,
+    quote_fn: Any = None,
+    history_fn: Any = None,
+    events_fn: Any = None,
+    conviction_fn: Any = None,
+    portfolio_fn: Any = None,
+    equity_fn: Any = None,
+    plan_fn: Any = None,
+    limits_fn: Any = None,
+    market_open_fn: Any = None,
+) -> dict[str, Any]:
+    """Evaluate active alert rules against the paper account (dry run only).
+
+    Uses the same rule definitions, quote/history/conviction providers,
+    market-hours guard and concentration/drawdown thresholds as
+    ``alerts check``, but injects the paper snapshot, paper equity curve and
+    paper-scoped plan levels.  It never persists alert events, updates real
+    rule cooldowns, or sends notifications.
+    """
+    acc = _paper_account_or_raise(account)
+    from src import alerts
+    from src import performance_report as report
+    from src import portfolio
+
+    snap = (
+        dict(portfolio_fn())
+        if portfolio_fn is not None
+        else portfolio.snapshot(account_kind="paper", account=acc.name)
+    )
+    if equity_fn is not None:
+        equity_values = list(equity_fn() or [])
+    else:
+        curve = report.load_snapshot_curve(
+            account_kind="paper", account=acc.name
+        )
+        equity_values = [float(row.get("net_worth") or 0.0) for row in curve]
+    result = alerts.check_alerts(
+        now=now,
+        dry_run=True,
+        pull=False,
+        persist=False,
+        quote_fn=quote_fn,
+        history_fn=history_fn,
+        events_fn=events_fn,
+        conviction_fn=conviction_fn,
+        portfolio_fn=lambda: snap,
+        equity_fn=lambda: equity_values,
+        plan_fn=plan_fn or _paper_plan_levels(acc.name),
+        limits_fn=limits_fn,
+        market_open_fn=market_open_fn,
+    )
+    result["account"] = acc.name
+    result["scope"] = "paper"
+    result["snapshot"] = {
+        "net_worth_cad": float(snap.get("net_worth") or 0.0),
+        "cash_cad": float(snap.get("cash") or 0.0),
+        "invested_cad": float(snap.get("invested") or 0.0),
+        "positions": len(snap.get("rows") or []),
+    }
+    return result

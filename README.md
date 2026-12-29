@@ -106,7 +106,7 @@ python main.py paper status [--account PAPER] [--json]
 python main.py paper run [--tickers NVDA,MSFT.TO] [--no-watchlist] [--dry-run] [--ignore-earnings] [--date 2026-01-02]
 python main.py paper compare [--since 2026-01-01] [--period 1y] [--benchmark VFV.TO] [--json]
 python main.py paper alerts [--account PAPER] [--now 2026-06-15T15:00:00Z] [--json]
-python main.py paper config [--virtual-cash 100000] [--benchmark VFV.TO] [--min-days 90] [--commission-bps 10] [--slippage-bps 5]
+python main.py paper config [--virtual-cash 100000] [--benchmark VFV.TO] [--min-days 90] [--commission-bps 10] [--slippage-bps 5] [--fx-spread-bps 10]
 ```
 
 - **`paper init`** creates the `PAPER` account with virtual cash (default CAD
@@ -118,9 +118,11 @@ python main.py paper config [--virtual-cash 100000] [--benchmark VFV.TO] [--min-
 - **`paper run`** builds plans with a paper-scoped `PlanContext` (paper net
   worth, cash and holdings), using explicit `--tickers` or paper holdings +
   watchlist. BUY/ADD plans require an accepted plan and positive shares; sells
-  are capped at the holding size. Fills apply adverse slippage and a commission
-  in the account currency, enforce available paper cash, convert USD/CAD with
-  the account FX helper, and use a deterministic
+  are capped at the holding size. Fills apply adverse slippage, an adverse FX
+  spread on cross-currency trades and a commission in the account currency
+  (defaults 10 bps commission, 5 bps slippage, 10 bps FX spread match
+  `BacktestConfig`), enforce available paper cash, convert USD/CAD with the
+  account FX helper, and use a deterministic
   `paper:<date>:<ticker>:<action>` `external_id` so reruns report `duplicate`
   instead of double-trading. It logs only per-account paper snapshots (never the
   real aggregate); `--dry-run` writes nothing.
@@ -134,7 +136,8 @@ python main.py paper config [--virtual-cash 100000] [--benchmark VFV.TO] [--min-
   cooldowns are untouched and no notifications are delivered.
 - **Costs and settings** live in `setting` (`paper_virtual_cash`,
   `paper_currency`, `paper_benchmark`, `paper_min_days`, `paper_commission_bps`,
-  `paper_slippage_bps`), editable through `paper config` or `settings`.
+  `paper_slippage_bps`, `paper_fx_spread_bps`), editable through `paper config`
+  or `settings`.
 
 ### Nightly Brief & History
 

@@ -1,0 +1,286 @@
+name: Paper Daily
+
+on:
+  schedule:
+    # Weekdays after the US/TSX close (22:23 UTC). The guard job skips
+    # exchange holidays before any state is modified.
+    - cron: "23 22 * * 1-5"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Run even if NYSE or TSX is closed (holiday guard bypass)"
+        required: false
+        type: boolean
+        default: false
+      tickers:
+        description: "Optional comma-separated tickers (default: paper holdings + watchlist)"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: paper-daily
+  cancel-in-progress: false
+
+jobs:
+  guard:
+    runs-on: ubuntu-latest
+    outputs:
+      should_run: ${{ steps.check.outputs.should_run }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install market calendar
+        run: pip install exchange-calendars==4.13.4
+
+      - name: Check NYSE/TSX trading day
+        id: check
+        env:
+          FORCE_RUN: ${{ inputs.force || github.event.client_payload.force || 'false' }}
+        run: python -m src.market_calendar --github-output
+
+      - name: Notify on failure
+        if: failure()
+        run: |
+          curl -s -X POST \
+            -H "Content-Type: application/json" \
+            -d '{"content":"Paper daily trading-day guard failed — check Actions log"}' \
+            "$NOTIFY_WEBHOOK_URL" || true
+        env:
+          NOTIFY_WEBHOOK_URL: ${{ secrets.NOTIFY_WEBHOOK_URL }}
+
+  paper:
+    needs: guard
+    if: needs.guard.outputs.should_run == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      # Runners are ephemeral; carry the local ledger, paper snapshots and
+      # compare baselines between scheduled runs with an Actions cache.
+      - name: Restore paper database cache
+        uses: actions/cache/restore@v4
+        with:
+          path: data/portfolio.db
+          key: paper-db-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            paper-db-
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Initialize paper account
+        run: python main.py paper init --json > paper-init.json
+
+      - name: Run daily paper shadow cycle
+        env:
+          PAPER_TICKERS: ${{ inputs.tickers || vars.PAPER_TICKERS }}
+          DATABASE_URL: ${{ secrets.SUPABASE_DB_URL }}
+          DATABASE_REST_URL: ${{ secrets.SUPABASE_REST_URL }}
+          SUPABASE_PUBLISHABLE_KEY: ${{ secrets.SUPABASE_PUBLISHABLE_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          ALPHAVANTAGE_API_KEY: ${{ secrets.ALPHAVANTAGE_API_KEY }}
+          FINNHUB_API_KEY: ${{ secrets.FINNHUB_API_KEY }}
+          NEWSAPI_API_KEY: ${{ secrets.NEWSAPI_API_KEY }}
+          FMP_API_KEY: ${{ secrets.FMP_API_KEY }}
+        run: |
+          set -euo pipefail
+          args=(paper run --json --remote-watchlist)
+          if [ -n "${PAPER_TICKERS}" ]; then
+            args+=(--tickers "${PAPER_TICKERS}")
+          fi
+          python main.py "${args[@]}" | tee paper-run.json
+
+      - name: Capture paper compare diff
+        env:
+          DATABASE_URL: ${{ secrets.SUPABASE_DB_URL }}
+          DATABASE_REST_URL: ${{ secrets.SUPABASE_REST_URL }}
+          SUPABASE_PUBLISHABLE_KEY: ${{ secrets.SUPABASE_PUBLISHABLE_KEY }}
+          ALPHAVANTAGE_API_KEY: ${{ secrets.ALPHAVANTAGE_API_KEY }}
+          FINNHUB_API_KEY: ${{ secrets.FINNHUB_API_KEY }}
+          FMP_API_KEY: ${{ secrets.FMP_API_KEY }}
+        run: python main.py paper compare --json | tee paper-compare.json
+
+      - name: Publish paper compare summary
+        if: always()
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          import pathlib
+
+          path = pathlib.Path("paper-compare.json")
+          summary_path = pathlib.Path(os.environ["GITHUB_STEP_SUMMARY"])
+          lines = ["## Paper shadow portfolio", ""]
+
+          def fmt(value, kind):
+              if value is None:
+                  return "—"
+              if kind == "money":
+                  return f"${value:,.2f}"
+              return f"{value * 100:+.2f}%"
+
+          if not path.exists():
+              lines.append("Compare output was not produced; see the job log and artifacts.")
+          else:
+              try:
+                  data = json.loads(path.read_text())
+              except Exception as exc:
+                  lines.append(f"Could not parse paper-compare.json: {exc}")
+              else:
+                  comp = data.get("comparison") or {}
+                  lines.append(
+                      f"Account **{data.get('account')}** · benchmark "
+                      f"**{data.get('benchmark')}** · window {data.get('start')} → "
+                      f"{data.get('end')} ({data.get('days')} days)"
+                  )
+                  lines += ["", "| Metric | Value |", "|---|---:|"]
+                  current_rows = [
+                      ("Paper TWR", "paper_twr", "pct"),
+                      ("Real TWR", "real_twr", "pct"),
+                      ("Benchmark return", "benchmark_total_return", "pct"),
+                      ("Paper minus real", "paper_vs_real", "pct"),
+                      ("Paper excess vs benchmark", "paper_excess_return", "pct"),
+                      ("Real excess vs benchmark", "real_excess_return", "pct"),
+                      ("Paper max drawdown", "paper_max_drawdown", "pct"),
+                      ("Real max drawdown", "real_max_drawdown", "pct"),
+                      ("Paper net P&L (CAD)", "paper_net_pnl_cad", "money"),
+                      ("Real net P&L (CAD)", "real_net_pnl_cad", "money"),
+                  ]
+                  for label, key, kind in current_rows:
+                      value = comp.get(key)
+                      if value is not None:
+                          lines.append(f"| {label} | {fmt(value, kind)} |")
+
+                  diff = data.get("diff") or {}
+                  lines.append("")
+                  if diff.get("has_previous"):
+                      lines.append(
+                          f"### Changes since {diff.get('previous_captured_on')} "
+                          f"({diff.get('days_between', 0)} days)"
+                      )
+                      lines += [
+                          "",
+                          "| Metric | Previous | Current | Change |",
+                          "|---|---:|---:|---:|",
+                      ]
+                      diff_rows = [
+                          ("Paper TWR", "paper_twr", "pct"),
+                          ("Real TWR", "real_twr", "pct"),
+                          ("Benchmark return", "benchmark_total_return", "pct"),
+                          ("Paper minus real", "paper_vs_real", "pct"),
+                          ("Paper max drawdown", "paper_max_drawdown", "pct"),
+                          ("Real max drawdown", "real_max_drawdown", "pct"),
+                          ("Paper net P&L (CAD)", "paper_net_pnl_cad", "money"),
+                          ("Real net P&L (CAD)", "real_net_pnl_cad", "money"),
+                      ]
+                      for label, key, kind in diff_rows:
+                          item = (diff.get("metrics") or {}).get(key) or {}
+                          previous = item.get("previous")
+                          current = item.get("current")
+                          if previous is None and current is None:
+                              continue
+                          delta = item.get("delta")
+                          if kind == "money":
+                              change = (
+                                  "—"
+                                  if delta is None
+                                  else f"{delta:+,.2f} CAD"
+                              )
+                          else:
+                              change = (
+                                  "—"
+                                  if delta is None
+                                  else f"{delta * 100:+.2f} pp"
+                              )
+                          lines.append(
+                              f"| {label} | {fmt(previous, kind)} | "
+                              f"{fmt(current, kind)} | {change} |"
+                          )
+
+                      holdings_rows = []
+                      holdings = diff.get("holdings") or {}
+                      for side in ("paper", "real"):
+                          change = holdings.get(side) or {}
+                          for item in change.get("added") or []:
+                              holdings_rows.append(
+                                  f"- **{side}** added `{item.get('ticker')}` "
+                                  f"({item.get('shares')} shares)"
+                              )
+                          for item in change.get("removed") or []:
+                              holdings_rows.append(
+                                  f"- **{side}** removed `{item.get('ticker')}` "
+                                  f"({item.get('shares')} shares)"
+                              )
+                          for item in change.get("changed") or []:
+                              holdings_rows.append(
+                                  f"- **{side}** `{item.get('ticker')}` "
+                                  f"{item.get('previous_shares')} → "
+                                  f"{item.get('current_shares')} "
+                                  f"({item.get('delta_shares'):+g})"
+                              )
+                      if holdings_rows:
+                          lines += ["", "### Holdings changes", *holdings_rows]
+                  else:
+                      lines.append(
+                          f"First compare capture for "
+                          f"{diff.get('current_captured_on')} stored as the diff baseline."
+                      )
+
+                  capture = data.get("capture") or {}
+                  if capture.get("captured") is False:
+                      lines += ["", "_Diff only — snapshot not saved._"]
+                  lines += [
+                      "",
+                      f"Snapshot captured: `{capture.get('captured')}` "
+                      f"(saved: `{capture.get('saved')}`) for "
+                      f"{capture.get('captured_on')}.",
+                  ]
+
+          summary_path.parent.mkdir(parents=True, exist_ok=True)
+          with summary_path.open("a", encoding="utf-8") as fh:
+              fh.write("\n".join(lines) + "\n")
+          PY
+
+      - name: Upload paper daily reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: paper-daily-${{ github.run_id }}
+          path: |
+            paper-init.json
+            paper-run.json
+            paper-compare.json
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Save paper database cache
+        if: always() && hashFiles('data/portfolio.db') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: data/portfolio.db
+          key: paper-db-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Notify on failure
+        if: failure()
+        run: |
+          curl -s -X POST \
+            -H "Content-Type: application/json" \
+            -d '{"content":"Paper daily run failed — check Actions log"}' \
+            "$NOTIFY_WEBHOOK_URL" || true
+        env:
+          NOTIFY_WEBHOOK_URL: ${{ secrets.NOTIFY_WEBHOOK_URL }}

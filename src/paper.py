@@ -724,7 +724,9 @@ def execute_plans(
 # ---------------------------------------------------------------------------
 
 
-def _default_run_tickers(ctx: Any, include_watchlist: bool) -> list[str]:
+def _default_run_tickers(
+    ctx: Any, include_watchlist: bool, *, remote_watchlist: bool = False
+) -> list[str]:
     tickers: list[str] = []
     for raw in ctx.holdings:
         symbol = str(raw or "").strip().upper()
@@ -734,12 +736,22 @@ def _default_run_tickers(ctx: Any, include_watchlist: bool) -> list[str]:
         try:
             from src.database import get_watchlist
 
-            for raw in get_watchlist() or []:
+            sources = [get_watchlist()]
+        except Exception as exc:  # noqa: BLE001 - watchlist is optional
+            log.debug("Paper run watchlist unavailable: %s", exc)
+            sources = []
+        if remote_watchlist:
+            try:
+                from src import brief
+
+                sources.append(brief.fetch_brief_watchlist())
+            except Exception as exc:  # noqa: BLE001 - remote mirror is optional
+                log.debug("Paper run remote watchlist unavailable: %s", exc)
+        for source in sources:
+            for raw in source or []:
                 symbol = str(raw or "").strip().upper()
                 if symbol and symbol not in tickers:
                     tickers.append(symbol)
-        except Exception as exc:  # noqa: BLE001 - watchlist is optional
-            log.debug("Paper run watchlist unavailable: %s", exc)
     return tickers
 
 
@@ -752,6 +764,7 @@ def run_paper(
     trade_date: Any = None,
     ignore_earnings: bool = False,
     execute: bool = True,
+    remote_watchlist: bool = False,
 ) -> dict[str, Any]:
     """Build the same trade plans for the paper portfolio and execute them."""
     from src import planning
@@ -763,7 +776,9 @@ def run_paper(
         symbol = str(raw or "").strip().upper()
         if symbol and symbol not in explicit:
             explicit.append(symbol)
-    symbols = explicit or _default_run_tickers(ctx, include_watchlist)
+    symbols = explicit or _default_run_tickers(
+        ctx, include_watchlist, remote_watchlist=remote_watchlist
+    )
     plans = (
         planning.plan_tickers(
             symbols,

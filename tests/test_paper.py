@@ -1055,6 +1055,39 @@ def test_compare_paper_captures_daily_snapshot_and_reports_diff(monkeypatch):
     assert PaperCompareSnapshot.select().count() == 2
 
 
+def test_run_paper_remote_watchlist_is_opt_in(monkeypatch):
+    from src import planning
+
+    paper.init_paper(cash=1_000.0)
+    captured = {}
+
+    monkeypatch.setattr(
+        planning,
+        "build_context",
+        lambda **kwargs: planning.PlanContext(
+            net_worth_cad=1_000.0,
+            cash_cad=1_000.0,
+            holdings={},
+            account=kwargs.get("account"),
+        ),
+    )
+    def fake_plan_tickers(tickers, **kwargs):
+        captured["tickers"] = tickers
+        return []
+
+    monkeypatch.setattr(planning, "plan_tickers", fake_plan_tickers)
+    monkeypatch.setattr("src.database.get_watchlist", lambda: ["LOCAL.TO"])
+    monkeypatch.setattr(
+        "src.brief.fetch_brief_watchlist", lambda: ["REMOTE.TO"]
+    )
+
+    paper.run_paper(dry_run=True)
+    assert captured["tickers"] == ["LOCAL.TO"]
+
+    captured.clear()
+    paper.run_paper(dry_run=True, remote_watchlist=True)
+    assert captured["tickers"] == ["LOCAL.TO", "REMOTE.TO"]
+
 
 # ---------------------------------------------------------------------------
 # Paper alerts (same rules, paper portfolio/equity/plan inputs, no writes)

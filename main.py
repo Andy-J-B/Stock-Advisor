@@ -5410,6 +5410,11 @@ def paper_run_cmd(
         "--watchlist/--no-watchlist",
         help="Include watchlist tickers in the default plan universe.",
     ),
+    remote_watchlist: bool = typer.Option(
+        False,
+        "--remote-watchlist/--no-remote-watchlist",
+        help="Also merge the Supabase-mirrored watchlist (used by CI).",
+    ),
     dry_run: bool = typer.Option(
         False, "--dry-run", help="Show executions without writing trades."
     ),
@@ -5438,6 +5443,7 @@ def paper_run_cmd(
                 account=account,
                 tickers=ticker_list,
                 include_watchlist=watchlist,
+                remote_watchlist=remote_watchlist,
                 dry_run=dry_run,
                 trade_date=day,
                 ignore_earnings=ignore_earnings,

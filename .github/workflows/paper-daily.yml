@@ -86,6 +86,9 @@ jobs:
       - name: Initialize paper account
         run: python main.py paper init --json > paper-init.json
 
+      - name: Initialize trade-plan paper account
+        run: python main.py paper init --account TRADE_PLAN --json > paper-plan-init.json
+
       - name: Run daily paper shadow cycle
         env:
           PAPER_TICKERS: ${{ inputs.tickers || vars.PAPER_TICKERS }}
@@ -105,6 +108,21 @@ jobs:
           fi
           python main.py "${args[@]}" | tee paper-run.json
 
+      - name: Run daily trade-plan paper tracker
+        env:
+          DATABASE_URL: ${{ secrets.SUPABASE_DB_URL }}
+          DATABASE_REST_URL: ${{ secrets.SUPABASE_REST_URL }}
+          SUPABASE_PUBLISHABLE_KEY: ${{ secrets.SUPABASE_PUBLISHABLE_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          ALPHAVANTAGE_API_KEY: ${{ secrets.ALPHAVANTAGE_API_KEY }}
+          FINNHUB_API_KEY: ${{ secrets.FINNHUB_API_KEY }}
+          NEWSAPI_API_KEY: ${{ secrets.NEWSAPI_API_KEY }}
+          FMP_API_KEY: ${{ secrets.FMP_API_KEY }}
+        run: |
+          set -euo pipefail
+          python main.py paper run --account TRADE_PLAN --source trade-plan --json \
+            | tee paper-plan-run.json
+
       - name: Capture paper compare diff
         env:
           DATABASE_URL: ${{ secrets.SUPABASE_DB_URL }}
@@ -115,7 +133,17 @@ jobs:
           FMP_API_KEY: ${{ secrets.FMP_API_KEY }}
         run: python main.py paper compare --json | tee paper-compare.json
 
-      - name: Publish paper compare summary
+      - name: Capture trade-plan paper compare diff
+        env:
+          DATABASE_URL: ${{ secrets.SUPABASE_DB_URL }}
+          DATABASE_REST_URL: ${{ secrets.SUPABASE_REST_URL }}
+          SUPABASE_PUBLISHABLE_KEY: ${{ secrets.SUPABASE_PUBLISHABLE_KEY }}
+          ALPHAVANTAGE_API_KEY: ${{ secrets.ALPHAVANTAGE_API_KEY }}
+          FINNHUB_API_KEY: ${{ secrets.FINNHUB_API_KEY }}
+          FMP_API_KEY: ${{ secrets.FMP_API_KEY }}
+        run: python main.py paper compare --account TRADE_PLAN --json | tee paper-plan-compare.json
+
+      - name: Publish paper tracker summary
         if: always()
         run: |
           python - <<'PY'
@@ -123,9 +151,8 @@ jobs:
           import os
           import pathlib
 
-          path = pathlib.Path("paper-compare.json")
           summary_path = pathlib.Path(os.environ["GITHUB_STEP_SUMMARY"])
-          lines = ["## Paper shadow portfolio", ""]
+          lines = []
 
           def fmt(value, kind):
               if value is None:
@@ -134,122 +161,159 @@ jobs:
                   return f"${value:,.2f}"
               return f"{value * 100:+.2f}%"
 
-          if not path.exists():
-              lines.append("Compare output was not produced; see the job log and artifacts.")
-          else:
+          def append_compare(title, filename):
+              lines.extend([f"## {title}", ""])
+              path = pathlib.Path(filename)
+              if not path.exists():
+                  lines.append("Compare output was not produced; see the job log and artifacts.")
+                  return
               try:
                   data = json.loads(path.read_text())
               except Exception as exc:
-                  lines.append(f"Could not parse paper-compare.json: {exc}")
-              else:
-                  comp = data.get("comparison") or {}
+                  lines.append(f"Could not parse {filename}: {exc}")
+                  return
+              comp = data.get("comparison") or {}
+              lines.append(
+                  f"Account **{data.get('account')}** · benchmark "
+                  f"**{data.get('benchmark')}** · window {data.get('start')} → "
+                  f"{data.get('end')} ({data.get('days')} days)"
+              )
+              lines += ["", "| Metric | Value |", "|---|---:|"]
+              current_rows = [
+                  ("Paper TWR", "paper_twr", "pct"),
+                  ("Real TWR", "real_twr", "pct"),
+                  ("Benchmark return", "benchmark_total_return", "pct"),
+                  ("Paper minus real", "paper_vs_real", "pct"),
+                  ("Paper excess vs benchmark", "paper_excess_return", "pct"),
+                  ("Real excess vs benchmark", "real_excess_return", "pct"),
+                  ("Paper max drawdown", "paper_max_drawdown", "pct"),
+                  ("Real max drawdown", "real_max_drawdown", "pct"),
+                  ("Paper net P&L (CAD)", "paper_net_pnl_cad", "money"),
+                  ("Real net P&L (CAD)", "real_net_pnl_cad", "money"),
+              ]
+              for label, key, kind in current_rows:
+                  value = comp.get(key)
+                  if value is not None:
+                      lines.append(f"| {label} | {fmt(value, kind)} |")
+
+              diff = data.get("diff") or {}
+              lines.append("")
+              if diff.get("has_previous"):
                   lines.append(
-                      f"Account **{data.get('account')}** · benchmark "
-                      f"**{data.get('benchmark')}** · window {data.get('start')} → "
-                      f"{data.get('end')} ({data.get('days')} days)"
+                      f"### Changes since {diff.get('previous_captured_on')} "
+                      f"({diff.get('days_between', 0)} days)"
                   )
-                  lines += ["", "| Metric | Value |", "|---|---:|"]
-                  current_rows = [
+                  lines += [
+                      "",
+                      "| Metric | Previous | Current | Change |",
+                      "|---|---:|---:|---:|",
+                  ]
+                  diff_rows = [
                       ("Paper TWR", "paper_twr", "pct"),
                       ("Real TWR", "real_twr", "pct"),
                       ("Benchmark return", "benchmark_total_return", "pct"),
                       ("Paper minus real", "paper_vs_real", "pct"),
-                      ("Paper excess vs benchmark", "paper_excess_return", "pct"),
-                      ("Real excess vs benchmark", "real_excess_return", "pct"),
                       ("Paper max drawdown", "paper_max_drawdown", "pct"),
                       ("Real max drawdown", "real_max_drawdown", "pct"),
                       ("Paper net P&L (CAD)", "paper_net_pnl_cad", "money"),
                       ("Real net P&L (CAD)", "real_net_pnl_cad", "money"),
                   ]
-                  for label, key, kind in current_rows:
-                      value = comp.get(key)
-                      if value is not None:
-                          lines.append(f"| {label} | {fmt(value, kind)} |")
-
-                  diff = data.get("diff") or {}
-                  lines.append("")
-                  if diff.get("has_previous"):
+                  for label, key, kind in diff_rows:
+                      item = (diff.get("metrics") or {}).get(key) or {}
+                      previous = item.get("previous")
+                      current = item.get("current")
+                      if previous is None and current is None:
+                          continue
+                      delta = item.get("delta")
+                      if kind == "money":
+                          change = "—" if delta is None else f"{delta:+,.2f} CAD"
+                      else:
+                          change = "—" if delta is None else f"{delta * 100:+.2f} pp"
                       lines.append(
-                          f"### Changes since {diff.get('previous_captured_on')} "
-                          f"({diff.get('days_between', 0)} days)"
+                          f"| {label} | {fmt(previous, kind)} | "
+                          f"{fmt(current, kind)} | {change} |"
                       )
-                      lines += [
-                          "",
-                          "| Metric | Previous | Current | Change |",
-                          "|---|---:|---:|---:|",
-                      ]
-                      diff_rows = [
-                          ("Paper TWR", "paper_twr", "pct"),
-                          ("Real TWR", "real_twr", "pct"),
-                          ("Benchmark return", "benchmark_total_return", "pct"),
-                          ("Paper minus real", "paper_vs_real", "pct"),
-                          ("Paper max drawdown", "paper_max_drawdown", "pct"),
-                          ("Real max drawdown", "real_max_drawdown", "pct"),
-                          ("Paper net P&L (CAD)", "paper_net_pnl_cad", "money"),
-                          ("Real net P&L (CAD)", "real_net_pnl_cad", "money"),
-                      ]
-                      for label, key, kind in diff_rows:
-                          item = (diff.get("metrics") or {}).get(key) or {}
-                          previous = item.get("previous")
-                          current = item.get("current")
-                          if previous is None and current is None:
-                              continue
-                          delta = item.get("delta")
-                          if kind == "money":
-                              change = (
-                                  "—"
-                                  if delta is None
-                                  else f"{delta:+,.2f} CAD"
-                              )
-                          else:
-                              change = (
-                                  "—"
-                                  if delta is None
-                                  else f"{delta * 100:+.2f} pp"
-                              )
-                          lines.append(
-                              f"| {label} | {fmt(previous, kind)} | "
-                              f"{fmt(current, kind)} | {change} |"
+
+                  holdings_rows = []
+                  holdings = diff.get("holdings") or {}
+                  for side in ("paper", "real"):
+                      change = holdings.get(side) or {}
+                      for item in change.get("added") or []:
+                          holdings_rows.append(
+                              f"- **{side}** added `{item.get('ticker')}` "
+                              f"({item.get('shares')} shares)"
                           )
+                      for item in change.get("removed") or []:
+                          holdings_rows.append(
+                              f"- **{side}** removed `{item.get('ticker')}` "
+                              f"({item.get('shares')} shares)"
+                          )
+                      for item in change.get("changed") or []:
+                          holdings_rows.append(
+                              f"- **{side}** `{item.get('ticker')}` "
+                              f"{item.get('previous_shares')} → "
+                              f"{item.get('current_shares')} "
+                              f"({item.get('delta_shares'):+g})"
+                          )
+                  if holdings_rows:
+                      lines += ["", "### Holdings changes", *holdings_rows]
+              else:
+                  lines.append(
+                      f"First compare capture for "
+                      f"{diff.get('current_captured_on')} stored as the diff baseline."
+                  )
 
-                      holdings_rows = []
-                      holdings = diff.get("holdings") or {}
-                      for side in ("paper", "real"):
-                          change = holdings.get(side) or {}
-                          for item in change.get("added") or []:
-                              holdings_rows.append(
-                                  f"- **{side}** added `{item.get('ticker')}` "
-                                  f"({item.get('shares')} shares)"
-                              )
-                          for item in change.get("removed") or []:
-                              holdings_rows.append(
-                                  f"- **{side}** removed `{item.get('ticker')}` "
-                                  f"({item.get('shares')} shares)"
-                              )
-                          for item in change.get("changed") or []:
-                              holdings_rows.append(
-                                  f"- **{side}** `{item.get('ticker')}` "
-                                  f"{item.get('previous_shares')} → "
-                                  f"{item.get('current_shares')} "
-                                  f"({item.get('delta_shares'):+g})"
-                              )
-                      if holdings_rows:
-                          lines += ["", "### Holdings changes", *holdings_rows]
-                  else:
-                      lines.append(
-                          f"First compare capture for "
-                          f"{diff.get('current_captured_on')} stored as the diff baseline."
-                      )
+              capture = data.get("capture") or {}
+              if capture.get("captured") is False:
+                  lines += ["", "_Diff only — snapshot not saved._"]
+              lines += [
+                  "",
+                  f"Snapshot captured: `{capture.get('captured')}` "
+                  f"(saved: `{capture.get('saved')}`) for "
+                  f"{capture.get('captured_on')}.",
+              ]
 
-                  capture = data.get("capture") or {}
-                  if capture.get("captured") is False:
-                      lines += ["", "_Diff only — snapshot not saved._"]
+          append_compare("Paper shadow portfolio (technical)", "paper-compare.json")
+          append_compare("Trade-plan paper portfolio", "paper-plan-compare.json")
+
+          run_path = pathlib.Path("paper-plan-run.json")
+          if run_path.exists():
+              try:
+                  run_data = json.loads(run_path.read_text())
+              except Exception as exc:
+                  lines += ["", f"Could not parse paper-plan-run.json: {exc}"]
+              else:
+                  plans = run_data.get("plans") or []
+                  executions = run_data.get("executions") or []
+                  counts = {}
+                  for item in executions:
+                      status = str(item.get("status") or "unknown")
+                      counts[status] = counts.get(status, 0) + 1
                   lines += [
                       "",
-                      f"Snapshot captured: `{capture.get('captured')}` "
-                      f"(saved: `{capture.get('saved')}`) for "
-                      f"{capture.get('captured_on')}.",
+                      "### Daily trade-plan executions",
+                      "",
+                      f"Plan date: `{run_data.get('plan_date') or run_data.get('trade_date')}` "
+                      f"· plans: {len(plans)} · executions: {len(executions)}",
                   ]
+                  for warning in run_data.get("warnings") or []:
+                      lines.append(f"- Warning: {warning}")
+                  if counts:
+                      lines.append(
+                          "- Status counts: "
+                          + ", ".join(f"{key} {value}" for key, value in sorted(counts.items()))
+                      )
+                  for item in executions:
+                      status = str(item.get("status") or "unknown")
+                      if status not in ("executed", "would_execute", "skipped", "error"):
+                          continue
+                      reason = (
+                          f", {item.get('reason')}" if item.get("reason") else ""
+                      )
+                      lines.append(
+                          f"- `{item.get('ticker')}` {item.get('action')} — "
+                          f"**{status}** ({item.get('shares', 0)} shares{reason})"
+                      )
 
           summary_path.parent.mkdir(parents=True, exist_ok=True)
           with summary_path.open("a", encoding="utf-8") as fh:
@@ -265,6 +329,9 @@ jobs:
             paper-init.json
             paper-run.json
             paper-compare.json
+            paper-plan-init.json
+            paper-plan-run.json
+            paper-plan-compare.json
           if-no-files-found: warn
           retention-days: 14
 

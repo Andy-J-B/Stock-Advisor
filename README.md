@@ -104,36 +104,58 @@ accounts by default; pass `--include-paper` or an explicit `--account PAPER`
 (e.g. `history --account PAPER`, `export --account PAPER`) to inspect them.
 
 ```bash
-python main.py paper init [--cash 100000] [--currency CAD] [--benchmark VFV.TO] [--reset]
+python main.py paper init [--account PAPER] [--cash 100000] [--currency CAD] [--benchmark VFV.TO] [--reset]
 python main.py paper status [--account PAPER] [--require-eligible] [--json]
-python main.py paper run [--tickers NVDA,MSFT.TO] [--no-watchlist] [--remote-watchlist] [--dry-run] [--ignore-earnings] [--date 2026-01-02]
-python main.py paper compare [--since 2026-01-01] [--period 1y] [--benchmark VFV.TO] [--capture/--no-capture] [--json]
+python main.py paper run [--account NAME] [--source technical|trade-plan] [--tickers NVDA,MSFT.TO] [--no-watchlist] [--remote-watchlist] [--dry-run] [--ignore-earnings] [--date 2026-01-02]
+python main.py paper compare [--account PAPER] [--since 2026-01-01] [--period 1y] [--benchmark VFV.TO] [--capture/--no-capture] [--json]
 python main.py paper alerts [--account PAPER] [--now 2026-06-15T15:00:00Z] [--json]
 python main.py paper config [--virtual-cash 100000] [--benchmark VFV.TO] [--min-days 90] [--commission-bps 10] [--slippage-bps 5] [--fx-spread-bps 10]
+
+# Dedicated account that follows the nightly brief's daily trade plans
+python main.py paper init --account TRADE_PLAN
+python main.py paper run --account TRADE_PLAN --source trade-plan
+python main.py paper status --account TRADE_PLAN
+python main.py paper compare --account TRADE_PLAN
 ```
 
 - **`paper init`** creates the `PAPER` account with virtual cash (default CAD
-  100,000); rerunning is idempotent. `--reset` archives the old account as
-  `PAPER_ARCHIVED_YYYYMMDD` (keeping its ledger history) and starts a fresh one.
+  100,000); rerunning is idempotent. `--account NAME` creates an isolated paper
+  account (for example `TRADE_PLAN`); each paper account has its own ledger,
+  daily snapshots and compare history. `--reset` archives the old account as
+  `NAME_ARCHIVED_YYYYMMDD` (keeping its ledger history) and starts a fresh one.
 - **`paper status`** shows paper value, cash, invested, unrealized/total return,
   ledger P&L reconciliation and the promotion gate (at least `paper_min_days`,
   default 90, of forward history with a positive total return). The gate
   breakdown includes history/return met flags and `days_remaining`;
   `--require-eligible` exits non-zero when the gate is not met so scripts and
   future automation can enforce it.
-- **`paper run`** builds plans with a paper-scoped `PlanContext` (paper net
-  worth, cash and holdings), using explicit `--tickers` or paper holdings +
-  watchlist. `--remote-watchlist` also merges the Supabase-mirrored watchlist
-  (used by the scheduled workflow so ephemeral runners still get a universe).
-  BUY/ADD plans require an accepted plan and positive shares; sells
-  are capped at the holding size. Fills apply adverse slippage, an adverse FX
-  spread on cross-currency trades and a commission in the account currency
-  (defaults 10 bps commission, 5 bps slippage, 10 bps FX spread match
-  `BacktestConfig`), enforce available paper cash, convert USD/CAD with the
-  account FX helper, and use a deterministic
+- **`paper run`** (default `--source technical`) builds plans with a
+  paper-scoped `PlanContext` (paper net worth, cash and holdings), using
+  explicit `--tickers` or paper holdings + watchlist. `--remote-watchlist` also
+  merges the Supabase-mirrored watchlist (used by the scheduled workflow so
+  ephemeral runners still get a universe). BUY/ADD plans require an accepted
+  plan and positive shares; sells are capped at the holding size. Fills apply
+  adverse slippage, an adverse FX spread on cross-currency trades and a
+  commission in the account currency (defaults 10 bps commission, 5 bps
+  slippage, 10 bps FX spread match `BacktestConfig`), enforce available paper
+  cash, convert USD/CAD with the account FX helper, and use a deterministic
   `paper:<date>:<ticker>:<action>` `external_id` so reruns report `duplicate`
   instead of double-trading. It logs only per-account paper snapshots (never the
   real aggregate); `--dry-run` writes nothing.
+- **`paper run --source trade-plan`** tracks the nightly brief's daily trade
+  plan: it reads the day's persisted `trade_plans` rows from Supabase (written
+  by `brief --persist`) and mirrors them into the dedicated `TRADE_PLAN` paper
+  account (create it first with `paper init --account TRADE_PLAN`). It uses the
+  plan's ticker, action, price, currency, `suggested_shares` and `accepted`
+  flag: accepted BUY/ADD plans execute, TRIM/SELL plans are capped at the paper
+  holding, and HOLD/rejected/no-share plans are reported as `ignored`/`skipped`
+  in the run JSON. Fills use the same slippage, FX and commission rules and a
+  deterministic `paper-plan:<date>:<ticker>:<action>` `external_id` (transaction
+  note `Trade-plan paper <Action>`), so reruns are idempotent. It logs the
+  account's own snapshot; if Supabase REST is unconfigured or no plans exist
+  for the date it warns and still records an unchanged snapshot without
+  trading. Inspect it with `paper status --account TRADE_PLAN` and
+  `paper compare --account TRADE_PLAN`.
 - **`paper compare`** aligns the paper account, the real portfolio and the same
   benchmark to the later of paper inception and the requested `--since`/period
   start, then reports TWR, XIRR, max drawdown, net P&L and excess returns.
@@ -144,14 +166,17 @@ python main.py paper config [--virtual-cash 100000] [--benchmark VFV.TO] [--min-
   capture in place, and `--no-capture` computes the diff without saving.
 - **Daily schedule** — `.github/workflows/paper-daily.yml` runs weekdays after
   the US/TSX close (22:23 UTC) through the same NYSE/TSX trading-day guard,
-  restores/saves `data/portfolio.db` with the Actions cache so the paper ledger
-  and compare baselines survive ephemeral runners, runs `paper init`,
-  `paper run --remote-watchlist`, then `paper compare` (capturing the diff),
-  writes the compare/diff table to the job summary and uploads the JSON
-  `paper-run.json` / `paper-compare.json` artifacts. Manual dispatch accepts
-  `force` and `tickers`; set the optional `PAPER_TICKERS` repo variable to
-  override the watchlist. Locally, schedule the same cycle after close, e.g.:
-  `15 18 * * 1-5 cd /path/to/Stock-Advisor && .venv/bin/python main.py paper init && .venv/bin/python main.py paper run && .venv/bin/python main.py paper compare`.
+  restores/saves `data/portfolio.db` with the Actions cache so the paper ledgers
+  and compare baselines survive ephemeral runners, initializes both `PAPER` and
+  `TRADE_PLAN`, runs the technical `paper run --remote-watchlist` and the
+  trade-plan `paper run --account TRADE_PLAN --source trade-plan`, then captures
+  both `paper compare` diffs, writes both metric/diff tables plus the day's
+  plan-execution counts to the job summary, and uploads the JSON
+  `paper-run.json` / `paper-compare.json` / `paper-plan-run.json` /
+  `paper-plan-compare.json` artifacts. Manual dispatch accepts `force` and
+  `tickers`; set the optional `PAPER_TICKERS` repo variable to override the
+  technical watchlist. Locally, schedule the same cycle after close, e.g.:
+  `15 18 * * 1-5 cd /path/to/Stock-Advisor && .venv/bin/python main.py paper init && .venv/bin/python main.py paper init --account TRADE_PLAN && .venv/bin/python main.py paper run && .venv/bin/python main.py paper run --account TRADE_PLAN --source trade-plan && .venv/bin/python main.py paper compare && .venv/bin/python main.py paper compare --account TRADE_PLAN`.
 - **`paper alerts`** evaluates the same active alert rules (ticker levels from
   paper-scoped plans, concentration from the paper snapshot, drawdown from the
   paper equity curve) with the same market-hours guard and quote/history
@@ -641,7 +666,7 @@ warning is shown whenever `tier="research"` rows are visible.
    - `signal_outcomes` — one row per (signal date, ticker, horizon, predictor, benchmark): forward return, benchmark return, excess return, MAE, hit/miss, predictor/tier/probability/direction and component scores; rows are `pending` until the exit bar exists, with a `bars_elapsed` progress counter
    - `predictions` — durable source of truth for imported quant-alg predictions (run date, ticker, horizon, predictor, direction, `probability_up`, tier, model id, snapshot id); written by `sync-predictions` so pending horizons can mature in later ephemeral workflow runs
    - `recommendations` — one row per (run, ticker) with the action and score; the track record fills `outcome_1d/7d/30d` on these rows
-   - `trade_plans` — the day's compact action plans (entry zone, stop, targets, suggested shares/size, risk, R:R, warnings/notes) keyed by `(run_id, ticker)` so the dashboard can show them by date
+   - `trade_plans` — the day's compact action plans (entry zone, stop, targets, suggested shares/size, risk, R:R, warnings/notes) keyed by `(run_id, ticker)` so the dashboard can show them by date and `paper run --source trade-plan` can track them in the `TRADE_PLAN` paper account
    - `watchlist` — the current watchlist, synced after any change and after a `--persist`
    - Portfolio (normalized, mirroring the local SQLite DB):
      - `portfolio_snapshots` — one aggregate row per `run_date` (all metrics in CAD); re-running the same day overwrites it in place instead of adding a second entry

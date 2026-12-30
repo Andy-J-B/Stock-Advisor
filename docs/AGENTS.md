@@ -50,8 +50,9 @@ Never edit committed runtime data under `data/`.
 | `src/money.py` | Exact conversions: integer cents, micro-shares, FX e-8. |
 | `src/instruments.py` | Ticker → currency/exchange resolution. |
 | `src/ledger.py` | Append-only ledger, buys/sells/dividends/splits/transfers, lots, realized P&L, lot corrections, reconciliation. |
-| `src/migrations/` | Versioned schema migrations (`m001`…`m006`) and runner/backups. |
+| `src/migrations/` | Versioned schema migrations (`m001`…`m007`) and runner/backups. |
 | `src/portfolio.py` | Compatibility facade over the ledger plus FX conversion and Supabase auto-sync. |
+| `src/paper.py` | Paper/shadow account lifecycle, plan execution (technical and daily `TRADE_PLAN` source), status, compare/diff capture and paper alerts. |
 | `src/config.py`, `src/setup.py` | Risk-allocation settings and first-run seeding. |
 | `src/data_client.py` | yfinance/FMP/Finnhub/FX calls + TTL caching + batch fetching. |
 | `src/alpha_vantage.py` | Alpha Vantage client (news sentiment, fundamentals, technicals, movers). |
@@ -202,6 +203,12 @@ When adding a command:
   safely by the newsletter; no key must yield a deterministic rules-based plan.
 - Persist paths use `DATABASE_URL`/`DATABASE_REST_URL` + publishable key. Local
   commands should still work when those are absent.
+- Paper accounts (`Account.kind = 'paper'`) are excluded from real portfolio
+  state; never include them in real snapshots/ledger mirrors. Multiple paper
+  strategies are isolated by account name (`PAPER` technical shadow,
+  `TRADE_PLAN` daily brief trade-plan follower). `paper run --source trade-plan`
+  reads the date's `trade_plans` rows via `brief.fetch_trade_plans`; keep the
+  graceful empty/warning fallback when Supabase REST is unavailable.
 
 ## Testing conventions
 

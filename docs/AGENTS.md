@@ -76,6 +76,7 @@ Never edit committed runtime data under `data/`.
 | `src/alerts.py` | Alert rule CRUD, evaluation, cooldown, market-hours/quiet-hours guards, webhook/email delivery, Supabase mirror/pull. |
 | `src/watchlist_zones.py` | Deterministic watchlist entry zones, buy triggers, latest conviction lookup (local + Supabase fallback), and `watchlist_zones` Supabase current-state mirror. |
 | `src/supabase_maintenance.py` | Transactional date purge for bad Supabase runs (`main.py purge-date`). |
+| `src/chart_dates.py` | Timezone-safe category date axes for dashboard charts (only real snapshot dates appear as ticks). |
 | `src/market_leaders.py` | `stock-status` market-cap leaders snapshot. |
 | `src/predictions.py`, `src/track_record.py` | Prediction import/evaluation and track-record analytics. |
 | `src/repositories/`, `src/services/` | Thin data-access and read-model layers used by brief/dashboard. |

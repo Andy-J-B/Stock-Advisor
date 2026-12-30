@@ -717,7 +717,11 @@ It uses `DATABASE_URL` (or `SUPABASE_DB_URL`) and deletes `brief_runs`,
 `dry_run`; or a `repository_dispatch` event `purge-date` with
 `{"date": "YYYY-MM-DD"}`). Purge by `run_date`: data synced for a valid prior
 run date (for example quant-alg predictions for Dec 24 synced early on Dec 25)
-is not removed by purging Dec 25.
+is not removed by purging Dec 25. Later nightly runs can also re-upsert
+historical `price_bars_daily` rows for a purged date; the dashboard benchmark
+and allocation charts are driven by `portfolio_snapshots` /
+`portfolio_snapshot_items`, so those tabs stop showing a purged date as soon as
+the page is reloaded.
 
 ### Prediction snapshot sync workflow
 
@@ -796,7 +800,11 @@ streamlit run dashboard.py
 ```
 
 The dashboard is a pure read-only viewer over the Postgres history tables
-(**no coupling to the local `portfolio.db`**). Its sidebar can also trigger the
+(**no coupling to the local `portfolio.db`**). Snapshot date charts (including
+**Performance vs Benchmark** and **Allocation Over Time**) label only dates that
+actually exist in `portfolio_snapshots`; missing or purged dates are not drawn
+as intermediate axis ticks or shifted by browser timezone. Reload the page
+after a `purge-date` run to refresh the date slider. Its sidebar can also trigger the
 GitHub Actions nightly-brief workflow (see below):
 - Prev/◀/▶/next buttons + date slider to scrub through days
 - **Overview** tab defaults to **Live prices**: re-prices the latest synced holdings (`portfolio_holdings` / `portfolio_accounts`, falling back to the latest snapshot) with live Yahoo Finance quotes + FX, shows net worth / invested / cash / day change / all-time / peak, and a per-stock table with live price, day change, CAD value/P&L, 52-week range, P/E, dividend yield, market cap, beta and analyst target. Use the toggle to return to the stored snapshot for the selected date and the refresh button to bust the 60s quote cache. Live quotes and stats degrade to stored snapshot prices/cost basis when offline.

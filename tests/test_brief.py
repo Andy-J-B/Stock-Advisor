@@ -1,5 +1,7 @@
 """Tests for the nightly brief aggregation module."""
 
+from datetime import date
+
 import pandas as pd
 import pytest
 from src.database import init_db, db, ALL_MODELS
@@ -561,6 +563,88 @@ def test_persist_trade_plans_clears_when_empty():
     deletes = [c for c in client.calls if c[0] == "delete"]
     assert len(deletes) == 1
     assert deletes[0][1].endswith("/trade_plans?run_id=eq.9")
+
+
+def test_fetch_trade_plans_reads_run_date_from_supabase(monkeypatch):
+    import sys
+    import types
+
+    captured = {}
+
+    class FakeResp:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return [
+                {
+                    "ticker": "NVDA",
+                    "action": "Buy",
+                    "run_date": "2026-09-22",
+                    "rank": 1,
+                },
+                "not-a-row",
+            ]
+
+    class FakeClient:
+        def __init__(self, *a, **k):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def get(self, url, headers=None):
+            captured["url"] = url
+            captured["headers"] = headers
+            return FakeResp()
+
+    fake_httpx = types.ModuleType("httpx")
+    fake_httpx.Client = FakeClient
+    monkeypatch.setitem(sys.modules, "httpx", fake_httpx)
+    monkeypatch.setattr(
+        brief, "_supabase_rest_config", lambda: ("https://db.example/rest/v1", "k")
+    )
+
+    rows = brief.fetch_trade_plans("2026-09-22")
+    assert [row["ticker"] for row in rows] == ["NVDA"]
+    assert captured["url"] == (
+        "https://db.example/rest/v1/trade_plans"
+        "?select=*&run_date=eq.2026-09-22&order=rank.asc,ticker.asc"
+    )
+    assert captured["headers"] == {"apikey": "k", "Accept": "application/json"}
+
+
+def test_fetch_trade_plans_returns_empty_without_config_or_on_error(monkeypatch):
+    monkeypatch.setattr(brief, "_supabase_rest_config", lambda: ("", ""))
+    assert brief.fetch_trade_plans(date(2026, 9, 22)) == []
+
+    import sys
+    import types
+
+    class FailingClient:
+        def __init__(self, *a, **k):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def get(self, url, headers=None):
+            raise RuntimeError("offline")
+
+    fake_httpx = types.ModuleType("httpx")
+    fake_httpx.Client = FailingClient
+    monkeypatch.setitem(sys.modules, "httpx", fake_httpx)
+    monkeypatch.setattr(
+        brief, "_supabase_rest_config", lambda: ("https://db.example/rest/v1", "k")
+    )
+    assert brief.fetch_trade_plans(date(2026, 9, 22)) == []
+    assert brief.fetch_trade_plans("not-a-date") == []
 
 
 def test_persist_to_supabase_isolates_trade_plan_failure(monkeypatch, memory_db):

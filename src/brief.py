@@ -818,6 +818,52 @@ def fetch_brief_universe() -> list[str]:
     return [t for t in tickers if isinstance(t, str)]
 
 
+def fetch_trade_plans(run_date: date | str | None = None) -> list[dict]:
+    """Return the persisted daily trade plans for *run_date* from Supabase.
+
+    The nightly brief upserts the day's compact trade plans into ``trade_plans``
+    keyed by run_date; this read path feeds the trade-plan paper tracker (and
+    works on ephemeral CI runners with an empty local ledger).  Best-effort:
+    never raises, logs and returns [] when unconfigured or unavailable.
+    """
+    if run_date is None:
+        day = date.today()
+    elif isinstance(run_date, datetime):
+        day = run_date.date()
+    elif isinstance(run_date, date):
+        day = run_date
+    else:
+        try:
+            day = date.fromisoformat(str(run_date).strip()[:10])
+        except ValueError:
+            log.warning("Invalid trade-plan run date: %r", run_date)
+            return []
+    day_iso = day.isoformat()
+
+    import httpx
+
+    rest_url, api_key = _supabase_rest_config()
+    if not rest_url or not api_key:
+        log.warning("Supabase REST not configured — cannot fetch trade plans.")
+        return []
+    try:
+        with httpx.Client(timeout=15) as client:
+            resp = client.get(
+                f"{rest_url}/{_SUPABASE_TABLE_TRADE_PLANS}"
+                f"?select=*&run_date=eq.{day_iso}"
+                "&order=rank.asc,ticker.asc",
+                headers={"apikey": api_key, "Accept": "application/json"},
+            )
+            resp.raise_for_status()
+            rows = resp.json() or []
+        if not isinstance(rows, list):
+            return []
+        return [row for row in rows if isinstance(row, dict)]
+    except Exception as exc:
+        log.warning("Could not fetch trade plans for %s from Supabase: %s", day_iso, exc)
+        return []
+
+
 def fetch_brief_watchlist() -> list[str]:
     """Return the watchlist currently mirrored in Supabase, or [].
 

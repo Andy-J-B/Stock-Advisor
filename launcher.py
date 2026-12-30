@@ -4,8 +4,9 @@
 Lists every CLI command with a one-line description and lets you pick one
 (or type a full command line) to run — like a mini Jupyter menu for the CLI.
 
-Recent workflows (top-buys, stock-status, brief, newsletter and the Streamlit
-dashboard) are grouped and highlighted so they are easy to find.
+Recent workflows (top-buys, stock-status, brief, newsletter, paper trading,
+performance/risk reports, tracking predictions and the Streamlit dashboard) are
+grouped and highlighted so they are easy to find.
 
 Usage:
     .venv/bin/python launcher.py
@@ -36,6 +37,7 @@ console = Console()
 GROUP_ORDER = [
     "Dashboard",
     "Portfolio",
+    "Paper Trading",
     "Analysis & Advice",
     "Screens & Brief",
     "Watchlist & History",
@@ -52,17 +54,19 @@ GROUPS: dict[str, list[str]] = {
         "deposit",
         "update-cash",
         "set-initial",
-        "export",
-        "dividends",
-        "dividend",
+        "transfer",
+        "reconcile",
         "history",
         "lots",
         "realized",
-        "transfer",
-        "reconcile",
-        "migrate-db",
+        "dividend",
+        "dividends",
+        "export",
         "import-csv",
+        "migrate-db",
+        "purge-date",
     ],
+    "Paper Trading": ["paper"],
     "Analysis & Advice": [
         "analyze",
         "research",
@@ -71,8 +75,14 @@ GROUPS: dict[str, list[str]] = {
         "rebalance",
         "optimize-portfolio",
         "predict",
+        "plan",
         "advisor-chat",
         "alerts",
+        "risk-report",
+        "performance",
+        "attribution",
+        "calendar",
+        "backtest",
     ],
     "Screens & Brief": [
         "top-buys",
@@ -80,9 +90,22 @@ GROUPS: dict[str, list[str]] = {
         "brief",
         "brief-weights",
         "newsletter",
+        "track-record",
+        "import-predictions",
+        "sync-predictions",
     ],
     "Watchlist & History": ["watchlist"],
     "Configuration": ["settings"],
+}
+
+# Compact menu descriptions for command groups (Typer sub-apps).
+GROUP_DESCRIPTIONS: dict[str, str] = {
+    "paper": (
+        "Paper trading / shadow portfolio: init, status, run (technical or "
+        "trade-plan source), compare, alerts, config."
+    ),
+    "lots": "List tax lots and correct estimated/legacy lot dates or cost basis.",
+    "dividend": "Record and list actual cash dividends.",
 }
 
 # Recently added commands get a NEW badge in the menu.
@@ -90,10 +113,24 @@ NEW_COMMANDS = {
     "top-buys",
     "stock-status",
     "brief",
+    "brief-weights",
     "newsletter",
     "advisor-chat",
     "dashboard",
     "alerts",
+    "paper",
+    "lots",
+    "dividend",
+    "plan",
+    "risk-report",
+    "performance",
+    "attribution",
+    "calendar",
+    "backtest",
+    "track-record",
+    "import-predictions",
+    "sync-predictions",
+    "purge-date",
 }
 
 EXAMPLES: dict[str, str] = {
@@ -162,6 +199,46 @@ EXAMPLES: dict[str, str] = {
     "migrate-db": "migrate-db\nmigrate-db --drop-legacy",
     "import-csv": "import-csv trades.csv\nimport-csv trades.csv --account USD",
     "dividends": "dividends\ndividend add AAPL 10 0.25 --account USD --pay-date 2026-03-01",
+    "dividend": "dividend add AAPL 10 0.25 --account USD --pay-date 2026-03-01\ndividend list --include-paper",
+    "paper": (
+        "paper init --account PAPER\n"
+        "paper init --account TRADE_PLAN\n"
+        "paper status --account TRADE_PLAN\n"
+        "paper run --account PAPER --remote-watchlist\n"
+        "paper run --account TRADE_PLAN --source trade-plan\n"
+        "paper compare --account TRADE_PLAN\n"
+        "paper alerts --account PAPER\n"
+        "paper config --benchmark VFV.TO"
+    ),
+    "plan": "plan NVDA\nplan --portfolio\nplan --watchlist --json",
+    "risk-report": "risk-report\nrisk-report --period 2y --check\nrisk-report --json",
+    "performance": (
+        "performance\n"
+        "performance --period 1y --benchmark VFV.TO\n"
+        "performance --since 2026-01-01 --json"
+    ),
+    "attribution": "attribution\nattribution --period 1y\nattribution --json",
+    "calendar": (
+        "calendar --days 14\n"
+        "calendar --days 30 --tickers NVDA,MSFT.TO\n"
+        "calendar --json"
+    ),
+    "backtest": (
+        "backtest --strategy conviction --start 2020-01-01 --top 10\n"
+        "backtest --strategy top-buys --walk-forward --top-grid 5,10,15\n"
+        "backtest --strategy trade-plans --json"
+    ),
+    "track-record": (
+        "track-record\n"
+        "track-record --horizon 1,7,30\n"
+        "track-record --predictor qa_v1 --compare"
+    ),
+    "import-predictions": "import-predictions data/prediction-snapshots/2026-01-02",
+    "sync-predictions": (
+        "sync-predictions data/prediction-snapshots/2026-01-02\n"
+        "sync-predictions data/prediction-snapshots/2026-01-02 --require-supabase"
+    ),
+    "purge-date": "purge-date 2026-01-02 --dry-run\npurge-date 2026-01-02 --yes",
 }
 
 # Non-Typer shortcuts that still belong in the launcher menu.
@@ -196,10 +273,33 @@ def _build_entries() -> list[Entry]:
         for key, group, description in EXTRA_ACTIONS
     ]
 
+    command_keys: set[str] = set()
     for cmd in app.registered_commands:
         key = _command_name(cmd)
+        command_keys.add(key)
         doc = (cmd.callback.__doc__ or "").strip()
         description = doc.splitlines()[0] if doc else "(no description)"
+        group = next(
+            (name for name, members in GROUPS.items() if key in members),
+            "Other",
+        )
+        entries.append(
+            Entry(key=key, group=group, description=description, kind="command")
+        )
+
+    # Typer sub-apps (paper, lots, dividend) are not in registered_commands.
+    for grp in app.registered_groups:
+        key = grp.name or ""
+        if not key or key in command_keys:
+            continue
+        description = GROUP_DESCRIPTIONS.get(key)
+        if not description:
+            help_text = (grp.help or "").strip()
+            if not help_text and grp.callback is not None:
+                help_text = (grp.callback.__doc__ or "").strip()
+            description = (
+                help_text.splitlines()[0] if help_text else "(no description)"
+            )
         group = next(
             (name for name, members in GROUPS.items() if key in members),
             "Other",

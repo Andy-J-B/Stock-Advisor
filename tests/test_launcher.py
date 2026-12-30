@@ -1,6 +1,7 @@
 """Tests for the interactive launcher metadata helpers."""
 
 from launcher import (
+    EXAMPLES,
     NEW_COMMANDS,
     _build_entries,
     _command_name,
@@ -12,6 +13,42 @@ def test_recent_commands_are_in_the_menu():
     keys = {entry.key for entry in _build_entries()}
     assert {"top-buys", "stock-status", "brief", "newsletter", "advisor-chat"} <= keys
     assert "dashboard" in keys
+
+
+def test_new_features_are_in_the_menu():
+    keys = {entry.key for entry in _build_entries()}
+    assert {
+        "paper",
+        "lots",
+        "dividend",
+        "plan",
+        "risk-report",
+        "performance",
+        "attribution",
+        "calendar",
+        "backtest",
+        "track-record",
+        "import-predictions",
+        "sync-predictions",
+        "purge-date",
+    } <= keys
+    assert keys <= NEW_COMMANDS | {
+        "view-portfolio", "add-stock", "sell-stock", "remove-stock", "deposit",
+        "update-cash", "set-initial", "export", "dividends", "history", "realized",
+        "transfer", "reconcile", "migrate-db", "import-csv", "analyze", "research",
+        "portfolio-news", "market-update", "rebalance", "optimize-portfolio",
+        "predict", "settings", "watchlist",
+    }
+
+
+def test_paper_group_has_dedicated_section_and_examples():
+    by_key = {entry.key: entry for entry in _build_entries()}
+    assert by_key["paper"].group == "Paper Trading"
+    assert by_key["lots"].group == "Portfolio"
+    assert by_key["dividend"].group == "Portfolio"
+    assert "paper run --account TRADE_PLAN --source trade-plan" in EXAMPLES["paper"]
+    assert "paper compare --account TRADE_PLAN" in EXAMPLES["paper"]
+    assert "paper" in NEW_COMMANDS
 
 
 def test_tui_is_gone():
@@ -48,6 +85,9 @@ def test_filter_matches_key_group_and_description():
         "brief",
         "brief-weights",
         "newsletter",
+        "track-record",
+        "import-predictions",
+        "sync-predictions",
     ]
     assert any(
         entry.key == "dividends"

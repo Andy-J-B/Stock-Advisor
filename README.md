@@ -102,6 +102,8 @@ explicitly. Ledger listings (`history`, `lots`, `realized`, `dividend list`,
 `export`, and repository/service queries) also exclude paper and archived-paper
 accounts by default; pass `--include-paper` or an explicit `--account PAPER`
 (e.g. `history --account PAPER`, `export --account PAPER`) to inspect them.
+For how the daily brief turns quantitative signals into actions and position
+sizes, see [`docs/trade-plan-explanation.md`](docs/trade-plan-explanation.md).
 
 ```bash
 python main.py paper init [--account PAPER] [--cash 100000] [--currency CAD] [--benchmark VFV.TO] [--reset]

@@ -18,6 +18,7 @@ from sqlalchemy import create_engine, text
 
 from src import live_quotes
 from src import news as news_utils
+from src.chart_dates import date_category_axis, to_iso_dates
 from src.github_dispatch import dispatch_repository_event, workflow_runs_url
 from src.prediction_progress import (
     MIN_DIRECTIONAL_OBSERVATIONS,
@@ -364,7 +365,6 @@ def _load_live_basis() -> dict:
     }
 
 
-@st.cache_data(ttl=300)
 def load_dates():
     try:
         df = pd.read_sql("SELECT run_date FROM brief_runs ORDER BY run_date", engine)
@@ -699,9 +699,10 @@ with tabs[0]:
 
             fig = go.Figure()
             df_plot = snapshots_df.sort_values("run_date")
+            trend_dates = to_iso_dates(df_plot["run_date"])
             fig.add_trace(
                 go.Scatter(
-                    x=df_plot["run_date"],
+                    x=trend_dates,
                     y=df_plot["net_worth_cad"],
                     name="Net Worth",
                     mode="lines+markers",
@@ -709,7 +710,7 @@ with tabs[0]:
             )
             fig.add_trace(
                 go.Scatter(
-                    x=df_plot["run_date"],
+                    x=trend_dates,
                     y=df_plot["invested_cad"],
                     name="Invested",
                     mode="lines",
@@ -717,7 +718,7 @@ with tabs[0]:
             )
             fig.add_trace(
                 go.Scatter(
-                    x=df_plot["run_date"],
+                    x=trend_dates,
                     y=df_plot["cash_cad"],
                     name="Cash",
                     mode="lines",
@@ -730,6 +731,9 @@ with tabs[0]:
 
             fig.update_layout(
                 title="", height=400, yaxis=yaxis_config, uirevision="constant"
+            )
+            fig.update_xaxes(
+                **date_category_axis(trend_dates, max_ticks=8)
             )
             st.plotly_chart(fig, use_container_width=True)
     except Exception as e:
@@ -1002,13 +1006,14 @@ with tabs[2]:
             )
             m5.metric("Max drawdown", f"{max_dd:.2%}")
 
+            chart_dates = to_iso_dates(when for when, _nw in curve)
             chart_rows = []
-            for when, _nw in curve:
+            for idx, (when, _nw) in enumerate(curve):
                 twr_idx = twr_map.get(when, 1.0)
                 bench_idx = bench_aligned.get(when)
                 chart_rows.append(
                     {
-                        "Date": pd.Timestamp(when),
+                        "Date": chart_dates[idx],
                         "Portfolio (TWR)": (twr_idx - 1.0) * 100.0,
                         "Benchmark": (
                             (bench_idx - 1.0) * 100.0
@@ -1041,6 +1046,11 @@ with tabs[2]:
                 hovermode="x unified",
                 height=400,
             )
+            fig.update_xaxes(
+                **date_category_axis(
+                    chart_dates, max_ticks=8, title="Snapshot date"
+                )
+            )
             st.plotly_chart(fig, use_container_width=True)
 
             dd_df = pd.DataFrame(
@@ -1056,6 +1066,9 @@ with tabs[2]:
                 title="Drawdown from running peak (TWR)",
             )
             dd_fig.update_layout(height=300)
+            dd_fig.update_xaxes(
+                **date_category_axis(chart_dates, max_ticks=8)
+            )
             st.plotly_chart(dd_fig, use_container_width=True)
 
             monthly = perf.monthly_returns(curve, flows)
@@ -1799,10 +1812,25 @@ with tabs[5]:
             engine,
         )
         if not items_df.empty:
-            pivot = items_df.pivot_table(
-                index="run_date", columns="ticker", values="value_cad", aggfunc="sum"
-            ).fillna(0)
+            items_df = items_df.copy()
+            items_df["run_date"] = to_iso_dates(items_df["run_date"])
+            pivot = (
+                items_df.pivot_table(
+                    index="run_date",
+                    columns="ticker",
+                    values="value_cad",
+                    aggfunc="sum",
+                )
+                .fillna(0)
+                .sort_index()
+            )
+            allocation_dates = [str(item) for item in pivot.index]
             fig = px.area(pivot, title="Allocation Over Time (CAD)")
+            fig.update_xaxes(
+                **date_category_axis(
+                    allocation_dates, max_ticks=8, title="Snapshot date"
+                )
+            )
             st.plotly_chart(fig, use_container_width=True)
         else:
             st.info("No allocation history")

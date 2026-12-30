@@ -28,6 +28,10 @@ PAPER_KIND = "paper"
 ARCHIVED_PAPER_KIND = "paper_archived"
 PAPER_KINDS = (PAPER_KIND, ARCHIVED_PAPER_KIND)
 DEFAULT_PAPER_ACCOUNT = "PAPER"
+DEFAULT_PLAN_PAPER_ACCOUNT = "TRADE_PLAN"
+RUN_SOURCE_TECHNICAL = "technical"
+RUN_SOURCE_TRADE_PLAN = "trade_plan"
+RUN_SOURCES = (RUN_SOURCE_TECHNICAL, RUN_SOURCE_TRADE_PLAN)
 DEFAULT_PAPER_CURRENCY = "CAD"
 DEFAULT_PAPER_CASH = 100_000.0
 DEFAULT_PAPER_BENCHMARK = "VFV.TO"
@@ -418,6 +422,8 @@ def execute_plans(
     dry_run: bool = False,
     settings: Mapping[str, Any] | None = None,
     fx_usd_cad: float | None = None,
+    external_id_prefix: str = "paper",
+    note_prefix: str = "Paper shadow",
 ) -> list[dict[str, Any]]:
     """Apply deterministic trade plans to the paper account.
 
@@ -465,7 +471,7 @@ def execute_plans(
                 )
             continue
 
-        external_id = f"paper:{trade_iso}:{ticker}:{action_key}"
+        external_id = f"{external_id_prefix}:{trade_iso}:{ticker}:{action_key}"
         currency = str(
             _plan_value(plan, "currency", "") or infer_currency(ticker) or "CAD"
         ).upper()
@@ -649,7 +655,7 @@ def execute_plans(
                     fee=fee,
                     fx_rate=fx_rate,
                     external_id=external_id,
-                    note=f"Paper shadow {action}",
+                    note=f"{note_prefix} {action}",
                 )
                 results.append(
                     _execution_result(
@@ -679,7 +685,7 @@ def execute_plans(
                     fx_rate=fx_rate,
                     method=getattr(acc, "cost_basis_method", None) or "fifo",
                     external_id=external_id,
-                    note=f"Paper shadow {action}",
+                    note=f"{note_prefix} {action}",
                 )
                 txn = summary["txn"]
                 results.append(
@@ -755,6 +761,44 @@ def _default_run_tickers(
     return tickers
 
 
+def _normalize_run_source(source: Any) -> str:
+    text = str(source or RUN_SOURCE_TECHNICAL).strip().lower().replace("-", "_")
+    aliases = {
+        "technical": RUN_SOURCE_TECHNICAL,
+        "shadow": RUN_SOURCE_TECHNICAL,
+        "trade_plan": RUN_SOURCE_TRADE_PLAN,
+        "plan": RUN_SOURCE_TRADE_PLAN,
+        "trade_plans": RUN_SOURCE_TRADE_PLAN,
+    }
+    normalized = aliases.get(text)
+    if normalized is None:
+        raise ValueError(
+            f"Unknown paper run source {source!r}. Use 'technical' or 'trade-plan'."
+        )
+    return normalized
+
+
+def load_daily_trade_plans(
+    run_date: Any = None,
+    *,
+    fetcher: Callable[[date], Iterable[Any]] | None = None,
+) -> list[Any]:
+    """Load the persisted daily brief trade plans for one run date.
+
+    Plans are read from the Supabase ``trade_plans`` table by default (the
+    nightly brief writes them there).  Pass *fetcher* to inject another source
+    in tests or local workflows.
+    """
+    day = _coerce_capture_date(run_date)
+    if fetcher is not None:
+        raw = fetcher(day)
+    else:
+        from src import brief
+
+        raw = brief.fetch_trade_plans(day)
+    return list(raw or [])
+
+
 def run_paper(
     *,
     account: str | None = None,
@@ -765,38 +809,74 @@ def run_paper(
     ignore_earnings: bool = False,
     execute: bool = True,
     remote_watchlist: bool = False,
+    source: str = RUN_SOURCE_TECHNICAL,
+    plan_loader: Callable[[date], Iterable[Any]] | None = None,
 ) -> dict[str, Any]:
-    """Build the same trade plans for the paper portfolio and execute them."""
+    """Build or load trade plans for a paper portfolio and execute them.
+
+    ``source='technical'`` keeps the original behaviour: build deterministic
+    technical plans with a paper-scoped context; ``source='trade_plan'`` loads
+    the day's persisted daily brief trade plans (the Trade Plans tab) and
+    mirrors them into the dedicated ``TRADE_PLAN`` paper account by default.
+    """
     from src import planning
 
-    acc = _paper_account_or_raise(account)
+    run_source = _normalize_run_source(source)
+    trade_iso = _trade_date_iso(trade_date)
+    trade_day = date.fromisoformat(trade_iso)
+    warnings: list[str] = []
+    if run_source == RUN_SOURCE_TRADE_PLAN:
+        wanted = (account or DEFAULT_PLAN_PAPER_ACCOUNT).strip().upper()
+        acc = get_paper_account(wanted)
+        if acc is None:
+            raise ValueError(
+                f"No paper account '{wanted}'. "
+                f"Run 'paper init --account {wanted}' first."
+            )
+    else:
+        acc = _paper_account_or_raise(account)
     ctx = planning.build_context(account=acc.name)
-    explicit = []
-    for raw in tickers or []:
-        symbol = str(raw or "").strip().upper()
-        if symbol and symbol not in explicit:
-            explicit.append(symbol)
-    symbols = explicit or _default_run_tickers(
-        ctx, include_watchlist, remote_watchlist=remote_watchlist
-    )
-    plans = (
-        planning.plan_tickers(
-            symbols,
-            context=ctx,
-            ignore_earnings_block=ignore_earnings,
+
+    if run_source == RUN_SOURCE_TRADE_PLAN:
+        plans = load_daily_trade_plans(trade_day, fetcher=plan_loader)
+        symbols: list[str] = []
+        for plan in plans:
+            symbol = str(_plan_value(plan, "ticker", "") or "").strip().upper()
+            if symbol and symbol not in symbols:
+                symbols.append(symbol)
+        if not plans:
+            warnings.append(f"No daily trade plans found for {trade_iso}.")
+    else:
+        explicit = []
+        for raw in tickers or []:
+            symbol = str(raw or "").strip().upper()
+            if symbol and symbol not in explicit:
+                explicit.append(symbol)
+        symbols = explicit or _default_run_tickers(
+            ctx, include_watchlist, remote_watchlist=remote_watchlist
         )
-        if symbols
-        else []
-    )
+        plans = (
+            planning.plan_tickers(
+                symbols,
+                context=ctx,
+                ignore_earnings_block=ignore_earnings,
+            )
+            if symbols
+            else []
+        )
+
+    is_trade_plan = run_source == RUN_SOURCE_TRADE_PLAN
     executions = (
         execute_plans(
             plans,
             account=acc.name,
-            trade_date=trade_date,
+            trade_date=trade_day,
             dry_run=dry_run,
             fx_usd_cad=float(
                 (ctx.snapshot or {}).get("fx_usd_cad") or ctx.fx_usd_cad or 1.35
             ),
+            external_id_prefix="paper-plan" if is_trade_plan else "paper",
+            note_prefix="Trade-plan paper" if is_trade_plan else "Paper shadow",
         )
         if execute
         else []
@@ -814,15 +894,18 @@ def run_paper(
                 portfolio.log_paper_snapshots(
                     snap,
                     account=acc.name,
-                    snapshot_date=trade_date or date.today(),
+                    snapshot_date=trade_day,
                 )
             except Exception as exc:  # noqa: BLE001 - snapshot logging is best effort
                 log.warning("Could not log paper snapshot: %s", exc)
     return {
         "account": acc.name,
-        "trade_date": _trade_date_iso(trade_date),
+        "source": run_source,
+        "trade_date": trade_iso,
+        "plan_date": trade_iso if is_trade_plan else None,
         "dry_run": bool(dry_run),
         "tickers": symbols,
+        "warnings": warnings,
         "context": {
             "net_worth_cad": ctx.net_worth_cad,
             "cash_cad": ctx.cash_cad,

@@ -5397,13 +5397,27 @@ def paper_status_cmd(
 @paper_app.command("run")
 def paper_run_cmd(
     account: Optional[str] = typer.Option(
-        None, "--account", "-a", help="Paper account name (default: first paper account)."
+        None,
+        "--account",
+        "-a",
+        help=(
+            "Paper account name (default: first paper account for technical; "
+            "TRADE_PLAN for trade-plan source)."
+        ),
+    ),
+    source: str = typer.Option(
+        "technical",
+        "--source",
+        help=(
+            "Plan source: 'technical' builds paper-scoped technical plans; "
+            "'trade-plan' mirrors the day's persisted daily brief trade plans."
+        ),
     ),
     tickers: Optional[str] = typer.Option(
         None,
         "--tickers",
         "-t",
-        help="Comma-separated tickers (default: paper holdings + watchlist).",
+        help="Comma-separated tickers for technical plans (default: holdings + watchlist).",
     ),
     watchlist: bool = typer.Option(
         True,
@@ -5430,7 +5444,7 @@ def paper_run_cmd(
     ),
     as_json: bool = typer.Option(False, "--json", help="Emit machine-readable JSON."),
 ):
-    """Build today's plans for the paper account and execute them idempotently."""
+    """Execute a daily paper cycle from technical plans or the daily trade plan."""
     day = _parse_iso_date_option(trade_date, "--date")
     ticker_list = (
         [part.strip() for part in tickers.split(",") if part.strip()]
@@ -5438,7 +5452,7 @@ def paper_run_cmd(
         else None
     )
     try:
-        with console.status("[bold cyan]Running paper shadow cycle...[/bold cyan]"):
+        with console.status("[bold cyan]Running paper cycle...[/bold cyan]"):
             result = paper.run_paper(
                 account=account,
                 tickers=ticker_list,
@@ -5447,6 +5461,7 @@ def paper_run_cmd(
                 dry_run=dry_run,
                 trade_date=day,
                 ignore_earnings=ignore_earnings,
+                source=source,
             )
     except ValueError as exc:
         console.print(f"[red]{exc}[/red]")
@@ -5456,18 +5471,27 @@ def paper_run_cmd(
         typer.echo(json.dumps(result, indent=2, default=str))
         return
 
+    is_trade_plan = result.get("source") == paper.RUN_SOURCE_TRADE_PLAN
     mode = " (dry run)" if result.get("dry_run") else ""
     context = result.get("context") or {}
+    run_label = "Trade-plan paper run" if is_trade_plan else "Paper run"
     console.print(
-        f"[bold]Paper run{mode} — {result['account']} · {result['trade_date']}[/bold] "
+        f"[bold]{run_label}{mode} — {result['account']} · {result['trade_date']}[/bold] "
         f"(net worth {_fmt_money(context.get('net_worth_cad'))}, "
         f"cash {_fmt_money(context.get('cash_cad'))})"
     )
+    for warning in result.get("warnings") or []:
+        console.print(f"[yellow]! {warning}[/yellow]")
 
     plans = result.get("plans") or []
     if plans:
         plan_table = Table(
-            title=f"Shadow Plans ({len(plans)})", border_style="bright_blue"
+            title=(
+                f"Daily Trade Plans ({len(plans)})"
+                if is_trade_plan
+                else f"Shadow Plans ({len(plans)})"
+            ),
+            border_style="bright_blue",
         )
         plan_table.add_column("Ticker", style="bold cyan")
         plan_table.add_column("Action")
@@ -5492,11 +5516,22 @@ def paper_run_cmd(
                 )
         console.print(plan_table)
     else:
-        console.print("[dim]No plans generated for the paper universe.[/dim]")
+        console.print(
+            "[dim]No daily trade plans found for this date.[/dim]"
+            if is_trade_plan
+            else "[dim]No plans generated for the paper universe.[/dim]"
+        )
 
     executions = result.get("executions") or []
     if executions:
-        exec_table = Table(title="Shadow Executions", border_style="bright_blue")
+        exec_table = Table(
+            title=(
+                "Trade-plan Executions"
+                if is_trade_plan
+                else "Shadow Executions"
+            ),
+            border_style="bright_blue",
+        )
         exec_table.add_column("Ticker", style="bold cyan")
         exec_table.add_column("Plan")
         exec_table.add_column("Side")

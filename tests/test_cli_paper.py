@@ -216,6 +216,76 @@ def test_paper_run_requires_account_and_valid_date(monkeypatch):
     assert "Invalid --date" in bad_date.output
 
 
+def test_paper_run_trade_plan_source_cli(monkeypatch):
+    from src import planning
+
+    monkeypatch.setattr(
+        planning,
+        "build_context",
+        lambda **kwargs: planning.PlanContext(
+            net_worth_cad=5_000.0,
+            cash_cad=5_000.0,
+            fx_usd_cad=1.35,
+            holdings={},
+            account=kwargs.get("account"),
+        ),
+    )
+    monkeypatch.setattr(
+        paper,
+        "load_daily_trade_plans",
+        lambda day, fetcher=None: [_DummyPlan("AAA.TO", "Buy", 50.0, 10)],
+    )
+    runner = CliRunner()
+    missing = runner.invoke(
+        app,
+        ["paper", "run", "--source", "trade-plan", "--date", "2026-02-02"],
+    )
+    assert missing.exit_code == 1
+    assert "paper init --account TRADE_PLAN" in missing.output
+
+    paper.init_paper(account="TRADE_PLAN", cash=5000.0)
+    result = runner.invoke(
+        app,
+        [
+            "paper",
+            "run",
+            "--source",
+            "trade-plan",
+            "--date",
+            "2026-02-02",
+            "--json",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    data = json.loads(result.output)
+    assert data["account"] == "TRADE_PLAN"
+    assert data["source"] == "trade_plan"
+    assert data["plan_date"] == "2026-02-02"
+    assert data["executions"][0]["status"] == "executed"
+    assert data["executions"][0]["external_id"].startswith("paper-plan:")
+
+    text = runner.invoke(
+        app,
+        [
+            "paper",
+            "run",
+            "--source",
+            "trade-plan",
+            "--date",
+            "2026-02-03",
+            "--dry-run",
+        ],
+    )
+    assert text.exit_code == 0, text.output
+    assert "Trade-plan paper run (dry run)" in text.output
+    assert "Daily Trade Plans" in text.output
+    assert "would_execute" in text.output
+
+    bad = runner.invoke(app, ["paper", "run", "--source", "bogus"])
+    assert bad.exit_code == 1
+    assert "Unknown paper run source" in bad.output
+
+
 def _sample_compare():
     paper_report = {
         "start": "2026-01-02",

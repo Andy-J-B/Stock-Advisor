@@ -1086,6 +1086,152 @@ def test_compare_paper_captures_daily_snapshot_and_reports_diff(monkeypatch):
     assert PaperCompareSnapshot.select().count() == 2
 
 
+def test_load_daily_trade_plans_delegates_to_brief(monkeypatch):
+    seen = {}
+
+    def fake_fetch(day):
+        seen["day"] = day
+        return [{"ticker": "AAA.TO", "action": "Buy"}]
+
+    monkeypatch.setattr("src.brief.fetch_trade_plans", fake_fetch)
+    plans = paper.load_daily_trade_plans(date(2026, 2, 5))
+    assert seen["day"] == date(2026, 2, 5)
+    assert plans == [{"ticker": "AAA.TO", "action": "Buy"}]
+
+    injected = paper.load_daily_trade_plans(
+        date(2026, 2, 6), fetcher=lambda day: [{"ticker": "LOCAL", "day": day}]
+    )
+    assert injected == [{"ticker": "LOCAL", "day": date(2026, 2, 6)}]
+
+
+def test_run_paper_trade_plan_source_tracks_daily_plans(monkeypatch):
+    from src import planning
+    from src.database import Transaction
+
+    monkeypatch.setattr(
+        "src.data_client.get_current_prices_batch", lambda tickers: _prices(tickers)
+    )
+    paper.init_paper(
+        account="TRADE_PLAN", cash=10_000.0, trade_date=date(2026, 1, 2)
+    )
+    calls = {}
+
+    def fake_build_context(**kwargs):
+        calls["context_kwargs"] = kwargs
+        return planning.PlanContext(
+            net_worth_cad=10_000.0,
+            cash_cad=10_000.0,
+            fx_usd_cad=1.35,
+            holdings={},
+            account=kwargs.get("account"),
+        )
+
+    def fail_technical(*args, **kwargs):  # pragma: no cover - must not be called
+        raise AssertionError("technical planner must not run for trade-plan source")
+
+    monkeypatch.setattr(planning, "build_context", fake_build_context)
+    monkeypatch.setattr(planning, "plan_tickers", fail_technical)
+
+    loaded = {}
+
+    def plan_loader(day):
+        loaded["day"] = day
+        return [
+            {
+                "ticker": "AAA.TO",
+                "action": "Buy",
+                "price": 50.0,
+                "suggested_shares": 10,
+                "currency": "CAD",
+                "accepted": True,
+            },
+            {"ticker": "BBB.TO", "action": "Hold", "price": 20.0, "suggested_shares": 0},
+            {"ticker": "CCC.TO", "action": "Trim", "price": 10.0, "suggested_shares": 5},
+        ]
+
+    report = paper.run_paper(
+        source="trade-plan",
+        trade_date=date(2026, 2, 5),
+        plan_loader=plan_loader,
+    )
+
+    assert loaded["day"] == date(2026, 2, 5)
+    assert calls["context_kwargs"] == {"account": "TRADE_PLAN"}
+    assert report["account"] == "TRADE_PLAN"
+    assert report["source"] == "trade_plan"
+    assert report["plan_date"] == "2026-02-05"
+    assert report["tickers"] == ["AAA.TO", "BBB.TO", "CCC.TO"]
+    statuses = {item["ticker"]: item["status"] for item in report["executions"]}
+    assert statuses == {
+        "AAA.TO": "executed",
+        "BBB.TO": "ignored",
+        "CCC.TO": "skipped",
+    }
+    buy = report["executions"][0]
+    assert buy["external_id"] == "paper-plan:2026-02-05:AAA.TO:buy"
+    assert report["snapshot"]["net_worth"] > 0
+    assert Account.get_or_none(Account.name == "PAPER") is None
+
+    acc = Account.get(Account.name == "TRADE_PLAN")
+    ledger = Ledger()
+    positions = ledger.get_positions(acc)
+    assert [(p.symbol, float(p.shares)) for p in positions] == [("AAA.TO", 10.0)]
+    txn = Transaction.get_by_id(buy["txn_id"])
+    assert txn.note == "Trade-plan paper Buy"
+    snap = PortfolioSnapshot.get(
+        (PortfolioSnapshot.account == acc)
+        & (PortfolioSnapshot.snapshot_date == "2026-02-05")
+    )
+    assert snap.net_worth_cents > 0
+    assert PortfolioSnapshot.select().where(
+        PortfolioSnapshot.account.is_null(True)
+    ).count() == 0
+
+    again = paper.run_paper(
+        source="trade_plan",
+        trade_date=date(2026, 2, 5),
+        plan_loader=plan_loader,
+    )
+    assert again["executions"][0]["status"] == "duplicate"
+    assert again["executions"][0]["txn_id"] == buy["txn_id"]
+
+
+def test_run_paper_trade_plan_requires_plan_account_and_empty_is_warned(monkeypatch):
+    from src import planning
+
+    with pytest.raises(ValueError, match="paper init --account TRADE_PLAN"):
+        paper.run_paper(source="trade-plan", trade_date=date(2026, 2, 5))
+
+    paper.init_paper(cash=1_000.0)
+    with pytest.raises(ValueError, match="Unknown paper run source"):
+        paper.run_paper(source="not-a-source")
+
+    paper.init_paper(account="TRADE_PLAN", cash=1_000.0)
+    monkeypatch.setattr(
+        "src.data_client.get_current_prices_batch",
+        lambda tickers: _prices(tickers),
+    )
+    monkeypatch.setattr(
+        planning,
+        "build_context",
+        lambda **kwargs: planning.PlanContext(
+            net_worth_cad=1_000.0,
+            cash_cad=1_000.0,
+            holdings={},
+            account=kwargs.get("account"),
+        ),
+    )
+    empty = paper.run_paper(
+        source="trade-plan",
+        trade_date=date(2026, 2, 6),
+        plan_loader=lambda day: [],
+    )
+    assert empty["plans"] == []
+    assert empty["executions"] == []
+    assert empty["warnings"] == ["No daily trade plans found for 2026-02-06."]
+    assert empty["snapshot"]["net_worth"] == pytest.approx(1_000.0)
+
+
 def test_run_paper_remote_watchlist_is_opt_in(monkeypatch):
     from src import planning
 

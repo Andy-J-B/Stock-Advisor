@@ -641,6 +641,37 @@ def test_log_paper_snapshots_scopes_account_and_date(monkeypatch):
     assert portfolio.log_paper_snapshots(account="CAD") is None
 
 
+def test_log_paper_snapshots_isolates_multiple_paper_accounts(monkeypatch):
+    ledger = Ledger()
+    paper_acc = ledger.ensure_account("PAPER", "CAD", kind="paper")
+    ledger.record_deposit(paper_acc, 1_000.0, "CAD", trade_date=date(2026, 1, 2))
+    plan_acc = ledger.ensure_account("TRADE_PLAN", "CAD", kind="paper")
+    ledger.record_deposit(plan_acc, 2_000.0, "CAD", trade_date=date(2026, 1, 2))
+    ledger.record_buy(
+        plan_acc, "AAA.TO", 10, 50.0, currency="CAD", trade_date=date(2026, 1, 3)
+    )
+    monkeypatch.setattr(
+        "src.data_client.get_current_prices_batch",
+        lambda tickers: _prices(tickers),
+    )
+
+    portfolio.log_paper_snapshots(snapshot_date=date(2026, 2, 5))
+
+    rows = {
+        row.account_id: row
+        for row in PortfolioSnapshot.select().where(
+            PortfolioSnapshot.snapshot_date == "2026-02-05",
+            PortfolioSnapshot.account.is_null(False),
+        )
+    }
+    assert set(rows) == {paper_acc.id, plan_acc.id}
+    assert rows[paper_acc.id].net_worth_cents == 100_000
+    assert rows[plan_acc.id].net_worth_cents == 250_000
+    assert PortfolioSnapshot.select().where(
+        PortfolioSnapshot.account.is_null(True)
+    ).count() == 0
+
+
 def test_run_paper_dry_run_does_not_execute_or_log(monkeypatch):
     from src import planning
 

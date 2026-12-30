@@ -504,22 +504,24 @@ def log_paper_snapshots(
         accounts = [acc for acc in accounts if acc.name == wanted]
     if not accounts:
         return None
-    if snap is None:
-        paper_snap = snapshot(
-            account_kind="paper",
-            account=accounts[0].name if len(accounts) == 1 else None,
-        )
-    else:
-        paper_snap = snap
     if snapshot_date is None:
         day = date.today().isoformat()
     elif hasattr(snapshot_date, "isoformat"):
         day = snapshot_date.isoformat()[:10]
     else:
         day = str(snapshot_date)[:10]
+    if snap is None:
+        # Build a scoped snapshot per account so multiple paper strategies
+        # (e.g. PAPER plus TRADE_PLAN) never record each other's holdings/value.
+        last_snap = None
+        for acc in accounts:
+            paper_snap = snapshot(account_kind="paper", account=acc.name)
+            _write_account_snapshot(acc, paper_snap, day)
+            last_snap = paper_snap
+        return last_snap
     for acc in accounts:
-        _write_account_snapshot(acc, paper_snap, day)
-    return paper_snap
+        _write_account_snapshot(acc, snap, day)
+    return snap
 
 
 def log_net_worth(snap: dict | None = None):

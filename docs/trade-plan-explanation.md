@@ -106,7 +106,34 @@ estimate:
 - **Tax note:** when enabled, shows the highest-cost (HIFO) open lot and an
   estimated gain/loss.
 
-## 5. What the `TRADE_PLAN` paper account follows
+## 5. What each paper account tracks: `PAPER` vs `TRADE_PLAN`
+
+Both accounts use the same paper ledger, execution rules, costs and daily
+snapshots. The difference is where their trade plans come from.
+
+### `PAPER` — default `--source technical`
+
+`PAPER` runs the deterministic planner itself on every paper run:
+
+- **Universe:** its own paper holdings + local watchlist (plus the
+  Supabase-mirrored remote watchlist in CI with `--remote-watchlist`), or
+  explicit `--tickers`.
+- **Portfolio context:** `planning.build_context(account="PAPER")`, so net
+  worth, cash, holdings and sector exposure are the `PAPER` account's own.
+- **Plans:** calls `planning.plan_tickers(...)` fresh each run. It does not
+  read the nightly brief's composite scores or persisted `trade_plans`.
+- **Actions:** generic planner output without conviction input. Unheld names
+  default to `Buy`, held names `Hold`, and overweight names `Trim`; earnings
+  blackout, sizing, risk, sector and cash limits still apply.
+- **What it tests:** “What if I ran the generic deterministic planner on my
+  watchlist/holdings in a paper account?”
+
+Note: `PAPER` is labelled “Paper (technical)” in the dashboard, but it is not
+purely technical-indicator driven. It still uses ATR stops, analyst targets,
+earnings dates, etc. The key distinction is that it does not consume the
+nightly brief's composite scores or published trade plans.
+
+### `TRADE_PLAN` — `--source trade-plan`
 
 The nightly brief persists the day's plans to Supabase `trade_plans`
 (`python main.py brief --persist`), including ticker, action, price, currency,
@@ -120,18 +147,41 @@ python main.py paper status --account TRADE_PLAN
 python main.py paper compare --account TRADE_PLAN
 ```
 
-Important nuance: the daily plans are generated against the **real portfolio**
-(net worth, holdings, cash, sector exposure), so `suggested_shares` is what the
-real planner recommended. The `TRADE_PLAN` paper account does **not** re-size
-the plans for its own portfolio. It follows the planned share quantities using
-its own virtual cash: it buys the planned shares when affordable, trims only
-what it holds, and skips a buy if paper cash is insufficient.
+- **Universe:** whatever the nightly brief selected (normally up to 5 most
+  actionable names); `--tickers` is ignored for this source.
+- **Selection logic:** brief multi-factor scores (sentiment, technical, ML,
+  analyst) plus overexposed/negative-conviction holdings first, then the
+  highest-conviction names.
+- **Actions:** `Buy` / `Add` / `Trim` / `Avoid` / `Hold` / `Watch` based on the
+  brief's conviction and recommendation.
+- **Portfolio context:** the daily plans are generated against the **real
+  portfolio** snapshot (net worth, holdings, cash, sector exposure), so
+  `suggested_shares` is what the real planner recommended. The `TRADE_PLAN`
+  paper account does **not** re-size the plans for its own portfolio. It
+  follows the planned share quantities using its own virtual cash: it buys the
+  planned shares when affordable, trims only what it holds, and skips a buy if
+  paper cash is insufficient.
+- **What it tests:** “What if I actually followed the daily Trade Plans shown
+  in the dashboard/newsletter?”
+- If the day's brief has no persisted plans, `TRADE_PLAN` records no trades and
+  warns.
+
+### Shared execution and identifiers
+
+| | `PAPER` | `TRADE_PLAN` |
+|---|---|---|
+| External ID prefix | `paper:<date>:<ticker>:<action>` | `paper-plan:<date>:<ticker>:<action>` |
+| Transaction note prefix | `Paper shadow` | `Trade-plan paper` |
+| Plan date in run output | `null` | trade date |
+| Ledger isolation | Paper-only snapshots, never real portfolio | Paper-only snapshots, never real portfolio |
 
 Fills use the paper cost model (10 bps commission, 5 bps slippage, 10 bps FX
-spread on cross-currency trades by default), and each trade has a deterministic
-`paper-plan:<date>:<ticker>:<action>` external ID so reruns are idempotent. See
-the main README's paper-trading section for the full execution and comparison
-details.
+spread on cross-currency trades by default), and the deterministic external IDs
+make reruns idempotent. The dashboard comparison therefore answers two
+separate questions: is the generic planner on the watchlist beating
+real/benchmark (`PAPER`), and is following the daily brief's trade plans
+beating real/benchmark (`TRADE_PLAN`)? See the main README's paper-trading
+section for the full execution and comparison details.
 
 ## 6. Validation and caveats
 

@@ -775,6 +775,121 @@ with tabs[1]:
     except Exception as e:
         st.warning(f"Performance calculation error: {e}")
 
+    st.divider()
+    st.subheader("Strategy Comparison — Real vs Paper vs Trade Plan")
+    try:
+        from src.paper_comparison import load_strategy_comparison
+
+        comparison = load_strategy_comparison(engine)
+        warnings = comparison.get("warnings") or []
+        if not comparison.get("available"):
+            st.info(
+                "Strategy comparison needs at least two shared daily snapshots "
+                "for the real portfolio and paper accounts. Run the paper "
+                "cycle (`paper run` / `paper compare`) on two or more days; "
+                "shared paper tables are written when Supabase REST is configured."
+            )
+            for warning in warnings:
+                st.caption(f"⚠ {warning}")
+        else:
+            st.caption(
+                f"Common window: {comparison['start']} → {comparison['end']} "
+                f"({comparison['days']} days) · benchmark "
+                f"{comparison['benchmark_symbol']} · both series aligned to the "
+                "latest strategy start and earliest common end."
+            )
+            if comparison.get("leader_label"):
+                st.success(
+                    f"Best total return over this window: "
+                    f"**{comparison['leader_label']}**"
+                )
+            rows = []
+            for row in comparison.get("strategies") or []:
+                rows.append(
+                    {
+                        "Strategy": row["label"],
+                        "Total return (TWR)": row.get("total_return"),
+                        "XIRR": row.get("xirr"),
+                        "Max drawdown": row.get("max_drawdown"),
+                        "Excess vs benchmark": row.get("excess_return"),
+                        "vs real": row.get("vs_real"),
+                        "Net P&L (CAD)": row.get("net_pnl_cad"),
+                        "Snapshots": row.get("data_points"),
+                    }
+                )
+            bench = comparison.get("benchmark")
+            if bench:
+                rows.append(
+                    {
+                        "Strategy": f"Benchmark ({bench.get('label')})",
+                        "Total return (TWR)": bench.get("total_return"),
+                        "XIRR": None,
+                        "Max drawdown": bench.get("max_drawdown"),
+                        "Excess vs benchmark": None,
+                        "vs real": None,
+                        "Net P&L (CAD)": None,
+                        "Snapshots": bench.get("data_points"),
+                    }
+                )
+
+            def _pct(value):
+                return "—" if value is None else f"{float(value) * 100.0:+.2f}%"
+
+            def _money(value):
+                return "—" if value is None else f"${float(value):,.2f}"
+
+            for row in rows:
+                row["Total return (TWR)"] = _pct(row["Total return (TWR)"])
+                row["XIRR"] = _pct(row["XIRR"])
+                row["Max drawdown"] = (
+                    "—"
+                    if row["Max drawdown"] is None
+                    else f"{float(row['Max drawdown']) * 100.0:.2f}%"
+                )
+                row["Excess vs benchmark"] = _pct(row["Excess vs benchmark"])
+                row["vs real"] = _pct(row["vs real"])
+                row["Net P&L (CAD)"] = _money(row["Net P&L (CAD)"])
+            st.dataframe(pd.DataFrame(rows), use_container_width=True)
+
+            chart = comparison.get("chart") or {}
+            chart_dates = chart.get("dates") or []
+            if chart_dates:
+                fig = go.Figure()
+                for series in chart.get("series") or []:
+                    is_bench = series.get("key") == "BENCHMARK"
+                    fig.add_trace(
+                        go.Scatter(
+                            x=chart_dates,
+                            y=series.get("values") or [],
+                            mode="lines",
+                            name=series.get("label") or series.get("key"),
+                            line={
+                                "dash": "dash" if is_bench else "solid",
+                                "width": 2,
+                            },
+                            connectgaps=True,
+                        )
+                    )
+                fig.update_layout(
+                    title="Cumulative return over common window (%)",
+                    yaxis_title="Return (%)",
+                    hovermode="x unified",
+                    height=420,
+                )
+                fig.update_xaxes(
+                    **date_category_axis(chart_dates, max_ticks=8)
+                )
+                st.plotly_chart(fig, use_container_width=True)
+            for warning in warnings:
+                st.caption(f"⚠ {warning}")
+            st.caption(
+                "Paper strategies use the same deterministic plans, sizing and "
+                "cost assumptions as the real planner; comparison is a forward "
+                "test to decide whether to adopt a strategy, not financial advice."
+            )
+    except Exception as e:
+        st.warning(f"Paper strategy comparison error: {e}")
+
 with tabs[2]:
     st.header("Performance vs Benchmark")
     try:

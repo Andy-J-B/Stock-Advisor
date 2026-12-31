@@ -195,6 +195,14 @@ python main.py paper compare --account TRADE_PLAN
   setting. Use `paper sync` for an explicit pull+push (or `--pull-only` /
   `--push-only`); sync is best-effort and a no-op when REST credentials are
   absent or `STOCK_ADVISOR_NO_SYNC=1`.
+- **Dashboard strategy comparison** — the dashboard **Performance** tab adds a
+  **Strategy Comparison** section (and cumulative-return chart) over the same
+  common calendar window for the real portfolio, `PAPER` (technical shadow),
+  `TRADE_PLAN` (daily trade-plan follower) and the benchmark. It reads the
+  shared `paper_accounts` / `paper_snapshots` / `paper_settings` tables
+  (archived paper accounts excluded), aligns TWR/XIRR/drawdown/net P&L and shows
+  excess return vs benchmark and vs real, so you can judge whether either paper
+  strategy is worth adopting instead of the current real planner.
 - **`paper alerts`** evaluates the same active alert rules (ticker levels from
   paper-scoped plans, concentration from the paper snapshot, drawdown from the
   paper equity curve) with the same market-hours guard and quote/history
@@ -856,6 +864,7 @@ GitHub Actions nightly-brief workflow (see below):
 - Score distribution histogram and a Biggest Movers panel for the selected day
 - Per-ticker history line chart (composite + all 4 components over time), plus a component breakdown area chart
 - **Risk Limits** tab: actual-weight concentration (top 1/5/10, HHI, effective holdings), sector/country/currency/asset-type exposure bars (cash included), daily-return correlation heatmap with correlated clusters, regression beta, estimated loss on a −10% market move, actual-weight VaR/CVaR, net-worth drawdown, historical/hypothetical stress table with assumptions, limit breach status and data warnings.
+- **Performance** tab: real portfolio TWR/benchmark analysis plus **Strategy Comparison** — common-window table and cumulative-return chart comparing real, `PAPER`, `TRADE_PLAN` and benchmark with TWR, XIRR, max drawdown, net P&L, excess vs benchmark and vs real. Uses the shared `paper_*` tables, excludes archived paper accounts and degrades to an explanatory empty state until at least two shared daily snapshots exist.
 - **Trade Plans** tab: the selected day's persisted P0.2 action plans — summary metrics (plans, buy/add, trim/avoid, suggested size), ranked table (action, entry zone, stop, targets, suggested shares/size, risk, R:R, warnings) and expandable plan details (basis, conviction, earnings, thesis, invalidation, tax note and data warnings). Shows a hint to rerun `sql/supabase_brief.sql` if the table is missing.
 - **Top Buys** tab: the selected day's multi-factor screen — summary metrics, score bar chart, ranked table (pillar scores, upside, coverage, risk penalty), expandable score drivers/risk flags, and the AI investment case. Falls back to the latest saved screen when the selected date has none.
 - **Stock Status** tab: the selected day's market-leaders snapshot — summary metrics (names, average distance from ATH/upside, Strong Buy count), group filter, distance-from-ATH bar chart, ranked table (market cap, P/E, 52-week range, ATH, consensus, upside), and expandable analyst breakdowns. Falls back to the latest saved snapshot when the selected date has none.

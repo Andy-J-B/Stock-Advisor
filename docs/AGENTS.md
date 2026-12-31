@@ -54,6 +54,7 @@ Never edit committed runtime data under `data/`.
 | `src/portfolio.py` | Compatibility facade over the ledger plus FX conversion and Supabase auto-sync. |
 | `src/paper.py` | Paper/shadow account lifecycle, plan execution (technical and daily `TRADE_PLAN` source), status, compare/diff capture and paper alerts; pulls/pushes shared state around commands. |
 | `src/paper_sync.py` | Shared paper state in Supabase (`paper_accounts`, `paper_snapshots`, `paper_compare_snapshots`, `paper_settings`) with offline fallback and local-vs-remote merge rules. |
+| `src/paper_comparison.py` | Dashboard strategy comparison over a common window: real portfolio vs active paper accounts (`PAPER`, `TRADE_PLAN`) vs benchmark, with TWR/XIRR/drawdown/net P&L and best-effort Supabase loading. |
 | `src/config.py`, `src/setup.py` | Risk-allocation settings and first-run seeding. |
 | `src/data_client.py` | yfinance/FMP/Finnhub/FX calls + TTL caching + batch fetching. |
 | `src/alpha_vantage.py` | Alpha Vantage client (news sentiment, fundamentals, technicals, movers). |
@@ -194,7 +195,10 @@ When adding a command:
 
 - `dashboard.py` reads Postgres history tables; it must not read/write the
   local ledger. Its sidebar trigger uses `src/github_dispatch.py` and the
-  `GITHUB_REPO` / `GITHUB_DISPATCH_TOKEN` secrets.
+  `GITHUB_REPO` / `GITHUB_DISPATCH_TOKEN` secrets. The Performance tab's
+  strategy comparison lives in `src/paper_comparison.py`: keep pure computation
+  separate from the best-effort loader, align every strategy to a shared
+  window, and exclude archived paper accounts (`kind != 'paper'`).
 - `src/newsletter.py` renders HTML and sends SMTP; preview/fallback must work
   without credentials. The optional watchlist-zones section is built
   best-effort with `limit=10` and omitted when empty.

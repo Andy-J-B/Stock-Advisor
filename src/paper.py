@@ -235,6 +235,26 @@ def _archive_paper_account(acc: Account) -> str:
     return candidate
 
 
+def _pull_paper_sync(account: str | None = None) -> None:
+    """Best-effort hydrate shared paper state from Supabase before a command."""
+    try:
+        from src import paper_sync
+
+        paper_sync.pull_paper_state(account=account)
+    except Exception as exc:  # noqa: BLE001 - offline/local use must keep working
+        log.warning("Could not pull shared paper state: %s", exc)
+
+
+def _push_paper_sync(account: str | None = None) -> None:
+    """Best-effort publish local paper state after a mutating command."""
+    try:
+        from src import paper_sync
+
+        paper_sync.push_paper_state(account=account)
+    except Exception as exc:  # noqa: BLE001 - offline/local use must keep working
+        log.warning("Could not push shared paper state: %s", exc)
+
+
 def init_paper(
     account: str | None = None,
     *,
@@ -252,6 +272,8 @@ def init_paper(
     """
     from src.ledger import Ledger
 
+    name = (account or DEFAULT_PAPER_ACCOUNT).strip().upper()
+    _pull_paper_sync(name)
     settings = load_paper_settings()
     if benchmark:
         settings = update_paper_settings({"paper_benchmark": benchmark})
@@ -295,6 +317,7 @@ def init_paper(
         note="Paper virtual starting cash",
         external_id=f"paper-init:{acc.name}",
     )
+    _push_paper_sync()
     return {
         "account": acc.name,
         "created": True,
@@ -825,6 +848,7 @@ def run_paper(
     trade_iso = _trade_date_iso(trade_date)
     trade_day = date.fromisoformat(trade_iso)
     warnings: list[str] = []
+    _pull_paper_sync(account)
     if run_source == RUN_SOURCE_TRADE_PLAN:
         wanted = (account or DEFAULT_PLAN_PAPER_ACCOUNT).strip().upper()
         acc = get_paper_account(wanted)
@@ -898,6 +922,7 @@ def run_paper(
                 )
             except Exception as exc:  # noqa: BLE001 - snapshot logging is best effort
                 log.warning("Could not log paper snapshot: %s", exc)
+        _push_paper_sync(acc.name)
     return {
         "account": acc.name,
         "source": run_source,
@@ -961,6 +986,7 @@ def paper_status(
     *,
     snap: Mapping[str, Any] | None = None,
     today: date | None = None,
+    _sync: bool = True,
 ) -> dict[str, Any]:
     """Current paper portfolio state, track record length and eligibility.
 
@@ -970,6 +996,8 @@ def paper_status(
     from src import performance_report as report
     from src.database import init_db
 
+    if _sync:
+        _pull_paper_sync(account)
     settings = load_paper_settings()
     init_db()
     acc = get_paper_account(account)
@@ -1283,13 +1311,14 @@ def compare_paper(
     """
     from src import performance_report as report
 
+    _pull_paper_sync(account)
     acc = _paper_account_or_raise(account)
     settings = load_paper_settings()
     bench = (benchmark or settings["paper_benchmark"] or DEFAULT_PAPER_BENCHMARK)
     bench = str(bench).strip().upper()
     today_date = today or date.today()
     requested_start = report.resolve_start(since, period, today=today_date)
-    status = paper_status(account=acc.name, today=today_date)
+    status = paper_status(account=acc.name, today=today_date, _sync=False)
     paper_start = (
         date.fromisoformat(status["start_date"]) if status.get("start_date") else None
     )
@@ -1396,6 +1425,8 @@ def compare_paper(
         "captured_on": captured_iso,
     }
     result["diff"] = diff
+    if capture:
+        _push_paper_sync(acc.name)
     return result
 
 
@@ -1448,6 +1479,7 @@ def paper_alerts(
     paper-scoped plan levels.  It never persists alert events, updates real
     rule cooldowns, or sends notifications.
     """
+    _pull_paper_sync(account)
     acc = _paper_account_or_raise(account)
     from src import alerts
     from src import performance_report as report

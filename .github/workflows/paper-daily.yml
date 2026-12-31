@@ -84,9 +84,17 @@ jobs:
         run: pip install -r requirements.txt
 
       - name: Initialize paper account
+        env:
+          DATABASE_URL: ${{ secrets.SUPABASE_DB_URL }}
+          DATABASE_REST_URL: ${{ secrets.SUPABASE_REST_URL }}
+          SUPABASE_PUBLISHABLE_KEY: ${{ secrets.SUPABASE_PUBLISHABLE_KEY }}
         run: python main.py paper init --json > paper-init.json
 
       - name: Initialize trade-plan paper account
+        env:
+          DATABASE_URL: ${{ secrets.SUPABASE_DB_URL }}
+          DATABASE_REST_URL: ${{ secrets.SUPABASE_REST_URL }}
+          SUPABASE_PUBLISHABLE_KEY: ${{ secrets.SUPABASE_PUBLISHABLE_KEY }}
         run: python main.py paper init --account TRADE_PLAN --json > paper-plan-init.json
 
       - name: Run daily paper shadow cycle

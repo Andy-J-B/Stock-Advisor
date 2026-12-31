@@ -5961,6 +5961,87 @@ def paper_alerts_cmd(
     )
 
 
+@paper_app.command("sync")
+def paper_sync_cmd(
+    account: Optional[str] = typer.Option(
+        None, "--account", "-a", help="Limit sync to one paper account."
+    ),
+    pull_only: bool = typer.Option(
+        False, "--pull-only", help="Only hydrate local state from Supabase."
+    ),
+    push_only: bool = typer.Option(
+        False, "--push-only", help="Only publish local state to Supabase."
+    ),
+    as_json: bool = typer.Option(False, "--json", help="Emit machine-readable JSON."),
+):
+    """Sync paper accounts, snapshots and compare captures with Supabase."""
+    from src import paper_sync
+
+    if pull_only and push_only:
+        console.print("[red]Choose at most one of --pull-only / --push-only.[/red]")
+        raise typer.Exit(code=1)
+    try:
+        if pull_only:
+            result = {
+                "account": account.strip().upper() if account else None,
+                "pulled": paper_sync.pull_paper_state(account=account),
+                "pushed": None,
+            }
+        elif push_only:
+            result = {
+                "account": account.strip().upper() if account else None,
+                "pulled": None,
+                "pushed": paper_sync.push_paper_state(account=account),
+            }
+        else:
+            result = paper_sync.sync_paper_state(account=account)
+    except Exception as exc:  # noqa: BLE001 - report sync failures cleanly
+        console.print(f"[red]Paper sync failed: {exc}[/red]")
+        raise typer.Exit(code=1) from None
+
+    if as_json:
+        typer.echo(json.dumps(result, indent=2, default=str))
+        return
+
+    table = Table(title="Paper Sync (Supabase)", border_style="bright_blue")
+    table.add_column("Direction", style="bold cyan")
+    table.add_column("Enabled")
+    table.add_column("Accounts", justify="right")
+    table.add_column("Snapshots", justify="right")
+    table.add_column("Compares", justify="right")
+    table.add_column("Settings", justify="right")
+    table.add_column("Notes")
+    for label, key in (("Pull", "pulled"), ("Push", "pushed")):
+        block = result.get(key)
+        if not block:
+            continue
+        notes = []
+        if block.get("reason"):
+            notes.append(str(block["reason"]))
+        if block.get("kept_local"):
+            notes.append("kept local: " + ", ".join(block["kept_local"]))
+        for error in block.get("errors") or []:
+            notes.append(f"error: {error}")
+        table.add_row(
+            label,
+            "yes" if block.get("enabled") else "no",
+            str(block.get("accounts", 0)),
+            str(block.get("snapshots", 0)),
+            str(block.get("compares", 0)),
+            str(block.get("settings", 0)),
+            "; ".join(notes) or "—",
+        )
+    console.print(table)
+    if not any(
+        (result.get(key) or {}).get("enabled") for key in ("pulled", "pushed")
+    ):
+        console.print(
+            "[dim]Supabase paper sync is disabled or not configured "
+            "(DATABASE_REST_URL / SUPABASE_PUBLISHABLE_KEY). Local state is "
+            "unchanged.[/dim]"
+        )
+
+
 @paper_app.command("config")
 def paper_config_cmd(
     virtual_cash: Optional[float] = typer.Option(

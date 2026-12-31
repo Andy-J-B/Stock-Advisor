@@ -52,7 +52,8 @@ Never edit committed runtime data under `data/`.
 | `src/ledger.py` | Append-only ledger, buys/sells/dividends/splits/transfers, lots, realized P&L, lot corrections, reconciliation. |
 | `src/migrations/` | Versioned schema migrations (`m001`…`m007`) and runner/backups. |
 | `src/portfolio.py` | Compatibility facade over the ledger plus FX conversion and Supabase auto-sync. |
-| `src/paper.py` | Paper/shadow account lifecycle, plan execution (technical and daily `TRADE_PLAN` source), status, compare/diff capture and paper alerts. |
+| `src/paper.py` | Paper/shadow account lifecycle, plan execution (technical and daily `TRADE_PLAN` source), status, compare/diff capture and paper alerts; pulls/pushes shared state around commands. |
+| `src/paper_sync.py` | Shared paper state in Supabase (`paper_accounts`, `paper_snapshots`, `paper_compare_snapshots`, `paper_settings`) with offline fallback and local-vs-remote merge rules. |
 | `src/config.py`, `src/setup.py` | Risk-allocation settings and first-run seeding. |
 | `src/data_client.py` | yfinance/FMP/Finnhub/FX calls + TTL caching + batch fetching. |
 | `src/alpha_vantage.py` | Alpha Vantage client (news sentiment, fundamentals, technicals, movers). |

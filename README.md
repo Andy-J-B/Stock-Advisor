@@ -89,7 +89,7 @@ Without `GEMINI_API_KEY`, commands fall back to locally-computed analysis.
 | `reconcile [--account]`                        | Verify cash, positions and lots against the ledger |
 | `migrate-db [--drop-legacy]`                   | Apply migrations / drop archived `legacy_*` tables |
 | `import-csv FILE [--account]`                  | Import broker transactions idempotently via `external_id` |
-| `paper <action> [...]`                         | Paper trading / shadow portfolio: `init`, `status`, `run`, `compare`, `alerts`, `config` |
+| `paper <action> [...]`                         | Paper trading / shadow portfolio: `init`, `status`, `run`, `compare`, `sync`, `alerts`, `config` |
 
 ### Paper trading / shadow portfolio (`paper`)
 
@@ -111,6 +111,7 @@ python main.py paper status [--account PAPER] [--require-eligible] [--json]
 python main.py paper run [--account NAME] [--source technical|trade-plan] [--tickers NVDA,MSFT.TO] [--no-watchlist] [--remote-watchlist] [--dry-run] [--ignore-earnings] [--date 2026-01-02]
 python main.py paper compare [--account PAPER] [--since 2026-01-01] [--period 1y] [--benchmark VFV.TO] [--capture/--no-capture] [--json]
 python main.py paper alerts [--account PAPER] [--now 2026-06-15T15:00:00Z] [--json]
+python main.py paper sync [--account NAME] [--pull-only|--push-only] [--json]
 python main.py paper config [--virtual-cash 100000] [--benchmark VFV.TO] [--min-days 90] [--commission-bps 10] [--slippage-bps 5] [--fx-spread-bps 10]
 
 # Dedicated account that follows the nightly brief's daily trade plans
@@ -168,8 +169,9 @@ python main.py paper compare --account TRADE_PLAN
   capture in place, and `--no-capture` computes the diff without saving.
 - **Daily schedule** — `.github/workflows/paper-daily.yml` runs weekdays after
   the US/TSX close (22:23 UTC) through the same NYSE/TSX trading-day guard,
-  restores/saves `data/portfolio.db` with the Actions cache so the paper ledgers
-  and compare baselines survive ephemeral runners, initializes both `PAPER` and
+  shares paper accounts, snapshots, compare baselines and settings through the
+  Supabase `paper_*` tables (with the Actions cache kept as an additional
+  fallback), initializes both `PAPER` and
   `TRADE_PLAN`, runs the technical `paper run --remote-watchlist` and the
   trade-plan `paper run --account TRADE_PLAN --source trade-plan`, then captures
   both `paper compare` diffs, writes both metric/diff tables plus the day's
@@ -179,6 +181,20 @@ python main.py paper compare --account TRADE_PLAN
   `tickers`; set the optional `PAPER_TICKERS` repo variable to override the
   technical watchlist. Locally, schedule the same cycle after close, e.g.:
   `15 18 * * 1-5 cd /path/to/Stock-Advisor && .venv/bin/python main.py paper init && .venv/bin/python main.py paper init --account TRADE_PLAN && .venv/bin/python main.py paper run && .venv/bin/python main.py paper run --account TRADE_PLAN --source trade-plan && .venv/bin/python main.py paper compare && .venv/bin/python main.py paper compare --account TRADE_PLAN`.
+- **Shared local/CI state** — paper accounts, daily snapshots, compare captures
+  and paper settings are mirrored to Supabase (`paper_accounts`,
+  `paper_snapshots`, `paper_compare_snapshots`, `paper_settings`; run
+  `sql/supabase_brief.sql` once). `paper init`, `paper run`, `paper compare`,
+  `paper status` and `paper alerts` pull remote paper state before acting and
+  mutating commands push it back, so local and the scheduled GitHub Actions
+  runner converge on one paper ledger instead of maintaining separate accounts.
+  Remote state is adopted when it has newer transactions; offline local
+  transactions are preserved and pushed on the next sync. The real portfolio
+  mirrors are never touched. Paper settings hydrate only when the local DB has
+  no explicit paper overrides, so a local `paper config` becomes the shared
+  setting. Use `paper sync` for an explicit pull+push (or `--pull-only` /
+  `--push-only`); sync is best-effort and a no-op when REST credentials are
+  absent or `STOCK_ADVISOR_NO_SYNC=1`.
 - **`paper alerts`** evaluates the same active alert rules (ticker levels from
   paper-scoped plans, concentration from the paper snapshot, drawdown from the
   paper equity curve) with the same market-hours guard and quote/history

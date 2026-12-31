@@ -847,3 +847,97 @@ create policy "allow update" on watchlist_zones
     for update using (true) with check (true);
 create policy "allow delete" on watchlist_zones
     for delete using (true);
+
+-- ---------------------------------------------------------------------------
+-- Shared paper-trading state (written by `main.py paper ...` via src/paper_sync)
+-- ---------------------------------------------------------------------------
+-- Local machines and the scheduled GitHub Actions runner each have their own
+-- SQLite ledger.  These tables hold the canonical shared paper state so both
+-- converge on the same paper accounts, daily snapshots and compare captures.
+-- Real-portfolio tables above remain untouched by paper sync.
+
+create table if not exists paper_accounts (
+    account              text primary key,
+    currency             text not null default 'CAD',
+    kind                 text not null default 'paper',
+    cost_basis_method    text not null default 'fifo',
+    initial_cash_cents   bigint not null default 0,
+    opened_at            text,
+    is_active            boolean not null default true,
+    created_at           text,
+    state                jsonb not null default '{}'::jsonb,
+    updated_at           timestamptz not null default now()
+);
+
+create table if not exists paper_snapshots (
+    account              text not null,
+    snapshot_date        date not null,
+    net_worth_cents      bigint not null default 0,
+    invested_cents       bigint not null default 0,
+    cash_cents           bigint not null default 0,
+    cost_basis_cents     bigint not null default 0,
+    day_change_cents     bigint not null default 0,
+    fx_rate_e8           bigint not null default 100000000,
+    holdings             jsonb not null default '[]'::jsonb,
+    created_at           text,
+    updated_at           timestamptz not null default now(),
+    primary key (account, snapshot_date)
+);
+create index if not exists idx_paper_snapshots_date
+    on paper_snapshots (snapshot_date);
+
+create table if not exists paper_compare_snapshots (
+    account              text not null,
+    captured_on          date not null,
+    report_end           date,
+    benchmark            text,
+    payload              jsonb not null default '{}'::jsonb,
+    captured_at          text,
+    updated_at           timestamptz not null default now(),
+    primary key (account, captured_on)
+);
+create index if not exists idx_paper_compare_captured_on
+    on paper_compare_snapshots (captured_on);
+
+create table if not exists paper_settings (
+    key                  text primary key,
+    value                text,
+    updated_at           timestamptz not null default now()
+);
+
+alter table paper_accounts          enable row level security;
+alter table paper_snapshots         enable row level security;
+alter table paper_compare_snapshots enable row level security;
+alter table paper_settings          enable row level security;
+
+create policy "allow read" on paper_accounts for select using (true);
+create policy "allow write" on paper_accounts
+    for insert with check (true);
+create policy "allow update" on paper_accounts
+    for update using (true) with check (true);
+create policy "allow delete" on paper_accounts
+    for delete using (true);
+
+create policy "allow read" on paper_snapshots for select using (true);
+create policy "allow write" on paper_snapshots
+    for insert with check (true);
+create policy "allow update" on paper_snapshots
+    for update using (true) with check (true);
+create policy "allow delete" on paper_snapshots
+    for delete using (true);
+
+create policy "allow read" on paper_compare_snapshots for select using (true);
+create policy "allow write" on paper_compare_snapshots
+    for insert with check (true);
+create policy "allow update" on paper_compare_snapshots
+    for update using (true) with check (true);
+create policy "allow delete" on paper_compare_snapshots
+    for delete using (true);
+
+create policy "allow read" on paper_settings for select using (true);
+create policy "allow write" on paper_settings
+    for insert with check (true);
+create policy "allow update" on paper_settings
+    for update using (true) with check (true);
+create policy "allow delete" on paper_settings
+    for delete using (true);

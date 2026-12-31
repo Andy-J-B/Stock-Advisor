@@ -22,7 +22,7 @@ from src.database import (
 )
 from src.instruments import infer_currency
 from src.ledger import Ledger, Position
-from src.money import from_cents, to_cents, to_e8
+from src.money import from_cents, to_cents, to_e8, utc_now_iso
 from src.paper import is_paper_account, paper_accounts, real_accounts
 
 _ONE_E8 = 100_000_000
@@ -458,6 +458,7 @@ def _write_account_snapshot(acc: Account, snap: dict, today: str) -> None:
     snapshot_row.cost_basis_cents = to_cents(cost)
     snapshot_row.day_change_cents = to_cents(day)
     snapshot_row.fx_rate_e8 = fx_e8
+    snapshot_row.created_at = utc_now_iso()
     snapshot_row.save()
 
     total_value = invested or 1.0

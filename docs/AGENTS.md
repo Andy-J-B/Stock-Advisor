@@ -251,8 +251,13 @@ When adding a command:
   symbols (`ticker_map.us_candidate_tickers`) while keeping the original
   CDR ticker/currency for positions, weights and exposure.
 - Holiday guard: nightly jobs and the CLI `--persist` commands are gated on
-  both NYSE and TSX being open (`src/market_calendar.py`). Manual bypass is
-  `--force` (CLI) or `force: true` (`workflow_dispatch`).
+  both NYSE and TSX being open (`src/market_calendar.py`). Default "today" is
+  `market_calendar.market_today()` on the NYSE/TSX Eastern clock
+  (`America/New_York`), never the runner's UTC date — CI after 00:00 UTC must
+  still treat the current Eastern session as today and stamp persisted
+  `run_date`s with the market date. Use `market_today()` for new nightly date
+  defaults rather than `date.today()`. Manual bypass is `--force` (CLI) or
+  `force: true` (`workflow_dispatch`).
 - Bad run cleanup: `python main.py purge-date YYYY-MM-DD [--dry-run] [--yes]`
   deletes date-keyed Supabase rows in one Postgres transaction
   (`src/supabase_maintenance.py`); current-state mirrors are untouched.

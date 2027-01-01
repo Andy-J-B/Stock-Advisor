@@ -756,7 +756,10 @@ to your webhook. A fast `guard` job checks the NYSE and
 TSX calendars (`src/market_calendar.py`, via `exchange_calendars`) and skips
 every nightly job on weekends and exchange holidays (Christmas, Good Friday,
 Thanksgiving, Canada Day, Boxing Day, etc.) so a stale-price brief is never
-persisted. Manual `workflow_dispatch` runs accept `force: true` to bypass the
+persisted. The guard and nightly `run_date`s use the NYSE/TSX Eastern clock
+(`America/New_York`), not the UTC runner date, so a run after midnight UTC on
+a still-open Eastern trading day is not skipped or mislabeled as tomorrow.
+Manual `workflow_dispatch` runs accept `force: true` to bypass the
 guard; the CLI `--persist` commands also refuse non-trading days unless
 `--force` is passed. The `--evaluate` step stores price bars and forward
 outcomes for the track record. A follow-up `top-buys` job runs `python main.py

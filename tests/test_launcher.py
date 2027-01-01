@@ -47,6 +47,10 @@ def test_paper_group_has_dedicated_section_and_examples():
     assert by_key["lots"].group == "Portfolio"
     assert by_key["dividend"].group == "Portfolio"
     assert "paper run --account TRADE_PLAN --source trade-plan" in EXAMPLES["paper"]
+    assert (
+        "paper run --account PREDICTIONS --source predictions"
+        in EXAMPLES["paper"]
+    )
     assert "paper compare --account TRADE_PLAN" in EXAMPLES["paper"]
     assert "paper" in NEW_COMMANDS
 

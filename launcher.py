@@ -101,8 +101,8 @@ GROUPS: dict[str, list[str]] = {
 # Compact menu descriptions for command groups (Typer sub-apps).
 GROUP_DESCRIPTIONS: dict[str, str] = {
     "paper": (
-        "Paper trading / shadow portfolio: init, status, run (technical or "
-        "trade-plan source), compare, alerts, config."
+        "Paper trading / shadow portfolio: init, status, run (technical, "
+        "trade-plan or predictions source), compare, alerts, config."
     ),
     "lots": "List tax lots and correct estimated/legacy lot dates or cost basis.",
     "dividend": "Record and list actual cash dividends.",
@@ -203,9 +203,11 @@ EXAMPLES: dict[str, str] = {
     "paper": (
         "paper init --account PAPER\n"
         "paper init --account TRADE_PLAN\n"
+        "paper init --account PREDICTIONS\n"
         "paper status --account TRADE_PLAN\n"
         "paper run --account PAPER --remote-watchlist\n"
         "paper run --account TRADE_PLAN --source trade-plan\n"
+        "paper run --account PREDICTIONS --source predictions\n"
         "paper compare --account TRADE_PLAN\n"
         "paper alerts --account PAPER\n"
         "paper config --benchmark VFV.TO"

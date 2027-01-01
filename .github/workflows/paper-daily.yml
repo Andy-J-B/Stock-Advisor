@@ -170,6 +170,7 @@ jobs:
               return f"{value * 100:+.2f}%"
 
           def append_compare(title, filename):
+              global lines
               lines.extend([f"## {title}", ""])
               path = pathlib.Path(filename)
               if not path.exists():

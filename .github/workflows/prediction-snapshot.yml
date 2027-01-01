@@ -52,14 +52,62 @@ jobs:
           PY
 
       - name: Sync predictions and evaluate track record
+        id: sync
         env:
           SNAPSHOT_PATH: ${{ steps.snapshot.outputs.path }}
           DATABASE_URL: ${{ secrets.SUPABASE_DB_URL }}
           DATABASE_REST_URL: ${{ secrets.SUPABASE_REST_URL }}
           SUPABASE_PUBLISHABLE_KEY: ${{ secrets.SUPABASE_PUBLISHABLE_KEY }}
         run: |
+          set -euo pipefail
           python main.py sync-predictions "$SNAPSHOT_PATH" \
-            --source auto --require-supabase --json
+            --source auto --require-supabase --json | tee prediction-sync.json
+          python - <<'PY'
+          import json
+          import os
+          import pathlib
+
+          data = json.loads(pathlib.Path("prediction-sync.json").read_text())
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"run_date={data.get('run_date') or ''}\n")
+          PY
+
+      - name: Initialize predictions paper account
+        env:
+          DATABASE_URL: ${{ secrets.SUPABASE_DB_URL }}
+          DATABASE_REST_URL: ${{ secrets.SUPABASE_REST_URL }}
+          SUPABASE_PUBLISHABLE_KEY: ${{ secrets.SUPABASE_PUBLISHABLE_KEY }}
+        run: python main.py paper init --account PREDICTIONS --json > paper-pred-init.json
+
+      - name: Run predictions paper tracker
+        env:
+          RUN_DATE: ${{ steps.sync.outputs.run_date }}
+          DATABASE_URL: ${{ secrets.SUPABASE_DB_URL }}
+          DATABASE_REST_URL: ${{ secrets.SUPABASE_REST_URL }}
+          SUPABASE_PUBLISHABLE_KEY: ${{ secrets.SUPABASE_PUBLISHABLE_KEY }}
+          ALPHAVANTAGE_API_KEY: ${{ secrets.ALPHAVANTAGE_API_KEY }}
+          FINNHUB_API_KEY: ${{ secrets.FINNHUB_API_KEY }}
+          NEWSAPI_API_KEY: ${{ secrets.NEWSAPI_API_KEY }}
+          FMP_API_KEY: ${{ secrets.FMP_API_KEY }}
+        run: |
+          set -euo pipefail
+          args=(paper run --account PREDICTIONS --source predictions --json)
+          if [ -n "${RUN_DATE}" ]; then
+            args+=(--date "${RUN_DATE}")
+          fi
+          python main.py "${args[@]}" | tee paper-pred-run.json
+
+      - name: Upload prediction paper reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: prediction-paper-${{ github.run_id }}
+          path: |
+            prediction-sync.json
+            paper-pred-init.json
+            paper-pred-run.json
+          if-no-files-found: warn
+          retention-days: 14
 
       - name: Notify on failure
         if: failure()

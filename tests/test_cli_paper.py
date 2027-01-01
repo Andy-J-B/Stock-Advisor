@@ -286,6 +286,91 @@ def test_paper_run_trade_plan_source_cli(monkeypatch):
     assert "Unknown paper run source" in bad.output
 
 
+def test_paper_run_predictions_source_cli(monkeypatch):
+    from src import planning
+
+    monkeypatch.setattr(
+        planning,
+        "build_context",
+        lambda **kwargs: planning.PlanContext(
+            net_worth_cad=5_000.0,
+            cash_cad=5_000.0,
+            fx_usd_cad=1.35,
+            holdings={},
+            account=kwargs.get("account"),
+        ),
+    )
+    seen = {}
+
+    def fake_plan_ticker(symbol, **kwargs):
+        seen[symbol] = (
+            kwargs.get("conviction"),
+            kwargs.get("recommendation"),
+        )
+        return _DummyPlan(symbol, "Buy", 50.0, 10)
+
+    monkeypatch.setattr(planning, "plan_ticker", fake_plan_ticker)
+    monkeypatch.setattr(
+        paper,
+        "load_daily_predictions",
+        lambda day, fetcher=None: [
+            {
+                "ticker": "AAA.TO",
+                "direction": 1,
+                "tier": "research",
+                "horizon_days": 1,
+                "predictor": "p1",
+            }
+        ],
+    )
+    runner = CliRunner()
+    missing = runner.invoke(
+        app,
+        ["paper", "run", "--source", "predictions", "--date", "2026-02-02"],
+    )
+    assert missing.exit_code == 1
+    assert "paper init --account PREDICTIONS" in missing.output
+
+    paper.init_paper(account="PREDICTIONS", cash=5000.0)
+    result = runner.invoke(
+        app,
+        [
+            "paper",
+            "run",
+            "--source",
+            "predictions",
+            "--date",
+            "2026-02-02",
+            "--json",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    data = json.loads(result.output)
+    assert data["account"] == "PREDICTIONS"
+    assert data["source"] == "predictions"
+    assert data["prediction_date"] == "2026-02-02"
+    assert data["executions"][0]["status"] == "executed"
+    assert data["executions"][0]["external_id"].startswith("paper-pred:")
+    assert seen["AAA.TO"] == (100.0, "Add / accumulate")
+
+    text = runner.invoke(
+        app,
+        [
+            "paper",
+            "run",
+            "--source",
+            "predictions",
+            "--date",
+            "2026-02-03",
+            "--dry-run",
+        ],
+    )
+    assert text.exit_code == 0, text.output
+    assert "Prediction paper run (dry run)" in text.output
+    assert "Prediction Plans" in text.output
+    assert "would_execute" in text.output
+
+
 def _sample_compare():
     paper_report = {
         "start": "2026-01-02",

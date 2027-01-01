@@ -24,6 +24,7 @@ DEFAULT_BENCHMARK = "VFV.TO"
 STRATEGY_LABELS = {
     "PAPER": "Paper (technical)",
     "TRADE_PLAN": "Trade plan",
+    "PREDICTIONS": "Predictions",
 }
 
 

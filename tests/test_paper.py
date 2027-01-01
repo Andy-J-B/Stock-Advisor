@@ -1232,6 +1232,260 @@ def test_run_paper_trade_plan_requires_plan_account_and_empty_is_warned(monkeypa
     assert empty["snapshot"]["net_worth"] == pytest.approx(1_000.0)
 
 
+def test_aggregate_predictions_builds_deterministic_consensus():
+    rows = [
+        {"ticker": "bbb", "direction": 1, "tier": "research", "horizon_days": 1, "predictor": "p2"},
+        {"ticker": "AAA", "direction": 1, "tier": "research", "horizon_days": 1, "predictor": "p1"},
+        {"ticker": "AAA", "direction": 1, "tier": "validated", "horizon_days": 7, "predictor": "p2"},
+        {"ticker": "AAA", "direction": -1, "tier": "research", "horizon_days": 1, "predictor": "p3"},
+        {"ticker": "CCC", "direction": 1, "tier": "stale", "horizon_days": 1, "predictor": "p1"},
+        {"ticker": "DDD", "direction": 1, "tier": "research", "horizon_days": 1, "predictor": "p1"},
+        {"ticker": "DDD", "direction": -1, "tier": "research", "horizon_days": 1, "predictor": "p2"},
+        {"ticker": "EEE", "direction": 0, "tier": "research", "horizon_days": 1, "predictor": "p1"},
+        {"ticker": "FFF", "direction": -1, "tier": "research", "horizon_days": 7, "predictor": "p1"},
+    ]
+
+    consensus = paper.aggregate_predictions(rows)
+
+    assert [item["ticker"] for item in consensus] == ["BBB", "FFF", "AAA"]
+    by_ticker = {item["ticker"]: item for item in consensus}
+    assert by_ticker["AAA"]["direction"] == 1
+    assert by_ticker["AAA"]["conviction"] == pytest.approx(33.33)
+    assert by_ticker["AAA"]["bullish"] == 2
+    assert by_ticker["AAA"]["bearish"] == 1
+    assert by_ticker["AAA"]["horizons"] == [1, 7]
+    assert by_ticker["AAA"]["tiers"] == ["research", "validated"]
+    assert by_ticker["FFF"]["conviction"] == pytest.approx(-100.0)
+    assert "CCC" not in by_ticker  # stale only
+    assert "DDD" not in by_ticker  # tie
+    assert "EEE" not in by_ticker  # no-call only
+
+
+def test_load_daily_predictions_delegates_to_predictions(monkeypatch):
+    seen = {}
+
+    def fake_rows(day, *, source="auto"):
+        seen["day"] = day
+        seen["source"] = source
+        return [{"ticker": "AAA.TO", "direction": 1, "tier": "research"}]
+
+    monkeypatch.setattr("src.predictions.prediction_rows_for_date", fake_rows)
+    rows = paper.load_daily_predictions(date(2026, 2, 5))
+    assert seen == {"day": date(2026, 2, 5), "source": "auto"}
+    assert rows == [{"ticker": "AAA.TO", "direction": 1, "tier": "research"}]
+
+    injected = paper.load_daily_predictions(
+        date(2026, 2, 6), fetcher=lambda day: [{"ticker": "LOCAL", "day": day}]
+    )
+    assert injected == [{"ticker": "LOCAL", "day": date(2026, 2, 6)}]
+
+
+def test_run_paper_predictions_source_tracks_consensus(monkeypatch):
+    from src import planning
+    from src.database import Transaction
+
+    monkeypatch.setattr(
+        "src.data_client.get_current_prices_batch",
+        lambda tickers: {t: (50.0, 49.0) for t in tickers},
+    )
+    paper.init_paper(
+        account="PREDICTIONS", cash=10_000.0, trade_date=date(2026, 1, 2)
+    )
+
+    def fake_build_context(**kwargs):
+        snap = portfolio.snapshot(
+            account_kind="paper", account=kwargs.get("account")
+        )
+        holdings: dict[str, dict[str, float]] = {}
+        for row in snap.get("rows") or []:
+            ticker = str(row.get("ticker") or "").upper()
+            item = holdings.setdefault(
+                ticker, {"shares": 0.0, "value_cad": 0.0}
+            )
+            item["shares"] += float(row.get("shares") or 0.0)
+            item["value_cad"] += float(row.get("value_cad") or 0.0)
+        return planning.PlanContext(
+            net_worth_cad=float(snap.get("net_worth") or 0.0),
+            cash_cad=float(snap.get("cash") or 0.0),
+            fx_usd_cad=float(snap.get("fx_usd_cad") or 1.35),
+            holdings=holdings,
+            account=kwargs.get("account"),
+        )
+
+    calls = []
+
+    def fake_plan_ticker(symbol, **kwargs):
+        calls.append(
+            {
+                "symbol": symbol,
+                "conviction": kwargs.get("conviction"),
+                "recommendation": kwargs.get("recommendation"),
+                "account": kwargs.get("context").account,
+            }
+        )
+        ctx = kwargs["context"]
+        holding = ctx.holdings.get(symbol) or {}
+        return planning.build_trade_plan(
+            symbol,
+            price=50.0,
+            currency="CAD",
+            fx_to_cad=1.0,
+            net_worth_cad=ctx.net_worth_cad,
+            cash_cad=ctx.cash_cad,
+            current_shares=holding.get("shares", 0.0),
+            current_value_cad=holding.get("value_cad", 0.0),
+            sector="Tech",
+            sector_exposure_cad=0.0,
+            conviction=kwargs.get("conviction"),
+            recommendation=kwargs.get("recommendation"),
+            risk=ctx.risk,
+            today=kwargs.get("today"),
+        )
+
+    monkeypatch.setattr(planning, "build_context", fake_build_context)
+    monkeypatch.setattr(planning, "plan_ticker", fake_plan_ticker)
+
+    day_one_rows = [
+        {"run_date": "2026-02-05", "ticker": "AAA.TO", "horizon_days": 1,
+         "predictor": "p1", "direction": 1, "tier": "research"},
+        {"run_date": "2026-02-05", "ticker": "AAA.TO", "horizon_days": 7,
+         "predictor": "p2", "direction": 1, "tier": "validated"},
+        {"run_date": "2026-02-05", "ticker": "BBB.TO", "horizon_days": 1,
+         "predictor": "p1", "direction": 1, "tier": "research"},
+        {"run_date": "2026-02-05", "ticker": "BBB.TO", "horizon_days": 1,
+         "predictor": "p2", "direction": -1, "tier": "research"},
+        {"run_date": "2026-02-05", "ticker": "CCC.TO", "horizon_days": 1,
+         "predictor": "p1", "direction": -1, "tier": "research"},
+    ]
+    report = paper.run_paper(
+        source="predictions",
+        trade_date=date(2026, 2, 5),
+        prediction_loader=lambda day: day_one_rows,
+    )
+
+    assert report["account"] == "PREDICTIONS"
+    assert report["source"] == "predictions"
+    assert report["prediction_date"] == "2026-02-05"
+    assert report["plan_date"] is None
+    assert report["tickers"] == ["AAA.TO", "CCC.TO"]
+    assert report["warnings"] == []
+    assert calls == [
+        {
+            "symbol": "AAA.TO",
+            "conviction": 100.0,
+            "recommendation": "Add / accumulate",
+            "account": "PREDICTIONS",
+        },
+        {
+            "symbol": "CCC.TO",
+            "conviction": -100.0,
+            "recommendation": "Reduce / consider trimming",
+            "account": "PREDICTIONS",
+        },
+    ]
+    plans = {p["ticker"]: p for p in report["plans"]}
+    assert plans["AAA.TO"]["action"] == "Buy"
+    assert plans["AAA.TO"]["suggested_shares"] == 20
+    assert any(
+        "Prediction consensus +100" in note for note in plans["AAA.TO"]["notes"]
+    )
+    assert plans["CCC.TO"]["action"] == "Avoid"
+    executions = {e["ticker"]: e for e in report["executions"]}
+    assert executions["AAA.TO"]["status"] == "executed"
+    assert executions["AAA.TO"]["external_id"] == (
+        "paper-pred:2026-02-05:AAA.TO:buy"
+    )
+    assert executions["CCC.TO"]["status"] == "ignored"
+    buy = executions["AAA.TO"]
+
+    acc = Account.get(Account.name == "PREDICTIONS")
+    ledger = Ledger()
+    positions = ledger.get_positions(acc)
+    assert [(p.symbol, float(p.shares)) for p in positions] == [("AAA.TO", 20.0)]
+    txn = Transaction.get_by_id(buy["txn_id"])
+    assert txn.note == "Prediction paper Buy"
+    snap = PortfolioSnapshot.get(
+        (PortfolioSnapshot.account == acc)
+        & (PortfolioSnapshot.snapshot_date == "2026-02-05")
+    )
+    assert snap.net_worth_cents > 0
+    assert PortfolioSnapshot.select().where(
+        PortfolioSnapshot.account.is_null(True)
+    ).count() == 0
+    assert Account.get_or_none(Account.name == "PAPER") is None
+
+    again = paper.run_paper(
+        source="predictions",
+        trade_date=date(2026, 2, 5),
+        prediction_loader=lambda day: day_one_rows,
+    )
+    assert again["executions"][0]["status"] == "duplicate"
+    assert again["executions"][0]["txn_id"] == buy["txn_id"]
+
+    day_two_rows = [
+        {"run_date": "2026-02-06", "ticker": "AAA.TO", "horizon_days": 1,
+         "predictor": "p1", "direction": -1, "tier": "research"},
+    ]
+    bearish = paper.run_paper(
+        source="predictions",
+        trade_date=date(2026, 2, 6),
+        prediction_loader=lambda day: day_two_rows,
+    )
+    assert bearish["plans"][0]["action"] == "Trim"
+    assert bearish["plans"][0]["suggested_shares"] == 5
+    sell = bearish["executions"][0]
+    assert sell["status"] == "executed"
+    assert sell["side"] == "sell"
+    assert sell["external_id"] == "paper-pred:2026-02-06:AAA.TO:trim"
+    positions = ledger.get_positions(acc)
+    assert [(p.symbol, float(p.shares)) for p in positions] == [("AAA.TO", 15.0)]
+
+
+def test_run_paper_predictions_requires_account_and_warns_empty(monkeypatch):
+    from src import planning
+
+    with pytest.raises(ValueError, match="paper init --account PREDICTIONS"):
+        paper.run_paper(source="predictions", trade_date=date(2026, 2, 5))
+
+    paper.init_paper(account="PREDICTIONS", cash=1_000.0)
+    monkeypatch.setattr(
+        "src.data_client.get_current_prices_batch",
+        lambda tickers: _prices(tickers),
+    )
+    monkeypatch.setattr(
+        planning,
+        "build_context",
+        lambda **kwargs: planning.PlanContext(
+            net_worth_cad=1_000.0,
+            cash_cad=1_000.0,
+            holdings={},
+            account=kwargs.get("account"),
+        ),
+    )
+    empty = paper.run_paper(
+        source="predictions",
+        trade_date=date(2026, 2, 6),
+        prediction_loader=lambda day: [],
+    )
+    assert empty["plans"] == []
+    assert empty["executions"] == []
+    assert empty["warnings"] == ["No predictions found for 2026-02-06."]
+    assert empty["snapshot"]["net_worth"] == pytest.approx(1_000.0)
+
+    neutral = paper.run_paper(
+        source="predictions",
+        trade_date=date(2026, 2, 7),
+        prediction_loader=lambda day: [
+            {"ticker": "AAA.TO", "direction": 0, "tier": "research",
+             "horizon_days": 1, "predictor": "p1"}
+        ],
+    )
+    assert neutral["plans"] == []
+    assert neutral["warnings"] == [
+        "No directional prediction consensus for 2026-02-07."
+    ]
+
+
 def test_run_paper_remote_watchlist_is_opt_in(monkeypatch):
     from src import planning
 

@@ -75,6 +75,42 @@ def test_common_window_aligns_strategies_and_benchmark():
     assert chart["BENCHMARK"]["values"] == pytest.approx([0.0, 5.0])
 
 
+def test_predictions_paper_account_has_label_and_is_compared():
+    assert comparison.strategy_label("PREDICTIONS") == "Predictions"
+    result = comparison.build_strategy_comparison(
+        real_curve=[
+            (date(2026, 1, 1), 100.0),
+            (date(2026, 1, 2), 110.0),
+        ],
+        paper_accounts=[
+            {
+                "account": "PREDICTIONS",
+                "kind": "paper",
+                "currency": "CAD",
+                "state": {},
+            }
+        ],
+        paper_snapshots=[
+            _snapshot("PREDICTIONS", "2026-01-01", 1000.0),
+            _snapshot("PREDICTIONS", "2026-01-02", 1040.0),
+        ],
+        benchmark_curve=[
+            (date(2026, 1, 1), 100.0),
+            (date(2026, 1, 2), 110.0),
+        ],
+        benchmark_symbol="VFV.TO",
+    )
+    assert result["available"] is True
+    by_key = {row["key"]: row for row in result["strategies"]}
+    assert set(by_key) == {"REAL", "PREDICTIONS"}
+    assert by_key["PREDICTIONS"]["label"] == "Predictions"
+    assert by_key["PREDICTIONS"]["total_return"] == pytest.approx(0.04)
+    assert by_key["PREDICTIONS"]["excess_return"] == pytest.approx(-0.06)
+    assert result["leader_key"] == "REAL"
+    chart = {series["key"]: series for series in result["chart"]["series"]}
+    assert chart["PREDICTIONS"]["values"] == pytest.approx([0.0, 4.0])
+
+
 def test_paper_deposit_flow_excluded_from_twr_and_reported_in_net_pnl():
     state = {
         "transactions": [

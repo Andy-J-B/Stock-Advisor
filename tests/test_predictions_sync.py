@@ -171,6 +171,71 @@ def test_signals_from_source_falls_back_to_local(monkeypatch, tmp_path):
     assert signals[0].predictor == "quant_alg.tree_fixed_horizon"
 
 
+def test_prediction_rows_supabase_normalizes_for_paper(monkeypatch):
+    captured = {}
+
+    def fake_get_all(table, params=None):
+        captured["table"] = table
+        captured["params"] = dict(params or {})
+        return [
+            {
+                "run_date": "2026-01-02",
+                "ticker": "aaa",
+                "horizon_days": 7,
+                "predictor": "quant_alg.tree_fixed_horizon",
+                "direction": 1,
+                "probability_up": "0.62",
+                "confidence": 0.8,
+                "score": 24.0,
+                "validated_edge": True,
+                "tier": "validated",
+                "model_id": "m",
+                "feature_fingerprint": "fp",
+                "snapshot_id": "snap",
+            },
+            {
+                "run_date": "2026-01-02",
+                "ticker": "BAD",
+                "horizon_days": 1,
+                "predictor": "p",
+                "direction": 2,
+                "tier": "research",
+            },
+        ]
+
+    monkeypatch.setattr("src.track_record._rest_get_all", fake_get_all)
+    rows = predictions.prediction_rows_supabase(run_date=date(2026, 1, 2))
+
+    assert captured["table"] == "predictions"
+    assert captured["params"]["run_date"] == "eq.2026-01-02"
+    assert "validated_edge" in captured["params"]["select"]
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["ticker"] == "AAA"
+    assert row["validated_edge"] is True
+    assert row["confidence"] == 0.8
+    assert row["score"] == 24.0
+    assert row["probability_up"] == pytest.approx(0.62)
+    assert row["snapshot_id"] == "snap"
+
+
+def test_prediction_rows_for_date_falls_back_to_local(monkeypatch, tmp_path):
+    snap = _snapshot(tmp_path / "snap")
+    predictions.import_snapshot(snap)
+    monkeypatch.setattr("src.track_record._rest_get_all", lambda *a, **k: [])
+
+    rows = predictions.prediction_rows_for_date(date(2026, 1, 2), source="auto")
+
+    assert len(rows) == 1
+    assert rows[0]["ticker"] == "AAA"
+    assert rows[0]["predictor"] == "quant_alg.tree_fixed_horizon"
+    assert rows[0]["direction"] == 1
+    assert rows[0]["validated_edge"] is False
+    assert predictions.prediction_rows_for_date(
+        date(2026, 1, 3), source="auto"
+    ) == []
+
+
 def test_materialize_dispatch_payload_roundtrips_and_validates(tmp_path):
     snap = _snapshot(tmp_path / "source")
     payload = {
@@ -262,6 +327,36 @@ def test_sync_cli_requires_supabase_when_requested(monkeypatch):
 
     assert result.exit_code == 1
     assert "Supabase prediction mirror is incomplete" in result.output
+
+
+def test_sync_cli_json_includes_run_date(monkeypatch):
+    runner = CliRunner()
+    result_value = SyncResult(
+        imported=ImportResult(
+            written=2,
+            snapshot_id="snap",
+            since=date(2026, 1, 2),
+            until=date(2026, 1, 2),
+            predictors=["model"],
+            supabase_written=2,
+        ),
+        supabase_predictions_written=2,
+        signals_evaluated=2,
+        outcomes_complete=0,
+        effective_since=date(2026, 1, 1),
+        horizons=[1, 7],
+    )
+    monkeypatch.setattr(
+        "main.predictions.sync_predictions_and_evaluate",
+        lambda *a, **k: result_value,
+    )
+
+    result = runner.invoke(app, ["sync-predictions", "/snap", "--json"])
+
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.output[result.output.index("{") :])
+    assert payload["run_date"] == "2026-01-02"
+    assert payload["snapshot_id"] == "snap"
 
 
 def test_signals_from_supabase_combines_since_and_until(monkeypatch):

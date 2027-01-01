@@ -776,7 +776,7 @@ with tabs[1]:
         st.warning(f"Performance calculation error: {e}")
 
     st.divider()
-    st.subheader("Strategy Comparison — Real vs Paper vs Trade Plan")
+    st.subheader("Strategy Comparison — Real vs Paper vs Trade Plan vs Predictions")
     try:
         from src.paper_comparison import load_strategy_comparison
 

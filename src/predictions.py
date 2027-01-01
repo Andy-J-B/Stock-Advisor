@@ -539,6 +539,151 @@ def _as_date(value: Any) -> date | None:
         return None
 
 
+def _coerce_prediction_row(row: Any) -> dict[str, Any] | None:
+    """Normalize one stored prediction row (Supabase or SQLite) for the paper trader."""
+    if not isinstance(row, dict):
+        try:
+            row = dict(row)
+        except (TypeError, ValueError):
+            return None
+    run_date = _as_date(row.get("run_date"))
+    if run_date is None:
+        return None
+    ticker = str(row.get("ticker") or "").strip().upper()
+    predictor = str(row.get("predictor") or "").strip()
+    if not ticker:
+        return None
+    try:
+        horizon = int(row.get("horizon_days"))
+    except (TypeError, ValueError):
+        return None
+    if horizon < 1:
+        return None
+    direction_raw = row.get("direction")
+    try:
+        direction = int(direction_raw) if direction_raw is not None else 0
+    except (TypeError, ValueError):
+        return None
+    if direction not in (-1, 0, 1):
+        return None
+    raw_validated = row.get("validated_edge")
+    if isinstance(raw_validated, str):
+        validated = raw_validated.strip().lower() in ("1", "true", "t", "yes", "y")
+    else:
+        validated = bool(raw_validated)
+    return {
+        "run_date": run_date.isoformat(),
+        "ticker": ticker,
+        "horizon_days": horizon,
+        "predictor": predictor,
+        "direction": direction,
+        "probability_up": _as_optional_float(row.get("probability_up")),
+        "confidence": _as_optional_float(row.get("confidence")),
+        "score": _as_optional_float(row.get("score")),
+        "validated_edge": validated,
+        "tier": str(row.get("tier") or "research").strip().lower(),
+        "model_id": row.get("model_id"),
+        "feature_fingerprint": row.get("feature_fingerprint"),
+        "snapshot_id": row.get("snapshot_id"),
+    }
+
+
+def prediction_rows_supabase(
+    *,
+    run_date: date | str | None = None,
+    since: date | str | None = None,
+    until: date | str | None = None,
+) -> list[dict[str, Any]]:
+    """Read normalized prediction rows from Supabase ``predictions``."""
+    from src.track_record import _rest_get_all
+
+    params: dict[str, Any] = {
+        "select": ",".join(DB_FIELDS),
+        "order": "run_date.asc,ticker.asc,predictor.asc,horizon_days.asc",
+    }
+    if run_date is not None:
+        day = _as_date(run_date)
+        if day is None:
+            return []
+        params["run_date"] = f"eq.{day.isoformat()}"
+    else:
+        since_day = _as_date(since) if since is not None else None
+        until_day = _as_date(until) if until is not None else None
+        if since_day and until_day:
+            params["and"] = (
+                f"(run_date.gte.{since_day.isoformat()},"
+                f"run_date.lte.{until_day.isoformat()})"
+            )
+        elif since_day:
+            params["run_date"] = f"gte.{since_day.isoformat()}"
+        elif until_day:
+            params["run_date"] = f"lte.{until_day.isoformat()}"
+
+    rows = _rest_get_all("predictions", params)
+    out: list[dict[str, Any]] = []
+    for raw in rows:
+        normalized = _coerce_prediction_row(raw)
+        if normalized is not None:
+            out.append(normalized)
+    return out
+
+
+def prediction_rows_db(
+    *,
+    run_date: date | str | None = None,
+    since: date | str | None = None,
+    until: date | str | None = None,
+) -> list[dict[str, Any]]:
+    """Read normalized prediction rows from the local ``prediction`` table."""
+    from src.database import Prediction, init_db
+
+    init_db()
+    query = Prediction.select()
+    if run_date is not None:
+        day = _as_date(run_date)
+        if day is None:
+            return []
+        query = query.where(Prediction.run_date == day.isoformat())
+    else:
+        since_day = _as_date(since) if since is not None else None
+        until_day = _as_date(until) if until is not None else None
+        if since_day:
+            query = query.where(Prediction.run_date >= since_day.isoformat())
+        if until_day:
+            query = query.where(Prediction.run_date <= until_day.isoformat())
+    query = query.order_by(
+        Prediction.run_date,
+        Prediction.ticker,
+        Prediction.predictor,
+        Prediction.horizon_days,
+    )
+    out: list[dict[str, Any]] = []
+    for item in query:
+        normalized = _coerce_prediction_row(
+            {field: getattr(item, field) for field in DB_FIELDS}
+        )
+        if normalized is not None:
+            out.append(normalized)
+    return out
+
+
+def prediction_rows_for_date(
+    run_date: date | str | None = None,
+    *,
+    source: str = "auto",
+) -> list[dict[str, Any]]:
+    """Load prediction rows for one run date from Supabase, falling back to SQLite."""
+    day = _as_date(run_date if run_date is not None else date.today())
+    if day is None:
+        return []
+    source = str(source or "auto").lower()
+    if source in ("auto", "supabase"):
+        rows = prediction_rows_supabase(run_date=day)
+        if rows or source == "supabase":
+            return rows
+    return prediction_rows_db(run_date=day)
+
+
 def signals_from_source(
     *,
     since: date | None = None,

@@ -3262,6 +3262,9 @@ def sync_predictions_cmd(
 
     payload = {
         "snapshot_id": result.imported.snapshot_id,
+        "run_date": (
+            result.imported.until.isoformat() if result.imported.until else None
+        ),
         "imported_rows": result.imported.written,
         "supabase_predictions_written": result.supabase_predictions_written,
         "signals_evaluated": result.signals_evaluated,
@@ -5402,7 +5405,7 @@ def paper_run_cmd(
         "-a",
         help=(
             "Paper account name (default: first paper account for technical; "
-            "TRADE_PLAN for trade-plan source)."
+            "TRADE_PLAN for trade-plan source; PREDICTIONS for predictions source)."
         ),
     ),
     source: str = typer.Option(
@@ -5410,7 +5413,8 @@ def paper_run_cmd(
         "--source",
         help=(
             "Plan source: 'technical' builds paper-scoped technical plans; "
-            "'trade-plan' mirrors the day's persisted daily brief trade plans."
+            "'trade-plan' mirrors the day's persisted daily brief trade plans; "
+            "'predictions' tracks the imported quant-alg prediction consensus."
         ),
     ),
     tickers: Optional[str] = typer.Option(
@@ -5418,6 +5422,14 @@ def paper_run_cmd(
         "--tickers",
         "-t",
         help="Comma-separated tickers for technical plans (default: holdings + watchlist).",
+    ),
+    limit: Optional[int] = typer.Option(
+        None,
+        "--limit",
+        help=(
+            "Maximum prediction tickers to plan (default: 10, strongest "
+            "consensus first)."
+        ),
     ),
     watchlist: bool = typer.Option(
         True,
@@ -5462,6 +5474,7 @@ def paper_run_cmd(
                 trade_date=day,
                 ignore_earnings=ignore_earnings,
                 source=source,
+                limit=limit,
             )
     except ValueError as exc:
         console.print(f"[red]{exc}[/red]")
@@ -5472,9 +5485,15 @@ def paper_run_cmd(
         return
 
     is_trade_plan = result.get("source") == paper.RUN_SOURCE_TRADE_PLAN
+    is_predictions = result.get("source") == paper.RUN_SOURCE_PREDICTIONS
     mode = " (dry run)" if result.get("dry_run") else ""
     context = result.get("context") or {}
-    run_label = "Trade-plan paper run" if is_trade_plan else "Paper run"
+    if is_trade_plan:
+        run_label = "Trade-plan paper run"
+    elif is_predictions:
+        run_label = "Prediction paper run"
+    else:
+        run_label = "Paper run"
     console.print(
         f"[bold]{run_label}{mode} — {result['account']} · {result['trade_date']}[/bold] "
         f"(net worth {_fmt_money(context.get('net_worth_cad'))}, "
@@ -5485,12 +5504,17 @@ def paper_run_cmd(
 
     plans = result.get("plans") or []
     if plans:
-        plan_table = Table(
-            title=(
-                f"Daily Trade Plans ({len(plans)})"
-                if is_trade_plan
+        plan_title = (
+            f"Daily Trade Plans ({len(plans)})"
+            if is_trade_plan
+            else (
+                f"Prediction Plans ({len(plans)})"
+                if is_predictions
                 else f"Shadow Plans ({len(plans)})"
-            ),
+            )
+        )
+        plan_table = Table(
+            title=plan_title,
             border_style="bright_blue",
         )
         plan_table.add_column("Ticker", style="bold cyan")
@@ -5516,20 +5540,24 @@ def paper_run_cmd(
                 )
         console.print(plan_table)
     else:
-        console.print(
-            "[dim]No daily trade plans found for this date.[/dim]"
-            if is_trade_plan
-            else "[dim]No plans generated for the paper universe.[/dim]"
-        )
+        if is_trade_plan:
+            empty_plan_text = "No daily trade plans found for this date."
+        elif is_predictions:
+            empty_plan_text = "No prediction plans for this date."
+        else:
+            empty_plan_text = "No plans generated for the paper universe."
+        console.print(f"[dim]{empty_plan_text}[/dim]")
 
     executions = result.get("executions") or []
     if executions:
+        if is_trade_plan:
+            exec_title = "Trade-plan Executions"
+        elif is_predictions:
+            exec_title = "Prediction Executions"
+        else:
+            exec_title = "Shadow Executions"
         exec_table = Table(
-            title=(
-                "Trade-plan Executions"
-                if is_trade_plan
-                else "Shadow Executions"
-            ),
+            title=exec_title,
             border_style="bright_blue",
         )
         exec_table.add_column("Ticker", style="bold cyan")

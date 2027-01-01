@@ -29,9 +29,16 @@ ARCHIVED_PAPER_KIND = "paper_archived"
 PAPER_KINDS = (PAPER_KIND, ARCHIVED_PAPER_KIND)
 DEFAULT_PAPER_ACCOUNT = "PAPER"
 DEFAULT_PLAN_PAPER_ACCOUNT = "TRADE_PLAN"
+DEFAULT_PREDICTION_PAPER_ACCOUNT = "PREDICTIONS"
 RUN_SOURCE_TECHNICAL = "technical"
 RUN_SOURCE_TRADE_PLAN = "trade_plan"
-RUN_SOURCES = (RUN_SOURCE_TECHNICAL, RUN_SOURCE_TRADE_PLAN)
+RUN_SOURCE_PREDICTIONS = "predictions"
+RUN_SOURCES = (
+    RUN_SOURCE_TECHNICAL,
+    RUN_SOURCE_TRADE_PLAN,
+    RUN_SOURCE_PREDICTIONS,
+)
+DEFAULT_PREDICTION_PLAN_LIMIT = 10
 DEFAULT_PAPER_CURRENCY = "CAD"
 DEFAULT_PAPER_CASH = 100_000.0
 DEFAULT_PAPER_BENCHMARK = "VFV.TO"
@@ -437,6 +444,26 @@ def _existing_paper_txn(acc: Account, external_id: str) -> Any | None:
     )
 
 
+def _existing_paper_txn_for_day(
+    acc: Account,
+    prefix: str,
+    trade_iso: str,
+    ticker: str,
+) -> Any | None:
+    """Find any transaction for *ticker* on *trade_iso* under *prefix*."""
+    from src.database import Transaction
+
+    stem = f"{prefix}:{trade_iso}:{ticker}:"
+    return (
+        Transaction.select()
+        .where(
+            (Transaction.account == acc)
+            & (Transaction.external_id.startswith(stem))
+        )
+        .first()
+    )
+
+
 def execute_plans(
     plans: Iterable[Any],
     *,
@@ -447,6 +474,7 @@ def execute_plans(
     fx_usd_cad: float | None = None,
     external_id_prefix: str = "paper",
     note_prefix: str = "Paper shadow",
+    one_per_ticker_per_day: bool = False,
 ) -> list[dict[str, Any]]:
     """Apply deterministic trade plans to the paper account.
 
@@ -457,7 +485,9 @@ def execute_plans(
     paper settings.  The cost defaults match ``BacktestConfig`` so paper
     results can be checked against backtest expectations after costs.  Each
     trade carries a deterministic ``external_id`` so re-running the same day's
-    plans is idempotent.
+    plans is idempotent.  ``one_per_ticker_per_day`` additionally treats any
+    prior transaction for the same ticker/date as a duplicate even when a
+    recomputed plan changed action (used by the prediction tracker).
     """
     from src.instruments import infer_currency
     from src.ledger import Ledger
@@ -498,6 +528,24 @@ def execute_plans(
         currency = str(
             _plan_value(plan, "currency", "") or infer_currency(ticker) or "CAD"
         ).upper()
+        if one_per_ticker_per_day:
+            prior = _existing_paper_txn_for_day(
+                acc, external_id_prefix, trade_iso, ticker
+            )
+            if prior is not None:
+                results.append(
+                    _execution_result(
+                        ticker=ticker,
+                        action=action,
+                        side=side,
+                        status="duplicate",
+                        currency=currency,
+                        external_id=external_id,
+                        reason="Already executed for this date.",
+                        txn_id=prior.id,
+                    )
+                )
+                continue
         try:
             raw_price = float(_plan_value(plan, "price", 0) or 0.0)
         except (TypeError, ValueError):
@@ -792,11 +840,16 @@ def _normalize_run_source(source: Any) -> str:
         "trade_plan": RUN_SOURCE_TRADE_PLAN,
         "plan": RUN_SOURCE_TRADE_PLAN,
         "trade_plans": RUN_SOURCE_TRADE_PLAN,
+        "predictions": RUN_SOURCE_PREDICTIONS,
+        "prediction": RUN_SOURCE_PREDICTIONS,
+        "prediction_snapshot": RUN_SOURCE_PREDICTIONS,
+        "quant_alg": RUN_SOURCE_PREDICTIONS,
     }
     normalized = aliases.get(text)
     if normalized is None:
         raise ValueError(
-            f"Unknown paper run source {source!r}. Use 'technical' or 'trade-plan'."
+            f"Unknown paper run source {source!r}. Use 'technical', "
+            "'trade-plan' or 'predictions'."
         )
     return normalized
 
@@ -822,6 +875,167 @@ def load_daily_trade_plans(
     return list(raw or [])
 
 
+def load_daily_predictions(
+    run_date: Any = None,
+    *,
+    fetcher: Callable[[date], Iterable[Any]] | None = None,
+    source: str = "auto",
+) -> list[dict[str, Any]]:
+    """Load imported quant-alg prediction rows for one run date.
+
+    Rows are read from the Supabase ``predictions`` table (with local SQLite
+    fallback) written by ``sync-predictions``.  Pass *fetcher* to inject
+    another source in tests or local workflows.
+    """
+    day = _coerce_capture_date(run_date)
+    if fetcher is not None:
+        raw = fetcher(day)
+        return [item for item in (raw or [])]
+    from src import predictions
+
+    return list(predictions.prediction_rows_for_date(day, source=source))
+
+
+def aggregate_predictions(rows: Iterable[Any]) -> list[dict[str, Any]]:
+    """Aggregate non-stale prediction rows into one directional consensus/ticker.
+
+    Every non-stale row from every predictor and horizon gets one directional
+    vote (``+1`` bullish, ``-1`` bearish, ``0`` no-call).  No-calls are counted
+    but excluded from the denominator; ties produce no plan.  Conviction is
+    ``(bullish - bearish) / (bullish + bearish) * 100`` in ``[-100, +100]`` and
+    results are sorted by absolute conviction (desc) then ticker (asc).
+    """
+    buckets: dict[str, dict[str, Any]] = {}
+    for raw in rows or []:
+        getter = raw.get if isinstance(raw, Mapping) else lambda k, d=None: getattr(raw, k, d)
+        ticker = str(getter("ticker", "") or "").strip().upper()
+        if not ticker:
+            continue
+        tier = str(getter("tier", "") or "").strip().lower()
+        if tier == "stale":
+            continue
+        try:
+            direction = int(getter("direction", 0) or 0)
+        except (TypeError, ValueError):
+            continue
+        if direction not in (-1, 0, 1):
+            continue
+        try:
+            horizon = int(getter("horizon_days", 0) or 0)
+        except (TypeError, ValueError):
+            horizon = 0
+        predictor = str(getter("predictor", "") or "").strip()
+        bucket = buckets.setdefault(
+            ticker,
+            {
+                "bullish": 0,
+                "bearish": 0,
+                "flat": 0,
+                "rows": 0,
+                "horizons": set(),
+                "predictors": set(),
+                "tiers": set(),
+            },
+        )
+        bucket["rows"] += 1
+        if direction > 0:
+            bucket["bullish"] += 1
+        elif direction < 0:
+            bucket["bearish"] += 1
+        else:
+            bucket["flat"] += 1
+        if horizon > 0:
+            bucket["horizons"].add(horizon)
+        if predictor:
+            bucket["predictors"].add(predictor)
+        if tier:
+            bucket["tiers"].add(tier)
+
+    consensus: list[dict[str, Any]] = []
+    for ticker, bucket in buckets.items():
+        directional = bucket["bullish"] + bucket["bearish"]
+        if directional == 0 or bucket["bullish"] == bucket["bearish"]:
+            continue
+        conviction = round(
+            (bucket["bullish"] - bucket["bearish"]) / directional * 100.0,
+            2,
+        )
+        consensus.append(
+            {
+                "ticker": ticker,
+                "direction": 1 if conviction > 0 else -1,
+                "conviction": conviction,
+                "bullish": bucket["bullish"],
+                "bearish": bucket["bearish"],
+                "flat": bucket["flat"],
+                "rows": bucket["rows"],
+                "horizons": sorted(bucket["horizons"]),
+                "predictors": sorted(bucket["predictors"]),
+                "tiers": sorted(bucket["tiers"]),
+            }
+        )
+    consensus.sort(key=lambda item: (-abs(item["conviction"]), item["ticker"]))
+    return consensus
+
+
+def _prediction_plans(
+    rows: Iterable[Any],
+    *,
+    context: Any,
+    limit: int = DEFAULT_PREDICTION_PLAN_LIMIT,
+    ignore_earnings_block: bool = False,
+    today: date | None = None,
+) -> list[Any]:
+    """Turn prediction consensus into deterministic sized trade plans."""
+    from src import planning
+
+    consensus = aggregate_predictions(rows)
+    if limit and limit > 0:
+        consensus = consensus[: int(limit)]
+    plans: list[Any] = []
+    for item in consensus:
+        recommendation = (
+            "Add / accumulate"
+            if item["direction"] > 0
+            else "Reduce / consider trimming"
+        )
+        try:
+            plan = planning.plan_ticker(
+                item["ticker"],
+                context=context,
+                conviction=item["conviction"],
+                recommendation=recommendation,
+                ignore_earnings_block=ignore_earnings_block,
+                today=today,
+            )
+        except Exception as exc:  # noqa: BLE001 - one bad ticker must not stop the run
+            log.warning(
+                "Could not build prediction plan for %s: %s",
+                item["ticker"],
+                exc,
+            )
+            continue
+        note = (
+            f"Prediction consensus {item['conviction']:+.0f} "
+            f"({item['bullish']} up / {item['bearish']} down / "
+            f"{item['flat']} flat; "
+            f"horizons {','.join(str(h) for h in item['horizons']) or '-'}; "
+            f"tiers {','.join(item['tiers']) or '-'}; "
+            f"predictors {len(item['predictors'])})."
+        )
+        if isinstance(plan, Mapping):
+            plan = dict(plan)
+            existing_notes = list(plan.get("notes") or [])
+            existing_notes.append(note)
+            plan["notes"] = existing_notes
+        else:
+            notes = getattr(plan, "notes", None)
+            if isinstance(notes, list):
+                notes.append(note)
+        plans.append(plan)
+    return plans
+
+
 def run_paper(
     *,
     account: str | None = None,
@@ -834,13 +1048,18 @@ def run_paper(
     remote_watchlist: bool = False,
     source: str = RUN_SOURCE_TECHNICAL,
     plan_loader: Callable[[date], Iterable[Any]] | None = None,
+    prediction_loader: Callable[[date], Iterable[Any]] | None = None,
+    limit: int | None = None,
 ) -> dict[str, Any]:
     """Build or load trade plans for a paper portfolio and execute them.
 
     ``source='technical'`` keeps the original behaviour: build deterministic
     technical plans with a paper-scoped context; ``source='trade_plan'`` loads
     the day's persisted daily brief trade plans (the Trade Plans tab) and
-    mirrors them into the dedicated ``TRADE_PLAN`` paper account by default.
+    mirrors them into the dedicated ``TRADE_PLAN`` paper account by default;
+    ``source='predictions'`` loads the day's imported quant-alg prediction rows,
+    turns the per-ticker consensus into deterministic plans and tracks them in
+    the dedicated ``PREDICTIONS`` paper account by default.
     """
     from src import planning
 
@@ -851,6 +1070,14 @@ def run_paper(
     _pull_paper_sync(account)
     if run_source == RUN_SOURCE_TRADE_PLAN:
         wanted = (account or DEFAULT_PLAN_PAPER_ACCOUNT).strip().upper()
+        acc = get_paper_account(wanted)
+        if acc is None:
+            raise ValueError(
+                f"No paper account '{wanted}'. "
+                f"Run 'paper init --account {wanted}' first."
+            )
+    elif run_source == RUN_SOURCE_PREDICTIONS:
+        wanted = (account or DEFAULT_PREDICTION_PAPER_ACCOUNT).strip().upper()
         acc = get_paper_account(wanted)
         if acc is None:
             raise ValueError(
@@ -870,6 +1097,26 @@ def run_paper(
                 symbols.append(symbol)
         if not plans:
             warnings.append(f"No daily trade plans found for {trade_iso}.")
+    elif run_source == RUN_SOURCE_PREDICTIONS:
+        rows = load_daily_predictions(trade_day, fetcher=prediction_loader)
+        max_plans = max(1, int(limit)) if limit else DEFAULT_PREDICTION_PLAN_LIMIT
+        consensus = aggregate_predictions(rows)[:max_plans]
+        symbols = [str(item["ticker"]) for item in consensus]
+        plans = (
+            _prediction_plans(
+                rows,
+                context=ctx,
+                limit=max_plans,
+                ignore_earnings_block=ignore_earnings,
+                today=trade_day,
+            )
+            if rows
+            else []
+        )
+        if not rows:
+            warnings.append(f"No predictions found for {trade_iso}.")
+        elif not plans:
+            warnings.append(f"No directional prediction consensus for {trade_iso}.")
     else:
         explicit = []
         for raw in tickers or []:
@@ -890,6 +1137,16 @@ def run_paper(
         )
 
     is_trade_plan = run_source == RUN_SOURCE_TRADE_PLAN
+    is_predictions = run_source == RUN_SOURCE_PREDICTIONS
+    if is_trade_plan:
+        external_id_prefix = "paper-plan"
+        note_prefix = "Trade-plan paper"
+    elif is_predictions:
+        external_id_prefix = "paper-pred"
+        note_prefix = "Prediction paper"
+    else:
+        external_id_prefix = "paper"
+        note_prefix = "Paper shadow"
     executions = (
         execute_plans(
             plans,
@@ -899,8 +1156,9 @@ def run_paper(
             fx_usd_cad=float(
                 (ctx.snapshot or {}).get("fx_usd_cad") or ctx.fx_usd_cad or 1.35
             ),
-            external_id_prefix="paper-plan" if is_trade_plan else "paper",
-            note_prefix="Trade-plan paper" if is_trade_plan else "Paper shadow",
+            external_id_prefix=external_id_prefix,
+            note_prefix=note_prefix,
+            one_per_ticker_per_day=is_predictions,
         )
         if execute
         else []
@@ -928,6 +1186,7 @@ def run_paper(
         "source": run_source,
         "trade_date": trade_iso,
         "plan_date": trade_iso if is_trade_plan else None,
+        "prediction_date": trade_iso if is_predictions else None,
         "dry_run": bool(dry_run),
         "tickers": symbols,
         "warnings": warnings,

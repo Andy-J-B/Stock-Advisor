@@ -7,8 +7,11 @@ duplicate snapshot, predictions and pending outcomes under a date that has no
 market bar.
 
 ``exchange_calendars`` supplies the exchange holiday rules (including Good
-Friday, Juneteenth, Victoria Day, Boxing Day and weekend observance).  The
-module is also runnable for CI guards:
+Friday, Juneteenth, Victoria Day, Boxing Day and weekend observance).  Dates
+default to the NYSE/TSX Eastern clock (:func:`market_today`), not the runner's
+UTC date, so CI runs after 00:00 UTC still evaluate the current trading day
+and write data under the correct ``run_date``.  The module is also runnable
+for CI guards:
 
     python -m src.market_calendar --github-output
     python -m src.market_calendar --date 2026-12-25 --github-output --force
@@ -20,12 +23,34 @@ import argparse
 import os
 import sys
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime, timezone
 from functools import lru_cache
+from zoneinfo import ZoneInfo
 
 EXCHANGE_US = "XNYS"
 EXCHANGE_CA = "XTSE"
 EXCHANGES = {"US": EXCHANGE_US, "Canada": EXCHANGE_CA}
+
+# NYSE and TSX both trade on the Eastern clock.  GitHub Actions runners use
+# UTC, so ``date.today()`` there rolls over to tomorrow at 19:00/20:00 Eastern
+# while the market is still on today's session.  All default "today" values
+# for nightly jobs and persistence must use the market clock instead.
+MARKET_TIMEZONE_NAME = "America/New_York"
+MARKET_TIMEZONE = ZoneInfo(MARKET_TIMEZONE_NAME)
+
+
+def market_today(now: datetime | None = None) -> date:
+    """Return the calendar date on the NYSE/TSX market clock (US Eastern).
+
+    ``now`` defaults to the current UTC instant; naive datetimes are treated
+    as UTC.  Passing an aware datetime is useful for tests and callers that
+    need a deterministic market date.
+    """
+    if now is None:
+        now = datetime.now(timezone.utc)
+    elif now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    return now.astimezone(MARKET_TIMEZONE).date()
 
 
 class MarketCalendarError(RuntimeError):
@@ -93,8 +118,8 @@ def _is_session(exchange: str, day: date) -> bool:
 
 
 def market_day_status(day: date | None = None) -> MarketDayStatus:
-    """Return whether NYSE and TSX are open on *day* (default: today)."""
-    day = day or date.today()
+    """Return whether NYSE and TSX are open on *day* (default: market today)."""
+    day = day or market_today()
     if day.weekday() >= 5:
         return MarketDayStatus(day=day, us_open=False, ca_open=False)
     return MarketDayStatus(
@@ -122,7 +147,10 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--date",
-        help="ISO date to check (default: today in the runner's timezone).",
+        help=(
+            "ISO date to check (default: today on the NYSE/TSX clock, "
+            f"{MARKET_TIMEZONE_NAME})."
+        ),
     )
     parser.add_argument(
         "--github-output",
@@ -137,7 +165,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
-        day = date.fromisoformat(args.date) if args.date else date.today()
+        day = date.fromisoformat(args.date) if args.date else market_today()
     except ValueError:
         print(f"Invalid --date {args.date!r}; use YYYY-MM-DD.", file=sys.stderr)
         return 2

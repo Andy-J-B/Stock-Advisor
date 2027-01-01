@@ -2,9 +2,36 @@
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, datetime, timezone
 
 from src import market_calendar
+
+
+def test_market_today_uses_new_york_clock_not_runner_utc():
+    # 00:06 UTC on Jan 1 is still 19:06 EST on Dec 31 — a trading day.
+    assert market_calendar.market_today(
+        datetime(2027, 1, 1, 0, 6, tzinfo=timezone.utc)
+    ) == date(2026, 12, 31)
+    # Summer DST: 03:30 UTC on Jul 2 is still 23:30 EDT on Jul 1.
+    assert market_calendar.market_today(
+        datetime(2026, 7, 2, 3, 30, tzinfo=timezone.utc)
+    ) == date(2026, 7, 1)
+    # Naive datetimes are treated as UTC.
+    assert market_calendar.market_today(
+        datetime(2027, 1, 1, 1, 0)
+    ) == date(2026, 12, 31)
+
+
+def test_default_guard_uses_market_date(monkeypatch, tmp_path):
+    out = tmp_path / "github_output"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(out))
+    monkeypatch.setattr(
+        market_calendar, "market_today", lambda now=None: date(2026, 12, 24)
+    )
+    assert market_calendar.main(["--github-output"]) == 0
+    text = out.read_text()
+    assert "should_run=true" in text
+    assert "is_trading_day=true" in text
 
 
 def test_christmas_closed():

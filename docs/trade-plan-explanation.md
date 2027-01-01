@@ -106,9 +106,9 @@ estimate:
 - **Tax note:** when enabled, shows the highest-cost (HIFO) open lot and an
   estimated gain/loss.
 
-## 5. What each paper account tracks: `PAPER` vs `TRADE_PLAN`
+## 5. What each paper account tracks: `PAPER` vs `TRADE_PLAN` vs `PREDICTIONS`
 
-Both accounts use the same paper ledger, execution rules, costs and daily
+All three accounts use the same paper ledger, execution rules, costs and daily
 snapshots. The difference is where their trade plans come from.
 
 ### `PAPER` — default `--source technical`
@@ -166,21 +166,57 @@ python main.py paper compare --account TRADE_PLAN
 - If the day's brief has no persisted plans, `TRADE_PLAN` records no trades and
   warns.
 
+### `PREDICTIONS` — `--source predictions`
+
+The quant-alg prediction-snapshot workflow imports prediction rows via
+`sync-predictions` and then tracks them in a dedicated `PREDICTIONS` paper
+account:
+
+```bash
+python main.py paper init --account PREDICTIONS
+python main.py paper run --account PREDICTIONS --source predictions --date 2026-01-02
+python main.py paper status --account PREDICTIONS
+python main.py paper compare --account PREDICTIONS
+```
+
+- **Universe:** tickers with a directional consensus on that run date's
+  `predictions` rows (from Supabase, local SQLite fallback).
+- **Selection logic:** `stale` tier rows are excluded. Every remaining row from
+  any predictor/horizon gets one vote: `direction=+1` bullish, `-1` bearish,
+  `0` no-call (counted as flat, excluded from the denominator). Ties produce
+  no plan. Per-ticker conviction is
+  `(bullish - bearish) / (bullish + bearish) * 100`; strongest absolute
+  conviction first, then ticker, capped by `--limit` (default 10).
+- **Actions and sizing:** each consensus is passed through the same
+  deterministic planner with that conviction and a bullish/bearish
+  recommendation, using the `PREDICTIONS` account's own portfolio context.
+  Bullish unheld buys, bullish held adds (or trims if overweight), bearish
+  held trims, bearish unheld is reported `ignored`. Entry/stop/target,
+  R:R acceptance, earnings blackout, risk/sector/cash limits and costs are
+  identical to the other accounts.
+- **What it tests:** “What if I actually traded the prediction model's
+  directional calls?” It is the forward-test for the quant-alg prediction
+  workflow, separate from the generic planner and the daily trade plans.
+- If there are no prediction rows or no directional consensus, it warns and
+  records an unchanged snapshot.
+
 ### Shared execution and identifiers
 
-| | `PAPER` | `TRADE_PLAN` |
-|---|---|---|
-| External ID prefix | `paper:<date>:<ticker>:<action>` | `paper-plan:<date>:<ticker>:<action>` |
-| Transaction note prefix | `Paper shadow` | `Trade-plan paper` |
-| Plan date in run output | `null` | trade date |
-| Ledger isolation | Paper-only snapshots, never real portfolio | Paper-only snapshots, never real portfolio |
+| | `PAPER` | `TRADE_PLAN` | `PREDICTIONS` |
+|---|---|---|---|
+| External ID prefix | `paper:<date>:<ticker>:<action>` | `paper-plan:<date>:<ticker>:<action>` | `paper-pred:<date>:<ticker>:<action>` |
+| Transaction note prefix | `Paper shadow` | `Trade-plan paper` | `Prediction paper` |
+| Plan date in run output | `null` | `plan_date` = trade date | `prediction_date` = trade date |
+| Rerun guard | per action external ID | per action external ID | one transaction per ticker/date (plan changes still report `duplicate`) |
+| Ledger isolation | Paper-only snapshots, never real portfolio | Paper-only snapshots, never real portfolio | Paper-only snapshots, never real portfolio |
 
 Fills use the paper cost model (10 bps commission, 5 bps slippage, 10 bps FX
 spread on cross-currency trades by default), and the deterministic external IDs
-make reruns idempotent. The dashboard comparison therefore answers two
+make reruns idempotent. The dashboard comparison therefore answers three
 separate questions: is the generic planner on the watchlist beating
-real/benchmark (`PAPER`), and is following the daily brief's trade plans
-beating real/benchmark (`TRADE_PLAN`)? See the main README's paper-trading
+real/benchmark (`PAPER`), is following the daily brief's trade plans beating
+real/benchmark (`TRADE_PLAN`), and is trading the prediction workflow's calls
+beating real/benchmark (`PREDICTIONS`)? See the main README's paper-trading
 section for the full execution and comparison details.
 
 ## 6. Validation and caveats

@@ -108,7 +108,7 @@ sizes, see [`docs/trade-plan-explanation.md`](docs/trade-plan-explanation.md).
 ```bash
 python main.py paper init [--account PAPER] [--cash 100000] [--currency CAD] [--benchmark VFV.TO] [--reset]
 python main.py paper status [--account PAPER] [--require-eligible] [--json]
-python main.py paper run [--account NAME] [--source technical|trade-plan] [--tickers NVDA,MSFT.TO] [--no-watchlist] [--remote-watchlist] [--dry-run] [--ignore-earnings] [--date 2026-01-02]
+python main.py paper run [--account NAME] [--source technical|trade-plan|predictions] [--tickers NVDA,MSFT.TO] [--limit 10] [--no-watchlist] [--remote-watchlist] [--dry-run] [--ignore-earnings] [--date 2026-01-02]
 python main.py paper compare [--account PAPER] [--since 2026-01-01] [--period 1y] [--benchmark VFV.TO] [--capture/--no-capture] [--json]
 python main.py paper alerts [--account PAPER] [--now 2026-06-15T15:00:00Z] [--json]
 python main.py paper sync [--account NAME] [--pull-only|--push-only] [--json]
@@ -119,6 +119,12 @@ python main.py paper init --account TRADE_PLAN
 python main.py paper run --account TRADE_PLAN --source trade-plan
 python main.py paper status --account TRADE_PLAN
 python main.py paper compare --account TRADE_PLAN
+
+# Dedicated account that tracks imported quant-alg predictions
+python main.py paper init --account PREDICTIONS
+python main.py paper run --account PREDICTIONS --source predictions --date 2026-01-02
+python main.py paper status --account PREDICTIONS
+python main.py paper compare --account PREDICTIONS
 ```
 
 - **`paper init`** creates the `PAPER` account with virtual cash (default CAD
@@ -159,6 +165,27 @@ python main.py paper compare --account TRADE_PLAN
   for the date it warns and still records an unchanged snapshot without
   trading. Inspect it with `paper status --account TRADE_PLAN` and
   `paper compare --account TRADE_PLAN`.
+- **`paper run --source predictions`** tracks the quant-alg prediction
+  snapshots imported by `sync-predictions`: it reads the day's prediction rows
+  from Supabase `predictions` (local SQLite fallback) and mirrors the
+  per-ticker consensus into the dedicated `PREDICTIONS` paper account (create
+  it first with `paper init --account PREDICTIONS`). Stale-tier rows are
+  excluded; every remaining row (any predictor or horizon) gets one directional
+  vote (`+1`/`-1`; `0` is a no-call). Per ticker, conviction is
+  `(bullish - bearish) / (bullish + bearish) * 100`; ties produce no plan.
+  Results are sorted by strongest absolute consensus (capped by `--limit`,
+  default 10), fed through the deterministic planner with the consensus
+  conviction/recommendation for sizing, stops and risk limits, and executed
+  with the same costs. A bullish call buys/adds (or trims if overweight); a
+  bearish call trims a held position or is ignored when unheld. Each plan's
+  notes include the vote/horizon/tier breakdown. Fills use deterministic
+  `paper-pred:<date>:<ticker>:<action>` external IDs and the tracker treats any
+  prior transaction for the same ticker/date as `duplicate` on reruns, so
+  re-running a snapshot is idempotent even though plans are re-sized from the
+  paper portfolio. If there are no rows or no directional consensus it warns
+  and logs an unchanged snapshot. `.github/workflows/prediction-snapshot.yml`
+  initializes `PREDICTIONS` and runs this tracker immediately after
+  `sync-predictions`, sharing state through the same Supabase `paper_*` tables.
 - **`paper compare`** aligns the paper account, the real portfolio and the same
   benchmark to the later of paper inception and the requested `--since`/period
   start, then reports TWR, XIRR, max drawdown, net P&L and excess returns.
@@ -198,11 +225,12 @@ python main.py paper compare --account TRADE_PLAN
 - **Dashboard strategy comparison** — the dashboard **Performance** tab adds a
   **Strategy Comparison** section (and cumulative-return chart) over the same
   common calendar window for the real portfolio, `PAPER` (technical shadow),
-  `TRADE_PLAN` (daily trade-plan follower) and the benchmark. It reads the
-  shared `paper_accounts` / `paper_snapshots` / `paper_settings` tables
-  (archived paper accounts excluded), aligns TWR/XIRR/drawdown/net P&L and shows
-  excess return vs benchmark and vs real, so you can judge whether either paper
-  strategy is worth adopting instead of the current real planner.
+  `TRADE_PLAN` (daily trade-plan follower), `PREDICTIONS` (quant-alg prediction
+  consensus) and the benchmark. It reads the shared `paper_accounts` /
+  `paper_snapshots` / `paper_settings` tables (archived paper accounts
+  excluded), aligns TWR/XIRR/drawdown/net P&L and shows excess return vs
+  benchmark and vs real, so you can judge whether any paper strategy is worth
+  adopting instead of the current real planner.
 - **`paper alerts`** evaluates the same active alert rules (ticker levels from
   paper-scoped plans, concentration from the paper snapshot, drawdown from the
   paper equity curve) with the same market-hours guard and quote/history
@@ -221,7 +249,7 @@ python main.py paper compare --account TRADE_PLAN
 | `track-record [--since D] [--horizon 1,7,30] [--group action] [--ticker X]` | Measure hit rate, excess return vs benchmark, IC and decile spread |
 | `track-record --predictor ID / --compare` | Evaluate imported quant-alg predictors instead of (or beside) the composite |
 | `import-predictions <snapshot-dir>` | Idempotently import a quant-alg prediction snapshot into local SQLite |
-| `sync-predictions <snapshot-dir>` | Import, mirror to Supabase `predictions`, and evaluate rolling pending 1/7/30-day horizons |
+| `sync-predictions <snapshot-dir>` | Import, mirror to Supabase `predictions`, and evaluate rolling pending 1/7/30-day horizons (the dispatch workflow then runs the `PREDICTIONS` paper tracker) |
 | `brief-weights --sentiment 0.25 --ml 0.30` | View/update conviction scoring weights |
 | `watchlist show / add --ticker X / remove --ticker X` | Manage watchlist tickers (scored by `brief`) |
 | `watchlist zones [--json] [--persist] [--limit N]` | Entry zones, stop/targets, conviction and "what would make me buy this" for each watchlist name |
@@ -864,7 +892,7 @@ GitHub Actions nightly-brief workflow (see below):
 - Score distribution histogram and a Biggest Movers panel for the selected day
 - Per-ticker history line chart (composite + all 4 components over time), plus a component breakdown area chart
 - **Risk Limits** tab: actual-weight concentration (top 1/5/10, HHI, effective holdings), sector/country/currency/asset-type exposure bars (cash included), daily-return correlation heatmap with correlated clusters, regression beta, estimated loss on a −10% market move, actual-weight VaR/CVaR, net-worth drawdown, historical/hypothetical stress table with assumptions, limit breach status and data warnings.
-- **Performance** tab: real portfolio TWR/benchmark analysis plus **Strategy Comparison** — common-window table and cumulative-return chart comparing real, `PAPER`, `TRADE_PLAN` and benchmark with TWR, XIRR, max drawdown, net P&L, excess vs benchmark and vs real. Uses the shared `paper_*` tables, excludes archived paper accounts and degrades to an explanatory empty state until at least two shared daily snapshots exist.
+- **Performance** tab: real portfolio TWR/benchmark analysis plus **Strategy Comparison** — common-window table and cumulative-return chart comparing real, `PAPER`, `TRADE_PLAN`, `PREDICTIONS` and benchmark with TWR, XIRR, max drawdown, net P&L, excess vs benchmark and vs real. Uses the shared `paper_*` tables, excludes archived paper accounts and degrades to an explanatory empty state until at least two shared daily snapshots exist.
 - **Trade Plans** tab: the selected day's persisted P0.2 action plans — summary metrics (plans, buy/add, trim/avoid, suggested size), ranked table (action, entry zone, stop, targets, suggested shares/size, risk, R:R, warnings) and expandable plan details (basis, conviction, earnings, thesis, invalidation, tax note and data warnings). Shows a hint to rerun `sql/supabase_brief.sql` if the table is missing.
 - **Top Buys** tab: the selected day's multi-factor screen — summary metrics, score bar chart, ranked table (pillar scores, upside, coverage, risk penalty), expandable score drivers/risk flags, and the AI investment case. Falls back to the latest saved screen when the selected date has none.
 - **Stock Status** tab: the selected day's market-leaders snapshot — summary metrics (names, average distance from ATH/upside, Strong Buy count), group filter, distance-from-ATH bar chart, ranked table (market cap, P/E, 52-week range, ATH, consensus, upside), and expandable analyst breakdowns. Falls back to the latest saved snapshot when the selected date has none.

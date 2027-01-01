@@ -52,9 +52,9 @@ Never edit committed runtime data under `data/`.
 | `src/ledger.py` | Append-only ledger, buys/sells/dividends/splits/transfers, lots, realized P&L, lot corrections, reconciliation. |
 | `src/migrations/` | Versioned schema migrations (`m001`…`m007`) and runner/backups. |
 | `src/portfolio.py` | Compatibility facade over the ledger plus FX conversion and Supabase auto-sync. |
-| `src/paper.py` | Paper/shadow account lifecycle, plan execution (technical and daily `TRADE_PLAN` source), status, compare/diff capture and paper alerts; pulls/pushes shared state around commands. |
+| `src/paper.py` | Paper/shadow account lifecycle, plan execution (technical, daily `TRADE_PLAN`, and quant-alg `PREDICTIONS` consensus sources), status, compare/diff capture and paper alerts; pulls/pushes shared state around commands. |
 | `src/paper_sync.py` | Shared paper state in Supabase (`paper_accounts`, `paper_snapshots`, `paper_compare_snapshots`, `paper_settings`) with offline fallback and local-vs-remote merge rules. |
-| `src/paper_comparison.py` | Dashboard strategy comparison over a common window: real portfolio vs active paper accounts (`PAPER`, `TRADE_PLAN`) vs benchmark, with TWR/XIRR/drawdown/net P&L and best-effort Supabase loading. |
+| `src/paper_comparison.py` | Dashboard strategy comparison over a common window: real portfolio vs active paper accounts (`PAPER`, `TRADE_PLAN`, `PREDICTIONS`) vs benchmark, with TWR/XIRR/drawdown/net P&L and best-effort Supabase loading. |
 | `src/config.py`, `src/setup.py` | Risk-allocation settings and first-run seeding. |
 | `src/data_client.py` | yfinance/FMP/Finnhub/FX calls + TTL caching + batch fetching. |
 | `src/alpha_vantage.py` | Alpha Vantage client (news sentiment, fundamentals, technicals, movers). |
@@ -211,9 +211,16 @@ When adding a command:
 - Paper accounts (`Account.kind = 'paper'`) are excluded from real portfolio
   state; never include them in real snapshots/ledger mirrors. Multiple paper
   strategies are isolated by account name (`PAPER` technical shadow,
-  `TRADE_PLAN` daily brief trade-plan follower). `paper run --source trade-plan`
-  reads the date's `trade_plans` rows via `brief.fetch_trade_plans`; keep the
-  graceful empty/warning fallback when Supabase REST is unavailable.
+  `TRADE_PLAN` daily brief trade-plan follower, `PREDICTIONS` quant-alg
+  prediction tracker). `paper run --source trade-plan` reads the date's
+  `trade_plans` rows via `brief.fetch_trade_plans`; `paper run --source
+  predictions` reads non-stale `predictions` rows via
+  `predictions.prediction_rows_for_date` and turns per-ticker directional
+  consensus into deterministic plans (sorted by absolute conviction, `--limit`
+  default 10). Keep the graceful empty/warning fallback when Supabase REST is
+  unavailable, and preserve one-per-ticker-per-day idempotency for prediction
+  reruns. `.github/workflows/prediction-snapshot.yml` initializes `PREDICTIONS`
+  and runs the tracker after `sync-predictions`.
 
 ## Testing conventions
 

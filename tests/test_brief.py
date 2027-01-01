@@ -202,6 +202,61 @@ def test_run_brief_empty_portfolio():
     assert run.scores == []
 
 
+def test_run_brief_defaults_run_date_to_market_clock(monkeypatch):
+    monkeypatch.setattr(
+        brief.market_calendar,
+        "market_today",
+        lambda now=None: date(2026, 12, 31),
+    )
+    assert brief.run_brief(tickers=[]).run_date == date(2026, 12, 31)
+
+    run = brief.run_brief(tickers=[], run_date=date(2026, 12, 30))
+    assert run.run_date == date(2026, 12, 30)
+
+
+def test_fetch_trade_plans_default_uses_market_date(monkeypatch):
+    import sys
+    import types
+
+    captured = {}
+
+    class FakeResp:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return []
+
+    class FakeClient:
+        def __init__(self, *a, **k):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def get(self, url, headers=None):
+            captured["url"] = url
+            return FakeResp()
+
+    fake_httpx = types.ModuleType("httpx")
+    fake_httpx.Client = FakeClient
+    monkeypatch.setitem(sys.modules, "httpx", fake_httpx)
+    monkeypatch.setattr(
+        brief, "_supabase_rest_config", lambda: ("https://db.example/rest/v1", "k")
+    )
+    monkeypatch.setattr(
+        brief.market_calendar,
+        "market_today",
+        lambda now=None: date(2026, 12, 31),
+    )
+
+    assert brief.fetch_trade_plans() == []
+    assert "run_date=eq.2026-12-31" in captured["url"]
+
+
 def test_run_brief_scores_tickers(monkeypatch):
     monkeypatch.setattr(
         brief,

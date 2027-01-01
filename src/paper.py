@@ -20,6 +20,7 @@ import logging
 from datetime import date, datetime
 from typing import Any, Callable, Iterable, Mapping
 
+from src import market_calendar
 from src.database import Account, Setting, init_db
 
 log = logging.getLogger(__name__)
@@ -210,7 +211,7 @@ def update_paper_settings(updates: Mapping[str, Any]) -> dict[str, Any]:
 
 def _trade_date_iso(trade_date: Any = None) -> str:
     if trade_date is None:
-        return date.today().isoformat()
+        return market_calendar.market_today().isoformat()
     if isinstance(trade_date, datetime):
         return trade_date.date().isoformat()
     if isinstance(trade_date, date):
@@ -230,7 +231,7 @@ def _paper_account_or_raise(account: str | None = None) -> Account:
 
 def _archive_paper_account(acc: Account) -> str:
     """Retire an existing paper account without deleting ledger history."""
-    base = f"{acc.name}_ARCHIVED_{date.today():%Y%m%d}"
+    base = f"{acc.name}_ARCHIVED_{market_calendar.market_today():%Y%m%d}"
     candidate = base
     suffix = 2
     while Account.get_or_none(Account.name == candidate) is not None:
@@ -320,7 +321,7 @@ def init_paper(
         acc,
         amount,
         ccy,
-        trade_date=trade_date or date.today(),
+        trade_date=trade_date or market_calendar.market_today(),
         note="Paper virtual starting cash",
         external_id=f"paper-init:{acc.name}",
     )
@@ -1277,7 +1278,7 @@ def paper_status(
         account_kind="paper",
         account=acc.name,
     )
-    today_date = today or date.today()
+    today_date = today or market_calendar.market_today()
     start = _paper_start_date(acc, flows)
     days = max(0, (today_date - start).days) if start else 0
     min_days = int(settings["paper_min_days"])
@@ -1335,7 +1336,7 @@ def paper_status(
 
 def _coerce_capture_date(value: Any) -> date:
     if value is None:
-        return date.today()
+        return market_calendar.market_today()
     if isinstance(value, datetime):
         return value.date()
     if isinstance(value, date):
@@ -1343,7 +1344,7 @@ def _coerce_capture_date(value: Any) -> date:
     try:
         return date.fromisoformat(str(value)[:10])
     except ValueError:
-        return date.today()
+        return market_calendar.market_today()
 
 
 def _compare_metric_snapshot(result: Mapping[str, Any]) -> dict[str, Any]:
@@ -1575,7 +1576,7 @@ def compare_paper(
     settings = load_paper_settings()
     bench = (benchmark or settings["paper_benchmark"] or DEFAULT_PAPER_BENCHMARK)
     bench = str(bench).strip().upper()
-    today_date = today or date.today()
+    today_date = today or market_calendar.market_today()
     requested_start = report.resolve_start(since, period, today=today_date)
     status = paper_status(account=acc.name, today=today_date, _sync=False)
     paper_start = (

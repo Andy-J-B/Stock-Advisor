@@ -14,6 +14,7 @@ from typing import Any
 import httpx
 import yfinance as yf
 
+from src import market_calendar
 from src.database import cache_get, cache_set
 from src.data_client import get_ticker_info, get_current_price
 
@@ -340,7 +341,7 @@ def persist_snapshot(
 
     if isinstance(run_date, str):
         run_date = date.fromisoformat(run_date)
-    run_date = run_date or date.today()
+    run_date = run_date or market_calendar.market_today()
     generated_at = datetime.now().astimezone()
 
     payloads: list[dict[str, Any]] = []

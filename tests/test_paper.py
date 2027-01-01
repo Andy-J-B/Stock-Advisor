@@ -6,7 +6,7 @@ from datetime import date
 
 import pytest
 
-from src import paper
+from src import market_calendar, paper
 from src import performance_report as report
 from src import portfolio
 from src.database import (
@@ -132,17 +132,17 @@ def test_log_net_worth_keeps_paper_out_of_aggregate(monkeypatch):
 
     aggregate = PortfolioSnapshot.get(
         (PortfolioSnapshot.account.is_null(True))
-        & (PortfolioSnapshot.snapshot_date == date.today().isoformat())
+        & (PortfolioSnapshot.snapshot_date == market_calendar.market_today().isoformat())
     )
     assert aggregate.net_worth_cents == 200_000
     paper_row = PortfolioSnapshot.get(
         (PortfolioSnapshot.account == Account.get(Account.name == "PAPER"))
-        & (PortfolioSnapshot.snapshot_date == date.today().isoformat())
+        & (PortfolioSnapshot.snapshot_date == market_calendar.market_today().isoformat())
     )
     assert paper_row.net_worth_cents == 1_050_000
     real_row = PortfolioSnapshot.get(
         (PortfolioSnapshot.account == Account.get(Account.name == "CAD"))
-        & (PortfolioSnapshot.snapshot_date == date.today().isoformat())
+        & (PortfolioSnapshot.snapshot_date == market_calendar.market_today().isoformat())
     )
     assert real_row.net_worth_cents == 200_000
 
@@ -371,6 +371,20 @@ def test_default_lots_are_scoped_to_account_kind():
 # ---------------------------------------------------------------------------
 # Init / reset
 # ---------------------------------------------------------------------------
+
+
+def test_paper_default_dates_use_market_clock(monkeypatch):
+    monkeypatch.setattr(
+        market_calendar, "market_today", lambda now=None: date(2026, 12, 31)
+    )
+    assert paper._trade_date_iso() == "2026-12-31"
+    assert paper._coerce_capture_date(None) == date(2026, 12, 31)
+    result = paper.init_paper(cash=1_000.0)
+    assert result["created"] is True
+    from src.database import Transaction
+
+    deposit = Transaction.get(Transaction.external_id == "paper-init:PAPER")
+    assert deposit.trade_date == "2026-12-31"
 
 
 def test_init_paper_is_idempotent():

@@ -2805,7 +2805,7 @@ def brief_cmd(
         if logged:
             console.print(
                 f"[dim]Daily snapshot logged: CAD ${logged['net_worth']:,.2f} "
-                f"({date.today().isoformat()}).[/dim]"
+                f"({run.run_date.isoformat()}).[/dim]"
             )
     except Exception as exc:  # noqa: BLE001
         console.print(f"[dim]Daily snapshot not logged: {exc}[/dim]")

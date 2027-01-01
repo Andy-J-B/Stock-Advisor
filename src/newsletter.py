@@ -26,7 +26,7 @@ from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from email.utils import formataddr, formatdate
 
-from src import brief, data_client, portfolio, screener, market_leaders, track_record, investment_plan, planning, watchlist_zones
+from src import brief, data_client, portfolio, screener, market_leaders, track_record, investment_plan, planning, watchlist_zones, market_calendar
 from src import news as news_utils
 
 DEFAULT_RECIPIENT = "080.abae@gmail.com"
@@ -1441,12 +1441,14 @@ def _fund_table_flat(funds: dict) -> str:
 # ---------------------------------------------------------------------------
 
 
-def send_email(html_body: str, subject: str | None = None) -> bool:
+def send_email(
+    html_body: str, subject: str | None = None, run_date: date | None = None
+) -> bool:
     """Send the newsletter via SMTP. Returns True on success."""
     if not is_smtp_configured():
         return False
     cfg = smtp_config()
-    d = date.today().isoformat()
+    d = (run_date or market_calendar.market_today()).isoformat()
     subj = subject or f"Stock Advisor Daily Brief — {d}"
 
     msg = MIMEMultipart("alternative")
@@ -1473,9 +1475,10 @@ def send_email(html_body: str, subject: str | None = None) -> bool:
     return True
 
 
-def save_preview(html_body: str) -> str:
+def save_preview(html_body: str, run_date: date | None = None) -> str:
     """Write the rendered HTML to data/ for previewing without SMTP."""
-    path = os.path.join("data", f"newsletter_{date.today().isoformat()}.html")
+    day = (run_date or market_calendar.market_today()).isoformat()
+    path = os.path.join("data", f"newsletter_{day}.html")
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w", encoding="utf-8") as f:
         f.write(html_body)
@@ -1573,12 +1576,12 @@ def run_newsletter(send: bool = True, preview: bool = False, include_plan: bool 
     )
 
     if not send or not is_smtp_configured():
-        path = save_preview(body)
+        path = save_preview(body, run_date=run.run_date)
         print(f"[yellow]No SMTP configured — preview saved to {path}[/yellow]")
         return False
 
     try:
-        ok = send_email(body)
+        ok = send_email(body, run_date=run.run_date)
         print(
             f"[green]Newsletter sent to {', '.join(recipients())}.[/green]"
             if ok
@@ -1587,5 +1590,5 @@ def run_newsletter(send: bool = True, preview: bool = False, include_plan: bool 
         return ok
     except Exception as exc:
         print(f"[red]Newsletter send failed: {exc}[/red]")
-        save_preview(body)
+        save_preview(body, run_date=run.run_date)
         return False

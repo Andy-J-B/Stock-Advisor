@@ -25,7 +25,7 @@ from typing import Any, Callable, Iterable, Mapping
 
 import pandas as pd
 
-from src import indicators
+from src import indicators, market_calendar
 from src.config import DEFAULT_RISK_SETTINGS, load_risk_settings
 from src.instruments import infer_currency
 
@@ -199,7 +199,7 @@ def tax_lot_note(
     and ``cost_per_share`` (quote currency).  HIFO = highest cost first, which
     minimises realized gain.  The note is educational, not tax advice.
     """
-    today = today or date.today()
+    today = today or market_calendar.market_today()
     open_lots = []
     for lot in lots or []:
         qty = _positive(lot.get("remaining_quantity") or lot.get("quantity"))
@@ -430,7 +430,7 @@ def build_trade_plan(
     ignore_earnings_block: bool = False,
 ) -> TradePlan:
     """Build a deterministic plan for one ticker from facts supplied by caller."""
-    today = today or date.today()
+    today = today or market_calendar.market_today()
     symbol = (ticker or "").strip().upper()
     if not symbol:
         raise ValueError("Ticker is required.")
@@ -1050,6 +1050,7 @@ def plans_for_brief(
                     conviction=score.composite,
                     recommendation=score.recommendation,
                     fetch_lots=False,
+                    today=getattr(run, "run_date", None),
                 )
             )
         except Exception as exc:

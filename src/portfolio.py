@@ -12,7 +12,7 @@ from datetime import date
 from decimal import Decimal
 from typing import Optional
 
-from src import data_client
+from src import data_client, market_calendar
 from src.database import (
     Account,
     PortfolioSnapshot,
@@ -506,7 +506,7 @@ def log_paper_snapshots(
     if not accounts:
         return None
     if snapshot_date is None:
-        day = date.today().isoformat()
+        day = market_calendar.market_today().isoformat()
     elif hasattr(snapshot_date, "isoformat"):
         day = snapshot_date.isoformat()[:10]
     else:
@@ -534,7 +534,7 @@ def log_net_worth(snap: dict | None = None):
     """
     init_db()
     snap = snap if snap is not None else snapshot()
-    today = date.today().isoformat()
+    today = market_calendar.market_today().isoformat()
     fx = snap["fx_usd_cad"]
     fx_e8 = to_e8(fx)
 

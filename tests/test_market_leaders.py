@@ -146,6 +146,28 @@ def test_persist_snapshot_upserts_run_and_rows(monkeypatch):
     assert any(c[0] == "delete" and "run_id=eq.77" in c[1] for c in client.calls)
 
 
+def test_persist_snapshot_defaults_run_date_to_market_clock(monkeypatch):
+    from datetime import date
+
+    monkeypatch.setenv("DATABASE_REST_URL", "https://db.example/rest/v1")
+    monkeypatch.setenv("SUPABASE_PUBLISHABLE_KEY", "k")
+    client = _CapClient()
+    monkeypatch.setattr(market_leaders.httpx, "Client", lambda *a, **k: client)
+    monkeypatch.setattr(
+        market_leaders.market_calendar,
+        "market_today",
+        lambda now=None: date(2026, 12, 31),
+    )
+
+    assert market_leaders.persist_snapshot(_groups()) is True
+    run_post = next(
+        c
+        for c in client.calls
+        if c[0] == "post" and c[1].endswith("/stock_status_runs?on_conflict=run_date")
+    )
+    assert run_post[2]["run_date"] == "2026-12-31"
+
+
 def test_persist_snapshot_unconfigured(monkeypatch):
     monkeypatch.delenv("DATABASE_REST_URL", raising=False)
     monkeypatch.delenv("SUPABASE_PUBLISHABLE_KEY", raising=False)

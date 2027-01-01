@@ -711,6 +711,28 @@ def test_persist_screen_upserts_run_and_picks(monkeypatch):
     assert any(c[0] == "delete" and "run_id=eq.42" in c[1] for c in client.calls)
 
 
+def test_persist_screen_defaults_run_date_to_market_clock(monkeypatch):
+    from datetime import date
+
+    monkeypatch.setenv("DATABASE_REST_URL", "https://db.example/rest/v1")
+    monkeypatch.setenv("SUPABASE_PUBLISHABLE_KEY", "k")
+    client = _CapClient()
+    monkeypatch.setattr(screener.httpx, "Client", lambda *a, **k: client)
+    monkeypatch.setattr(
+        screener.market_calendar,
+        "market_today",
+        lambda now=None: date(2026, 12, 31),
+    )
+
+    assert screener.persist_screen(_picks()) is True
+    run_post = next(
+        c
+        for c in client.calls
+        if c[0] == "post" and c[1].endswith("/top_buys_runs?on_conflict=run_date")
+    )
+    assert run_post[2]["run_date"] == "2026-12-31"
+
+
 def test_persist_screen_unconfigured(monkeypatch):
     monkeypatch.delenv("DATABASE_REST_URL", raising=False)
     monkeypatch.delenv("SUPABASE_PUBLISHABLE_KEY", raising=False)

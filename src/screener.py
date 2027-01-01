@@ -43,7 +43,7 @@ import yfinance as yf
 from bs4 import BeautifulSoup
 from tenacity import retry, stop_after_attempt, wait_exponential
 
-from src import data_client, ticker_map
+from src import data_client, market_calendar, ticker_map
 from src.database import cache_get, cache_set
 
 log = logging.getLogger(__name__)
@@ -1158,7 +1158,7 @@ def persist_screen(
 
     if isinstance(run_date, str):
         run_date = date.fromisoformat(run_date)
-    run_date = run_date or date.today()
+    run_date = run_date or market_calendar.market_today()
     generated_at = datetime.now().astimezone()
 
     headers = {

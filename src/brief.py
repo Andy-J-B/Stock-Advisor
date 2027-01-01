@@ -19,7 +19,15 @@ from dataclasses import dataclass, field
 from datetime import date, datetime
 
 
-from src import data_client, features, indicators, ml_model, anomaly, event_calendar
+from src import (
+    data_client,
+    features,
+    indicators,
+    ml_model,
+    anomaly,
+    event_calendar,
+    market_calendar,
+)
 from src.sentiment import get_sentiment_engine
 from src.config import load_brief_weights
 from src.money import from_cents, from_e8, from_micros
@@ -377,6 +385,7 @@ def run_brief(
     fetch_market: bool = False,
     calendar_days: int = 7,
     fetch_calendar: bool | None = None,
+    run_date: date | None = None,
 ) -> BriefRun:
     """Score every ticker and return a BriefRun.
 
@@ -385,7 +394,9 @@ def run_brief(
     tickers : override ticker list (default = holdings ∪ watchlist).
     workers : thread pool size for parallel scoring.
     fetch_market : also snapshot index moves + top market news into run.market.
+    run_date : override the run date (default: today on the NYSE/TSX clock).
     """
+    run_day = run_date or market_calendar.market_today()
     if tickers is None:
         tickers = _get_all_tickers()
         if not tickers:
@@ -399,7 +410,7 @@ def run_brief(
     if not tickers:
         log.warning("No tickers to score.")
         return BriefRun(
-            run_date=date.today(),
+            run_date=run_day,
             generated_at=datetime.now(),
             weights_used={},
         )
@@ -431,7 +442,7 @@ def run_brief(
         market = fetch_market_overview()
 
     run = BriefRun(
-        run_date=date.today(),
+        run_date=run_day,
         generated_at=datetime.now(),
         weights_used=weights,
         scores=scores,
@@ -495,7 +506,9 @@ def _get_holdings_map() -> dict[str, dict]:
     return holdings
 
 
-def _fetch_prev_run_scores() -> tuple[date | None, dict[str, dict]]:
+def _fetch_prev_run_scores(
+    today: date | None = None,
+) -> tuple[date | None, dict[str, dict]]:
     """Best-effort fetch of the previous persisted brief run's scores.
 
     Returns (prev_run_date, {ticker: {"composite": float, "anomaly_flag": bool}}).
@@ -509,7 +522,7 @@ def _fetch_prev_run_scores() -> tuple[date | None, dict[str, dict]]:
         return None, {}
 
     headers = {"apikey": api_key, "Accept": "application/json"}
-    today = date.today().isoformat()
+    today = (today or market_calendar.market_today()).isoformat()
     try:
         with httpx.Client(timeout=15) as client:
             # Latest persisted run strictly before today.
@@ -632,7 +645,7 @@ def _enrich_run(run: BriefRun) -> None:
         s.recommendation, s.overexposed = _recommendation(s)
 
     # --- History deltas via the previous persisted run -----------------------
-    prev_date, prev = _fetch_prev_run_scores()
+    prev_date, prev = _fetch_prev_run_scores(run.run_date)
     if prev_date is not None and prev:
         run.prev_run_date = prev_date
         prev_ranks = {
@@ -827,7 +840,7 @@ def fetch_trade_plans(run_date: date | str | None = None) -> list[dict]:
     never raises, logs and returns [] when unconfigured or unavailable.
     """
     if run_date is None:
-        day = date.today()
+        day = market_calendar.market_today()
     elif isinstance(run_date, datetime):
         day = run_date.date()
     elif isinstance(run_date, date):

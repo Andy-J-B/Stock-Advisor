@@ -673,7 +673,11 @@ def prediction_rows_for_date(
     source: str = "auto",
 ) -> list[dict[str, Any]]:
     """Load prediction rows for one run date from Supabase, falling back to SQLite."""
-    day = _as_date(run_date if run_date is not None else date.today())
+    if run_date is None:
+        from src.market_calendar import market_today
+
+        run_date = market_today()
+    day = _as_date(run_date)
     if day is None:
         return []
     source = str(source or "auto").lower()

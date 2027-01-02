@@ -52,6 +52,7 @@ def test_paper_group_has_dedicated_section_and_examples():
         in EXAMPLES["paper"]
     )
     assert "paper compare --account TRADE_PLAN" in EXAMPLES["paper"]
+    assert "paper compare-all" in EXAMPLES["paper"]
     assert "paper" in NEW_COMMANDS
 
 

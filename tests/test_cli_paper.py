@@ -565,6 +565,128 @@ def test_paper_compare_cli_errors():
     assert "Invalid --since" in bad_date.output
 
 
+def test_paper_compare_all_cli_renders_and_json(monkeypatch):
+    captured = {}
+
+    def fake_compare(**kwargs):
+        captured.update(kwargs)
+        return {
+            "available": True,
+            "start": "2026-01-02",
+            "end": "2026-03-01",
+            "days": 58,
+            "benchmark_symbol": "XEQT.TO",
+            "leader_key": "PREDICTIONS",
+            "leader_label": "Predictions",
+            "strategies": [
+                {
+                    "key": "REAL",
+                    "label": "Real portfolio",
+                    "total_return": 0.08,
+                    "xirr": 0.12,
+                    "max_drawdown": -0.03,
+                    "excess_return": 0.03,
+                    "vs_real": 0.0,
+                    "net_pnl_cad": 800.0,
+                    "data_points": 2,
+                },
+                {
+                    "key": "PAPER",
+                    "label": "Paper (technical)",
+                    "total_return": 0.02,
+                    "xirr": 0.05,
+                    "max_drawdown": -0.01,
+                    "excess_return": -0.03,
+                    "vs_real": -0.06,
+                    "net_pnl_cad": 200.0,
+                    "data_points": 2,
+                },
+                {
+                    "key": "TRADE_PLAN",
+                    "label": "Trade plan",
+                    "total_return": 0.03,
+                    "xirr": 0.06,
+                    "max_drawdown": -0.02,
+                    "excess_return": -0.02,
+                    "vs_real": -0.05,
+                    "net_pnl_cad": 300.0,
+                    "data_points": 2,
+                },
+                {
+                    "key": "PREDICTIONS",
+                    "label": "Predictions",
+                    "total_return": 0.04,
+                    "xirr": 0.09,
+                    "max_drawdown": -0.02,
+                    "excess_return": -0.01,
+                    "vs_real": -0.04,
+                    "net_pnl_cad": 400.0,
+                    "data_points": 2,
+                },
+            ],
+            "benchmark": {
+                "label": "XEQT.TO",
+                "total_return": 0.05,
+                "max_drawdown": -0.02,
+                "data_points": 2,
+            },
+            "warnings": ["partial history warning"],
+        }
+
+    monkeypatch.setattr(paper, "compare_strategies", fake_compare)
+    runner = CliRunner()
+    result = runner.invoke(
+        app,
+        [
+            "paper",
+            "compare-all",
+            "--accounts",
+            "PAPER,TRADE_PLAN,PREDICTIONS",
+            "--since",
+            "2026-01-02",
+            "--period",
+            "6m",
+            "--benchmark",
+            "XEQT.TO",
+            "--until",
+            "2026-03-01",
+            "--json",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    data = json.loads(result.output)
+    assert len(data["strategies"]) == 4
+    assert captured["accounts"] == "PAPER,TRADE_PLAN,PREDICTIONS"
+    assert captured["since"] == date(2026, 1, 2)
+    assert captured["until"] == date(2026, 3, 1)
+    assert captured["period"] == "6m"
+    assert captured["benchmark"] == "XEQT.TO"
+
+    text = runner.invoke(app, ["paper", "compare-all"])
+    assert text.exit_code == 0, text.output
+    assert "Strategy Comparison" in text.output
+    assert "Predictions" in text.output
+    assert "Trade plan" in text.output
+    assert "Paper (technical)" in text.output
+    assert "Best total return" in text.output
+    assert "partial history warning" in text.output
+
+
+def test_paper_compare_all_cli_unavailable(monkeypatch):
+    monkeypatch.setattr(
+        paper,
+        "compare_strategies",
+        lambda **kwargs: {
+            "available": False,
+            "warnings": ["need more snapshots"],
+        },
+    )
+    result = CliRunner().invoke(app, ["paper", "compare-all"])
+    assert result.exit_code == 0, result.output
+    assert "not available yet" in result.output
+    assert "need more snapshots" in result.output
+
+
 def test_paper_config_cli_updates_and_validates():
     runner = CliRunner()
     updated = runner.invoke(

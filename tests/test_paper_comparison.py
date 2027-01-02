@@ -111,6 +111,56 @@ def test_predictions_paper_account_has_label_and_is_compared():
     assert chart["PREDICTIONS"]["values"] == pytest.approx([0.0, 4.0])
 
 
+def test_three_strategy_comparison_includes_paper_trade_plan_and_predictions():
+    result = comparison.build_strategy_comparison(
+        real_curve=[
+            (date(2026, 1, 1), 100.0),
+            (date(2026, 1, 2), 110.0),
+        ],
+        paper_accounts=[
+            {"account": "PAPER", "kind": "paper", "currency": "CAD", "state": {}},
+            {
+                "account": "TRADE_PLAN",
+                "kind": "paper",
+                "currency": "CAD",
+                "state": {},
+            },
+            {
+                "account": "PREDICTIONS",
+                "kind": "paper",
+                "currency": "CAD",
+                "state": {},
+            },
+        ],
+        paper_snapshots=[
+            _snapshot("PAPER", "2026-01-01", 1000.0),
+            _snapshot("PAPER", "2026-01-02", 1020.0),
+            _snapshot("TRADE_PLAN", "2026-01-01", 1000.0),
+            _snapshot("TRADE_PLAN", "2026-01-02", 1030.0),
+            _snapshot("PREDICTIONS", "2026-01-01", 1000.0),
+            _snapshot("PREDICTIONS", "2026-01-02", 1040.0),
+        ],
+        benchmark_curve=[
+            (date(2026, 1, 1), 100.0),
+            (date(2026, 1, 2), 105.0),
+        ],
+        benchmark_symbol="VFV.TO",
+    )
+    by_key = {row["key"]: row for row in result["strategies"]}
+    assert set(by_key) == {"REAL", "PAPER", "TRADE_PLAN", "PREDICTIONS"}
+    assert by_key["PAPER"]["total_return"] == pytest.approx(0.02)
+    assert by_key["TRADE_PLAN"]["total_return"] == pytest.approx(0.03)
+    assert by_key["PREDICTIONS"]["total_return"] == pytest.approx(0.04)
+    assert by_key["PREDICTIONS"]["excess_return"] == pytest.approx(-0.01)
+    assert result["leader_key"] == "REAL"
+    assert {row["key"] for row in result["strategies"]} == {
+        "REAL",
+        "PAPER",
+        "TRADE_PLAN",
+        "PREDICTIONS",
+    }
+
+
 def test_paper_deposit_flow_excluded_from_twr_and_reported_in_net_pnl():
     state = {
         "transactions": [
@@ -277,7 +327,8 @@ def test_load_strategy_comparison_from_sql_tables():
             text(
                 "INSERT INTO paper_accounts VALUES "
                 "('PAPER', 'paper', 'CAD', '{\"transactions\": []}'), "
-                "('TRADE_PLAN', 'paper', 'CAD', '{\"transactions\": []}')"
+                "('TRADE_PLAN', 'paper', 'CAD', '{\"transactions\": []}'), "
+                "('PREDICTIONS', 'paper', 'CAD', '{\"transactions\": []}')"
             )
         )
         conn.execute(
@@ -286,7 +337,9 @@ def test_load_strategy_comparison_from_sql_tables():
                 "('PAPER', '2026-01-02', 100000, 135000000), "
                 "('PAPER', '2026-01-03', 104000, 135000000), "
                 "('TRADE_PLAN', '2026-01-02', 50000, 135000000), "
-                "('TRADE_PLAN', '2026-01-03', 52500, 135000000)"
+                "('TRADE_PLAN', '2026-01-03', 52500, 135000000), "
+                "('PREDICTIONS', '2026-01-02', 100000, 135000000), "
+                "('PREDICTIONS', '2026-01-03', 106000, 135000000)"
             )
         )
         conn.execute(
@@ -313,4 +366,5 @@ def test_load_strategy_comparison_from_sql_tables():
     assert by_key["REAL"]["total_return"] == pytest.approx(0.10)
     assert by_key["PAPER"]["total_return"] == pytest.approx(0.04)
     assert by_key["TRADE_PLAN"]["total_return"] == pytest.approx(0.05)
+    assert by_key["PREDICTIONS"]["total_return"] == pytest.approx(0.06)
     assert result["benchmark"]["total_return"] == pytest.approx(110.0 / 105.0 - 1.0)

@@ -810,3 +810,181 @@ def load_strategy_comparison(
     if warnings:
         result["warnings"] = [*warnings, *(result.get("warnings") or [])]
     return result
+
+
+def load_local_strategy_comparison(
+    *,
+    accounts: Iterable[str] | None = None,
+    benchmark: str | None = None,
+    start: Any = None,
+    end: Any = None,
+    price_loader: Any = None,
+    fx_loader: Any = None,
+) -> dict[str, Any]:
+    """Build the same comparison from the local SQLite ledger.
+
+    This is the CLI/CI counterpart to :func:`load_strategy_comparison` (which
+    reads the shared Supabase tables for the dashboard).  Call
+    ``paper_sync.pull_paper_state()`` first so CI sees snapshots pushed by the
+    prediction workflow; this loader itself only reads local tables.
+    """
+    from src import market_calendar
+    from src.database import (
+        Account,
+        PortfolioSnapshot,
+        Setting,
+        Transaction,
+        init_db,
+    )
+    from src.instruments import infer_currency
+
+    init_db()
+    warnings: list[str] = []
+    requested_start = _as_date(start)
+    requested_end = _as_date(end)
+
+    configured_bench = ""
+    try:
+        row = Setting.get_or_none(Setting.key == "paper_benchmark")
+        if row is not None:
+            configured_bench = str(row.value or "").strip()
+    except Exception:  # noqa: BLE001 - optional override
+        configured_bench = ""
+    bench_symbol = (
+        str(benchmark or configured_bench or DEFAULT_BENCHMARK).strip().upper()
+    )
+
+    account_query = Account.select().where(Account.kind == "paper")
+    wanted = [
+        str(name).strip().upper()
+        for name in (accounts or [])
+        if str(name).strip()
+    ]
+    if wanted:
+        account_query = account_query.where(Account.name.in_(wanted))
+    selected_accounts = list(account_query.order_by(Account.name))
+    if wanted:
+        found = {acc.name for acc in selected_accounts}
+        for name in wanted:
+            if name not in found:
+                warnings.append(
+                    f"Paper account {name} not found or not active; skipping."
+                )
+
+    paper_accounts: list[dict[str, Any]] = []
+    paper_snapshots: list[dict[str, Any]] = []
+    if selected_accounts:
+        for acc in selected_accounts:
+            txns = (
+                Transaction.select()
+                .where(
+                    (Transaction.account == acc)
+                    & (Transaction.type.in_(["deposit", "withdrawal"]))
+                )
+                .order_by(Transaction.trade_date, Transaction.id)
+            )
+            paper_accounts.append(
+                {
+                    "account": acc.name,
+                    "kind": acc.kind,
+                    "currency": acc.currency or "CAD",
+                    "state": {
+                        "transactions": [
+                            {
+                                "type": txn.type,
+                                "trade_date": txn.trade_date,
+                                "cash_delta_cents": int(txn.cash_delta_cents or 0),
+                            }
+                            for txn in txns
+                        ]
+                    },
+                }
+            )
+        snap_rows = (
+            PortfolioSnapshot.select()
+            .where(
+                PortfolioSnapshot.account.in_([acc.id for acc in selected_accounts])
+            )
+            .order_by(PortfolioSnapshot.snapshot_date, PortfolioSnapshot.id)
+        )
+        for snap in snap_rows:
+            paper_snapshots.append(
+                {
+                    "account": snap.account.name,
+                    "snapshot_date": snap.snapshot_date,
+                    "net_worth_cents": int(snap.net_worth_cents or 0),
+                    "fx_rate_e8": int(snap.fx_rate_e8 or 100_000_000),
+                }
+            )
+
+    real_curve: list[tuple[Any, Any]] = []
+    real_flows: list[tuple[Any, Any]] = []
+    try:
+        from src import performance_report as performance
+
+        real_rows = performance.load_snapshot_curve(account_kind="real")
+        real_curve = [
+            (row["date"], row["net_worth"])
+            for row in real_rows
+            if row.get("net_worth") is not None
+        ]
+        flow_rows = performance.load_external_flows(account_kind="real")
+        real_flows = [
+            (row["date"], row["amount_cad"])
+            for row in flow_rows
+            if row.get("amount_cad")
+        ]
+    except Exception as exc:  # noqa: BLE001 - comparison degrades to warnings
+        log.warning("Could not load local real portfolio history: %s", exc)
+        warnings.append(f"Real portfolio history unavailable: {exc}")
+
+    data_dates: list[date] = [
+        _as_date(row.get("snapshot_date"))
+        for row in paper_snapshots
+    ]  # type: ignore[list-item]
+    data_dates = [when for when in data_dates if when is not None]
+    data_dates.extend(when for when, _value in real_curve if when is not None)
+    if data_dates:
+        range_start = min(data_dates)
+        range_end = max(data_dates)
+    else:
+        today = market_calendar.market_today()
+        range_start = requested_start or today
+        range_end = requested_end or range_start
+    if requested_start is not None and requested_start < range_start:
+        range_start = requested_start
+    if requested_end is not None and requested_end > range_end:
+        range_end = requested_end
+
+    benchmark_curve: list[tuple[date, float]] = []
+    try:
+        from src import performance_report as performance
+
+        load_prices = price_loader or performance.default_price_loader
+        raw_bench = list(load_prices(bench_symbol, range_start, range_end) or [])
+        if raw_bench and infer_currency(bench_symbol) == "USD":
+            load_fx = fx_loader or performance.default_fx_loader
+            fx_points = list(load_fx(range_start, range_end) or [])
+            raw_bench, _adjusted = perf.convert_prices_to_cad(
+                raw_bench, fx_points, "USD"
+            )
+        benchmark_curve = raw_bench
+    except Exception as exc:  # noqa: BLE001 - benchmark is optional
+        log.warning("Could not load local benchmark prices: %s", exc)
+        warnings.append(f"Benchmark price history unavailable: {exc}")
+
+    result = build_strategy_comparison(
+        real_curve=real_curve,
+        real_flows=real_flows,
+        paper_accounts=paper_accounts,
+        paper_snapshots=paper_snapshots,
+        benchmark_curve=benchmark_curve,
+        benchmark_symbol=bench_symbol,
+        start=requested_start,
+        end=requested_end,
+    )
+    if warnings:
+        # Keep the "missing benchmark" warning from the builder in front of
+        # loader-specific warnings, mirroring load_strategy_comparison.
+        result["warnings"] = [*(result.get("warnings") or []), *warnings]
+    return result

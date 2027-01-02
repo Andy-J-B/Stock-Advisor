@@ -5910,6 +5910,124 @@ def paper_compare_cmd(
     )
 
 
+@paper_app.command("compare-all")
+def paper_compare_all_cmd(
+    accounts: Optional[str] = typer.Option(
+        None,
+        "--accounts",
+        help=(
+            "Comma-separated paper accounts to include "
+            "(default: all active paper accounts, e.g. PAPER,TRADE_PLAN,PREDICTIONS)."
+        ),
+    ),
+    since: Optional[str] = typer.Option(
+        None, "--since", help="ISO start date (inclusive)."
+    ),
+    period: str = typer.Option(
+        "1y", "--period", "-p", help="Lookback window: 30d, 6m, 1y, ytd or max."
+    ),
+    benchmark: Optional[str] = typer.Option(
+        None,
+        "--benchmark",
+        "-b",
+        help="Benchmark ticker (default: configured paper_benchmark).",
+    ),
+    until: Optional[str] = typer.Option(
+        None, "--until", help="ISO end date (inclusive)."
+    ),
+    as_json: bool = typer.Option(False, "--json", help="Emit machine-readable JSON."),
+):
+    """Compare all paper strategies, the real portfolio and benchmark side by side."""
+    from src import performance_report
+
+    since_date = _parse_iso_date_option(since, "--since")
+    until_date = _parse_iso_date_option(until, "--until")
+    if period:
+        try:
+            performance_report.parse_period(period)
+        except ValueError as exc:
+            console.print(f"[red]{exc}[/red]")
+            raise typer.Exit(code=1) from None
+
+    try:
+        with console.status("[bold cyan]Comparing paper strategies...[/bold cyan]"):
+            result = paper.compare_strategies(
+                accounts=accounts,
+                since=since_date,
+                period=period,
+                benchmark=benchmark,
+                until=until_date,
+            )
+    except ValueError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=1) from None
+
+    if as_json:
+        typer.echo(json.dumps(result, indent=2, default=str))
+        return
+
+    warnings = result.get("warnings") or []
+    if not result.get("available"):
+        console.print("[yellow]Strategy comparison is not available yet.[/yellow]")
+        for warning in warnings:
+            console.print(f"[yellow]! {warning}[/yellow]")
+        return
+
+    console.print(
+        f"[bold]Strategy Comparison — {result.get('start')} to "
+        f"{result.get('end')} ({result.get('days', 0)}d) · benchmark "
+        f"{result.get('benchmark_symbol')}[/bold]"
+    )
+    if result.get("leader_label"):
+        console.print(
+            f"[green]Best total return over this window: "
+            f"{result.get('leader_label')}[/green]"
+        )
+
+    def _pct(value) -> str:
+        return _fmt_signed_pct(float(value) * 100.0 if value is not None else None)
+
+    table = Table(border_style="bright_blue")
+    table.add_column("Strategy", style="bold cyan")
+    table.add_column("TWR", justify="right")
+    table.add_column("XIRR", justify="right")
+    table.add_column("Max DD", justify="right")
+    table.add_column("Excess vs bench", justify="right")
+    table.add_column("vs real", justify="right")
+    table.add_column("Net P&L (CAD)", justify="right")
+    table.add_column("Snapshots", justify="right")
+    for row in result.get("strategies") or []:
+        table.add_row(
+            str(row.get("label") or row.get("key")),
+            _pct(row.get("total_return")),
+            _pct(row.get("xirr")),
+            _pct(row.get("max_drawdown")),
+            _pct(row.get("excess_return")),
+            _pct(row.get("vs_real")),
+            _fmt_money(row.get("net_pnl_cad")),
+            str(row.get("data_points") or 0),
+        )
+    bench = result.get("benchmark") or {}
+    if bench:
+        table.add_row(
+            f"Benchmark ({bench.get('label')})",
+            _pct(bench.get("total_return")),
+            "[dim]—[/dim]",
+            _pct(bench.get("max_drawdown")),
+            "[dim]—[/dim]",
+            "[dim]—[/dim]",
+            "[dim]—[/dim]",
+            str(bench.get("data_points") or 0),
+        )
+    console.print(table)
+    for warning in warnings:
+        console.print(f"[yellow]! {warning}[/yellow]")
+    console.print(
+        "[dim]All strategies share one common calendar window; paper results are "
+        "a forward test, not financial advice.[/dim]"
+    )
+
+
 @paper_app.command("alerts")
 def paper_alerts_cmd(
     account: Optional[str] = typer.Option(

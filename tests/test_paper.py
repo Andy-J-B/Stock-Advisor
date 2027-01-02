@@ -939,6 +939,79 @@ def test_compare_paper_aligns_real_paper_and_benchmark():
     assert [f["account"] for f in result["real"]["cash_flows"]] == ["CAD"]
 
 
+def test_compare_strategies_includes_paper_trade_plan_and_predictions():
+    for name in ("PAPER", "TRADE_PLAN", "PREDICTIONS"):
+        paper.init_paper(
+            account=name,
+            cash=1_000.0,
+            trade_date=date(2026, 1, 1),
+        )
+    account_values = {
+        "PAPER": 102_000,
+        "TRADE_PLAN": 103_000,
+        "PREDICTIONS": 104_000,
+    }
+    for snap_date, real_cents in (("2026-01-02", 100_000), ("2026-01-04", 110_000)):
+        PortfolioSnapshot.create(
+            snapshot_date=snap_date,
+            account=None,
+            net_worth_cents=real_cents,
+            invested_cents=real_cents,
+            cash_cents=0,
+            fx_rate_e8=135_000_000,
+        )
+        for name, end_cents in account_values.items():
+            cents = 100_000 if snap_date == "2026-01-02" else end_cents
+            PortfolioSnapshot.create(
+                snapshot_date=snap_date,
+                account=Account.get(Account.name == name),
+                net_worth_cents=cents,
+                invested_cents=0,
+                cash_cents=cents,
+                fx_rate_e8=135_000_000,
+            )
+
+    def price_loader(ticker, start, end):
+        assert ticker == "VFV.TO"
+        return [
+            (date(2026, 1, 2), 100.0),
+            (date(2026, 1, 4), 105.0),
+        ]
+
+    result = paper.compare_strategies(
+        sync=False,
+        since=date(2026, 1, 2),
+        period=None,
+        benchmark="VFV.TO",
+        price_loader=price_loader,
+        fx_loader=lambda start, end: [],
+        today=date(2026, 1, 5),
+    )
+    assert result["available"] is True
+    by_key = {row["key"]: row for row in result["strategies"]}
+    assert set(by_key) == {"REAL", "PAPER", "TRADE_PLAN", "PREDICTIONS"}
+    assert by_key["PAPER"]["total_return"] == pytest.approx(0.02)
+    assert by_key["TRADE_PLAN"]["total_return"] == pytest.approx(0.03)
+    assert by_key["PREDICTIONS"]["total_return"] == pytest.approx(0.04)
+    assert by_key["REAL"]["total_return"] == pytest.approx(0.10)
+    assert result["leader_key"] == "REAL"
+    assert result["benchmark"]["total_return"] == pytest.approx(0.05)
+
+    filtered = paper.compare_strategies(
+        sync=False,
+        accounts="PAPER,PREDICTIONS",
+        since=date(2026, 1, 2),
+        period=None,
+        benchmark="VFV.TO",
+        price_loader=price_loader,
+        fx_loader=lambda start, end: [],
+        today=date(2026, 1, 5),
+    )
+    assert {
+        row["key"] for row in filtered["strategies"]
+    } == {"REAL", "PAPER", "PREDICTIONS"}
+
+
 def test_compare_paper_captures_daily_snapshot_and_reports_diff(monkeypatch):
     ledger = Ledger()
     monkeypatch.setattr(

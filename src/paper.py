@@ -1690,6 +1690,64 @@ def compare_paper(
     return result
 
 
+def compare_strategies(
+    *,
+    accounts: Iterable[str] | str | None = None,
+    since: Any = None,
+    period: str | None = "1y",
+    benchmark: str | None = None,
+    until: Any = None,
+    today: date | None = None,
+    sync: bool = True,
+    price_loader: Any = None,
+    fx_loader: Any = None,
+) -> dict[str, Any]:
+    """Compare all active paper strategies plus real and a benchmark together.
+
+    Unlike :func:`compare_paper`, which aligns one paper account with the real
+    portfolio, this aligns every selected paper account (by default the active
+    ``PAPER``, ``TRADE_PLAN``, ``PREDICTIONS`` and any other paper strategies)
+    on one common calendar window.  No compare snapshot is captured here; the
+    per-account ``paper compare`` command remains responsible for its own
+    day-over-day diff.
+    """
+    from src import paper_comparison
+    from src import performance_report as report
+
+    if sync:
+        _pull_paper_sync()
+    init_db()
+    settings = load_paper_settings()
+    bench = str(
+        benchmark or settings["paper_benchmark"] or DEFAULT_PAPER_BENCHMARK
+    ).strip().upper()
+    today_date = today or market_calendar.market_today()
+    requested_start = report.resolve_start(since, period, today=today_date)
+    if isinstance(accounts, str):
+        account_names = [
+            part.strip().upper() for part in accounts.split(",") if part.strip()
+        ]
+    elif accounts is not None:
+        account_names = [
+            str(part).strip().upper() for part in accounts if str(part).strip()
+        ]
+    else:
+        account_names = None
+    result = paper_comparison.load_local_strategy_comparison(
+        accounts=account_names,
+        benchmark=bench,
+        start=requested_start,
+        end=until,
+        price_loader=price_loader,
+        fx_loader=fx_loader,
+    )
+    result["period"] = period
+    result["requested_start"] = (
+        requested_start.isoformat() if requested_start else None
+    )
+    return result
+
+
 # ---------------------------------------------------------------------------
 # Paper alert evaluation
 # ---------------------------------------------------------------------------

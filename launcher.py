@@ -102,7 +102,7 @@ GROUPS: dict[str, list[str]] = {
 GROUP_DESCRIPTIONS: dict[str, str] = {
     "paper": (
         "Paper trading / shadow portfolio: init, status, run (technical, "
-        "trade-plan or predictions source), compare, alerts, config."
+        "trade-plan or predictions source), compare, compare-all, alerts, config."
     ),
     "lots": "List tax lots and correct estimated/legacy lot dates or cost basis.",
     "dividend": "Record and list actual cash dividends.",
@@ -209,6 +209,8 @@ EXAMPLES: dict[str, str] = {
         "paper run --account TRADE_PLAN --source trade-plan\n"
         "paper run --account PREDICTIONS --source predictions\n"
         "paper compare --account TRADE_PLAN\n"
+        "paper compare-all\n"
+        "paper compare-all --accounts PAPER,TRADE_PLAN,PREDICTIONS\n"
         "paper alerts --account PAPER\n"
         "paper config --benchmark VFV.TO"
     ),

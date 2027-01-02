@@ -80,6 +80,18 @@ class TestResolveUsTicker:
         assert us_candidate_tickers("RY.TO") == []
         assert us_candidate_tickers("VFV.TO") == []
 
+    def test_equivalent_symbol_groups_cross_listed_securities(self):
+        from src.ticker_map import equivalent_symbol
+
+        assert equivalent_symbol("VISA.NE") == equivalent_symbol("V") == "V"
+        assert equivalent_symbol("BRK.TO") == equivalent_symbol("BRK-B") == "BRK-B"
+        assert equivalent_symbol("BRK.B") == "BRK-B"
+        assert equivalent_symbol("MU.NE") == equivalent_symbol("MU") == "MU"
+        assert equivalent_symbol("NVDA.NE") == equivalent_symbol("NVDA") == "NVDA"
+        assert equivalent_symbol("RY.TO") == "RY.TO"
+        assert equivalent_symbol("VFV.TO") == "VFV.TO"
+        assert equivalent_symbol("") == ""
+
     @patch("src.ticker_map.yf.Ticker")
     @patch("src.ticker_map.cache_set")
     @patch("src.ticker_map.cache_get", return_value=None)

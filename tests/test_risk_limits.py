@@ -356,6 +356,113 @@ def test_build_risk_report_resolves_cdr_to_us_history():
     assert report["correlation"]["available"] is True
 
 
+def test_build_risk_report_ignores_non_holding_proxy_in_correlation():
+    rng = np.random.default_rng(31)
+    market = rng.normal(0.0004, 0.01, 90)
+    visa = 1.1 * market + rng.normal(0.0, 0.002, 90)
+    other = 0.4 * market + rng.normal(0.0, 0.008, 90)
+    holdings = [
+        {
+            "ticker": "VISA.NE",
+            "value_cad": 50_000.0,
+            "currency": "CAD",
+            "sector": "Financials",
+            "country": "United States",
+            "asset_type": "equity",
+        },
+        {
+            "ticker": "AAA",
+            "value_cad": 40_000.0,
+            "currency": "USD",
+            "sector": "Technology",
+            "country": "United States",
+            "asset_type": "equity",
+        },
+    ]
+    prices = {
+        "VISA.NE": _price_points(visa),
+        "V": _price_points(visa),
+        "AAA": _price_points(other),
+    }
+    report = risk_report.build_risk_report(
+        holdings,
+        cash_cad=10_000.0,
+        net_worth_cad=100_000.0,
+        price_series=prices,
+        ticker_aliases={"VISA.NE": "V"},
+        today=date(2026, 3, 2),
+    )
+
+    matrix = report["correlation"]["matrix"]
+    assert "VISA.NE" in matrix.columns
+    assert "V" not in matrix.columns
+    assert not any(
+        {pair["a"], pair["b"]} == {"VISA.NE", "V"}
+        for pair in report["correlation"]["pairs"]
+    )
+    assert not any(
+        "V" in cluster["tickers"] for cluster in report["correlation"]["clusters"]
+    )
+
+
+def test_build_risk_report_collapses_equivalent_listings_for_correlation():
+    rng = np.random.default_rng(41)
+    market = rng.normal(0.0003, 0.01, 90)
+    visa = 1.1 * market + rng.normal(0.0, 0.002, 90)
+    aaa = 1.2 * market + rng.normal(0.0, 0.002, 90)
+    holdings = [
+        {
+            "ticker": "VISA.NE",
+            "value_cad": 25_000.0,
+            "currency": "CAD",
+            "sector": "Financials",
+            "country": "United States",
+            "asset_type": "equity",
+        },
+        {
+            "ticker": "V",
+            "value_cad": 30_000.0,
+            "currency": "USD",
+            "sector": "Financials",
+            "country": "United States",
+            "asset_type": "equity",
+        },
+        {
+            "ticker": "AAA",
+            "value_cad": 45_000.0,
+            "currency": "USD",
+            "sector": "Technology",
+            "country": "United States",
+            "asset_type": "equity",
+        },
+    ]
+    prices = {
+        "VISA.NE": _price_points(visa),
+        "V": _price_points(visa),
+        "AAA": _price_points(aaa),
+    }
+    report = risk_report.build_risk_report(
+        holdings,
+        net_worth_cad=100_000.0,
+        price_series=prices,
+        today=date(2026, 3, 2),
+    )
+
+    corr = report["correlation"]
+    matrix = corr["matrix"]
+    # V is the larger listing, so the combined V/VISA.NE exposure uses its label.
+    assert "V" in matrix.columns
+    assert "VISA.NE" not in matrix.columns
+    assert not any(
+        {pair["a"], pair["b"]} == {"VISA.NE", "V"} for pair in corr["pairs"]
+    )
+    cluster = next(c for c in corr["clusters"] if "V" in c["tickers"])
+    assert cluster["tickers"] == ["AAA", "V"]
+    # Combined weight includes both listings: 30k + 25k + 45k = 100k.
+    assert cluster["combined_weight_pct"] == pytest.approx(100.0)
+    assert any("Equivalent listings" in warning for warning in report["warnings"])
+
+
 def test_resolve_stat_aliases_is_deterministic_offline():
     aliases = risk_report.resolve_stat_aliases(
         ["nvda.ne", "VISA.NE", "GOOG.NE", "RY.TO", "AAA"]

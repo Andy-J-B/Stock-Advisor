@@ -131,6 +131,19 @@ def _alias_candidates(ticker: str) -> list[str]:
     return out
 
 
+def _equivalence_key(ticker: str) -> str:
+    """Deterministic key shared by USD/CAD listings of the same security."""
+    symbol = str(ticker or "").strip().upper()
+    if not symbol:
+        return ""
+    try:
+        from src import ticker_map
+
+        return str(ticker_map.equivalent_symbol(symbol) or symbol).upper()
+    except Exception:
+        return symbol
+
+
 def resolve_stat_aliases(tickers: Iterable[str]) -> dict[str, str]:
     """Return deterministic US history aliases for Canadian tickers.
 
@@ -361,8 +374,7 @@ def build_risk_report(
         for k, v in (ticker_aliases or {}).items()
         if str(k).strip() and str(v).strip()
     }
-    holding_tickers = {row["ticker"] for row in rows}
-    price_map: dict[str, Any] = dict(raw_price_map)
+    price_map: dict[str, Any] = {}
     mapped_price_tickers: dict[str, str] = {}
     for row in rows:
         ticker = row["ticker"]
@@ -373,20 +385,43 @@ def build_risk_report(
         price_map[ticker] = points
         if source_ticker != ticker:
             mapped_price_tickers[ticker] = source_ticker
-            # Avoid showing the US proxy as a duplicate correlation column
-            # unless it is itself a holding.
-            if source_ticker not in holding_tickers:
-                price_map.pop(source_ticker, None)
-    corr = risk_math.correlation_matrix(price_map, min_obs=min_obs)
-    if not corr["available"]:
-        warnings.append(f"Correlation unavailable: {corr['reason']}")
     weight_pct = {
         r["ticker"]: (r["value_cad"] / net * 100.0) if net > 0 else 0.0 for r in rows
     }
+
+    # Correlation and hidden-concentration clusters operate on economic
+    # exposures, not listing lines: USD/CAD equivalents of the same security
+    # (V/VISA.NE, BRK-B/BRK.TO, MU/MU.NE) collapse into one combined weight.
+    # Proxy series that are not holdings are never correlation columns.
+    equivalence_groups: dict[str, list[dict[str, Any]]] = {}
+    for row in rows:
+        equivalence_groups.setdefault(
+            _equivalence_key(row["ticker"]), []
+        ).append(row)
+    corr_prices: dict[str, Any] = {}
+    corr_weights: dict[str, float] = {}
+    for group_rows in equivalence_groups.values():
+        with_history = [r for r in group_rows if r["ticker"] in price_map]
+        if not with_history:
+            continue
+        representative = max(with_history, key=lambda r: r["value_cad"])
+        label = representative["ticker"]
+        corr_prices[label] = price_map[label]
+        corr_weights[label] = sum(weight_pct[r["ticker"]] for r in group_rows)
+        if len(group_rows) > 1:
+            warnings.append(
+                "Equivalent listings treated as one exposure for correlation "
+                "and clusters: "
+                + ", ".join(sorted(r["ticker"] for r in group_rows))
+                + "."
+            )
+    corr = risk_math.correlation_matrix(corr_prices, min_obs=min_obs)
+    if not corr["available"]:
+        warnings.append(f"Correlation unavailable: {corr['reason']}")
     clusters = (
         risk_math.correlation_clusters(
             corr["matrix"],
-            weight_pct,
+            corr_weights,
             correlation_threshold=_to_float(
                 merged_limits.get("cluster_correlation"), 0.70
             ),

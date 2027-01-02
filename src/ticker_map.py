@@ -99,6 +99,26 @@ def us_candidate_tickers(ticker: str) -> list[str]:
     return candidates
 
 
+def equivalent_symbol(ticker: str) -> str:
+    """Return a deterministic economic-equivalence key for *ticker*.
+
+    Cross-listed Canadian CDRs/TSX symbols share a key with their US listing
+    (``VISA.NE`` / ``V`` -> ``V``, ``BRK.TO`` / ``BRK-B`` / ``BRK.B`` ->
+    ``BRK-B``, ``MU.NE`` / ``MU`` -> ``MU``).  Canadian-only and unresolved
+    symbols keep their own symbol.  Offline: no yfinance or cache I/O.
+    """
+    symbol = str(ticker or "").strip().upper()
+    if not symbol:
+        return ""
+    if _is_canadian(symbol):
+        candidates = us_candidate_tickers(symbol)
+        return candidates[0] if candidates else symbol
+    # Normalise share-class notation (BRK.B -> BRK-B) for US symbols too.
+    if "." in symbol:
+        return symbol.replace(".", "-")
+    return symbol
+
+
 def resolve_us_ticker(ticker: str) -> str:
     """
     Return the US-listed equivalent of *ticker* for Alpha Vantage calls.

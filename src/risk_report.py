@@ -23,6 +23,88 @@ log = logging.getLogger(__name__)
 MIN_OBSERVATIONS = 30
 MIN_VAR_OBSERVATIONS = 20
 
+# Approximate sector look-through for common ETFs/funds whose provider
+# metadata omits a sector.  Weights are fractions of fund NAV and are
+# normalised when applied.  These are static approximations, not live fund
+# holdings, so they only power sector exposure/limit estimates.
+ETF_SECTOR_PROFILES: dict[str, dict[str, float]] = {
+    "KILO-B.TO": {"Gold": 1.0},
+    "KILO.B.TO": {"Gold": 1.0},
+    "KILO.TO": {"Gold": 1.0},
+    # VFV.TO tracks the S&P 500 (broad US large-cap sectors).
+    "VFV.TO": {
+        "Technology": 0.33,
+        "Financial Services": 0.14,
+        "Healthcare": 0.11,
+        "Consumer Cyclical": 0.10,
+        "Communication Services": 0.09,
+        "Industrials": 0.08,
+        "Consumer Defensive": 0.06,
+        "Energy": 0.03,
+        "Utilities": 0.025,
+        "Real Estate": 0.02,
+        "Basic Materials": 0.015,
+    },
+    # VCE.TO tracks the S&P/TSX Capped Composite (broad Canadian sectors).
+    "VCE.TO": {
+        "Financial Services": 0.30,
+        "Energy": 0.17,
+        "Basic Materials": 0.12,
+        "Industrials": 0.12,
+        "Technology": 0.08,
+        "Consumer Cyclical": 0.06,
+        "Communication Services": 0.05,
+        "Utilities": 0.04,
+        "Consumer Defensive": 0.035,
+        "Real Estate": 0.025,
+    },
+}
+
+
+def _etf_sector_profile(ticker: str) -> dict[str, float] | None:
+    symbol = str(ticker or "").strip().upper()
+    if not symbol:
+        return None
+    profile = ETF_SECTOR_PROFILES.get(symbol)
+    if profile is None and symbol.endswith(".TO"):
+        parts = symbol.split(".")
+        if len(parts) > 2 and len(parts[1]) == 1:
+            profile = ETF_SECTOR_PROFILES.get(f"{parts[0]}-{parts[1]}.{parts[2]}")
+    return dict(profile) if profile else None
+
+
+def _sector_exposure_breakdown(
+    rows: list[dict[str, Any]], net_worth: float
+) -> list[dict[str, Any]]:
+    groups: dict[str, float] = {}
+    for row in rows:
+        value = _to_float(row.get("value_cad"))
+        if value <= 0:
+            continue
+        profile = row.get("sector_profile") or {}
+        profile_total = sum(
+            max(_to_float(weight), 0.0) for weight in profile.values()
+        )
+        if profile and profile_total > 0:
+            for sector, weight in profile.items():
+                share = max(_to_float(weight), 0.0) / profile_total
+                if share > 0:
+                    groups[sector] = groups.get(sector, 0.0) + value * share
+            continue
+        sector = _sector_group_label(row.get("sector"))
+        groups[sector] = groups.get(sector, 0.0) + value
+    denominator = float(net_worth) if net_worth and net_worth > 0 else 0.0
+    return [
+        {
+            "group": sector,
+            "value_cad": value,
+            "pct": (value / denominator * 100.0) if denominator > 0 else 0.0,
+        }
+        for sector, value in sorted(
+            groups.items(), key=lambda item: item[1], reverse=True
+        )
+    ]
+
 
 def _to_float(value: Any, default: float = 0.0) -> float:
     try:
@@ -197,7 +279,12 @@ def _select_price_series(
     *,
     min_obs: int = MIN_OBSERVATIONS,
 ) -> tuple[str, Any] | None:
-    """Pick the direct series, or a US-equivalent proxy when it is missing/short."""
+    """Pick the daily series with the most observations.
+
+    Compares the holding's own listing with its US-equivalent candidates so
+    correlation/beta/VaR use the longer history when both sides have data.
+    Ties keep the earlier candidate (direct listing first).
+    """
     options: list[tuple[str, Any, int]] = []
     for key in _price_series_candidates(ticker, aliases):
         if key in price_map and price_map[key] is not None:
@@ -206,9 +293,6 @@ def _select_price_series(
                 options.append((key, price_map[key], count))
     if not options:
         return None
-    for key, points, count in options:
-        if count >= min_obs:
-            return key, points
     best = max(options, key=lambda item: item[2])
     return best[0], best[1]
 
@@ -269,6 +353,9 @@ def build_risk_report(
             currency = "CAD" if ticker.endswith((".TO", ".V", ".NE")) else "USD"
         asset_type = str(raw.get("asset_type") or "equity").lower()
         sector = _sector_group_label(raw.get("sector"))
+        sector_profile = _etf_sector_profile(ticker)
+        if sector_profile:
+            sector = "Diversified"
         country = str(
             raw.get("country") or _country_from_currency(ticker, currency)
         ).strip()
@@ -278,6 +365,7 @@ def build_risk_report(
                 "value_cad": value,
                 "currency": currency,
                 "sector": sector,
+                "sector_profile": sector_profile,
                 "country": country,
                 "asset_type": asset_type,
                 "beta": raw.get("beta"),
@@ -301,7 +389,7 @@ def build_risk_report(
 
     concentration = risk_math.concentration_metrics(rows, net, cash_cad=cash)
     exposures = {
-        "sector": risk_math.exposure_breakdown(rows, "sector", net),
+        "sector": _sector_exposure_breakdown(rows, net),
         "country": risk_math.exposure_breakdown(rows, "country", net),
         "currency": risk_math.exposure_breakdown(rows, "currency", net),
         "asset_type": risk_math.exposure_breakdown(rows, "asset_type", net),
@@ -349,7 +437,7 @@ def build_risk_report(
         )
 
     warnings: list[str] = []
-    if any(r["sector"] == "Unknown" for r in rows):
+    if any(r["sector"] == "Unknown" and not r.get("sector_profile") for r in rows):
         warnings.append(
             "Some holdings have no sector metadata; sector exposure and the "
             "sector limit treat them as Unknown."
@@ -357,7 +445,9 @@ def build_risk_report(
     etf_unknown = [
         r["ticker"]
         for r in rows
-        if r["asset_type"] == "etf" and r["sector"] == "Unknown"
+        if r["asset_type"] == "etf"
+        and r["sector"] == "Unknown"
+        and not r.get("sector_profile")
     ]
     if etf_unknown:
         warnings.append(
@@ -400,13 +490,24 @@ def build_risk_report(
         ).append(row)
     corr_prices: dict[str, Any] = {}
     corr_weights: dict[str, float] = {}
-    for group_rows in equivalence_groups.values():
+    # Rank correlation columns/clusters by combined economic weight.
+    ranked_groups = sorted(
+        equivalence_groups.values(),
+        key=lambda group: sum(r["value_cad"] for r in group),
+        reverse=True,
+    )
+    for group_rows in ranked_groups:
         with_history = [r for r in group_rows if r["ticker"] in price_map]
         if not with_history:
             continue
         representative = max(with_history, key=lambda r: r["value_cad"])
         label = representative["ticker"]
-        corr_prices[label] = price_map[label]
+        # Use the longest available equivalent series for this exposure.
+        best_series = max(
+            (price_map[r["ticker"]] for r in with_history),
+            key=_series_return_count,
+        )
+        corr_prices[label] = best_series
         corr_weights[label] = sum(weight_pct[r["ticker"]] for r in group_rows)
         if len(group_rows) > 1:
             warnings.append(
@@ -901,38 +1002,37 @@ def load_risk_report_context(
         best_source = ticker
         best_count = _series_return_count(best_points)
         tried: list[str] = []
+        # Always compare deterministic US equivalents so the longer history
+        # wins even when the Canadian listing already has enough observations.
+        for alias in _alias_candidates(ticker):
+            if alias in tried:
+                continue
+            tried.append(alias)
+            alias_points = _load_points(alias)
+            count = _series_return_count(alias_points)
+            if count > best_count:
+                best_points = alias_points
+                best_source = alias
+                best_count = count
         if best_count < MIN_OBSERVATIONS:
-            for alias in _alias_candidates(ticker):
-                if alias in tried:
-                    continue
-                tried.append(alias)
-                alias_points = _load_points(alias)
+            # Last-resort resolver for Canadian symbols not covered by the
+            # static map / .NE convention.  Failures fall back to the
+            # original ticker and preserve the explicit beta warning.
+            try:
+                from src import ticker_map
+
+                resolved = str(ticker_map.resolve_us_ticker(ticker) or "").strip().upper()
+            except Exception as exc:  # noqa: BLE001
+                log.debug("Risk ticker resolution failed for %s: %s", ticker, exc)
+                resolved = ticker
+            if resolved and resolved != ticker and resolved not in tried:
+                tried.append(resolved)
+                alias_points = _load_points(resolved)
                 count = _series_return_count(alias_points)
                 if count > best_count:
                     best_points = alias_points
-                    best_source = alias
+                    best_source = resolved
                     best_count = count
-                if best_count >= MIN_OBSERVATIONS:
-                    break
-            if best_count < MIN_OBSERVATIONS:
-                # Last-resort resolver for Canadian symbols not covered by the
-                # static map / .NE convention.  Failures fall back to the
-                # original ticker and preserve the explicit beta warning.
-                try:
-                    from src import ticker_map
-
-                    resolved = str(ticker_map.resolve_us_ticker(ticker) or "").strip().upper()
-                except Exception as exc:  # noqa: BLE001
-                    log.debug("Risk ticker resolution failed for %s: %s", ticker, exc)
-                    resolved = ticker
-                if resolved and resolved != ticker and resolved not in tried:
-                    tried.append(resolved)
-                    alias_points = _load_points(resolved)
-                    count = _series_return_count(alias_points)
-                    if count > best_count:
-                        best_points = alias_points
-                        best_source = resolved
-                        best_count = count
         if best_source != ticker:
             ticker_aliases[ticker] = best_source
 

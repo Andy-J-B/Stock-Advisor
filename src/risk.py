@@ -513,6 +513,16 @@ def stress_tests(
             country = "Canada" if currency == "CAD" else "United States"
         sectors_raw = raw.get("sector") or ""
         sector_label = str(sectors_raw).strip() if sectors_raw else "Unknown"
+        profile_raw = raw.get("sector_profile") or {}
+        sector_profile: dict[str, float] = {}
+        if isinstance(profile_raw, dict):
+            for key, weight in profile_raw.items():
+                try:
+                    parsed = float(weight)
+                except (TypeError, ValueError):
+                    continue
+                if parsed > 0:
+                    sector_profile[str(key)] = parsed
         asset_type = str(raw.get("asset_type") or "equity").lower()
         rows.append(
             {
@@ -521,6 +531,7 @@ def stress_tests(
                 "currency": currency,
                 "country": country,
                 "sector": sector_label,
+                "sector_profile": sector_profile,
                 "asset_type": asset_type,
                 "beta": beta_map.get(ticker, 1.0),
             }
@@ -618,15 +629,33 @@ def stress_tests(
     if sector_shock is None:
         weights: dict[str, float] = {}
         for row in rows:
-            weights[row["sector"]] = weights.get(row["sector"], 0.0) + row["value_cad"]
+            profile = row["sector_profile"]
+            total_profile = sum(profile.values())
+            if profile and total_profile > 0:
+                for sector, weight in profile.items():
+                    weights[sector] = (
+                        weights.get(sector, 0.0)
+                        + row["value_cad"] * weight / total_profile
+                    )
+            else:
+                weights[row["sector"]] = (
+                    weights.get(row["sector"], 0.0) + row["value_cad"]
+                )
         sector_shock = max(weights, key=weights.get) if weights else None
     if sector_shock:
-        pnl_map = {
-            row["ticker"]: (
-                row["value_cad"] * -0.20 if row["sector"] == sector_shock else 0.0
-            )
-            for row in rows
-        }
+        pnl_map = {}
+        for row in rows:
+            profile = row["sector_profile"]
+            total_profile = sum(profile.values())
+            if profile and total_profile > 0:
+                share = profile.get(sector_shock, 0.0) / total_profile
+                pnl_map[row["ticker"]] = row["value_cad"] * -0.20 * share
+            else:
+                pnl_map[row["ticker"]] = (
+                    row["value_cad"] * -0.20
+                    if row["sector"] == sector_shock
+                    else 0.0
+                )
         _add(
             f"sector_minus_20:{sector_shock}",
             f"Hypothetical: {sector_shock} sector -20%",

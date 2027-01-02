@@ -463,6 +463,111 @@ def test_build_risk_report_collapses_equivalent_listings_for_correlation():
     assert any("Equivalent listings" in warning for warning in report["warnings"])
 
 
+def test_build_risk_report_prefers_longer_us_equivalent_history():
+    rng = np.random.default_rng(51)
+    market = rng.normal(0.0003, 0.01, 90)
+    visa = 1.1 * market + rng.normal(0.0, 0.002, 90)
+    other = 0.4 * market + rng.normal(0.0, 0.008, 90)
+    holdings = [
+        {
+            "ticker": "VISA.NE",
+            "value_cad": 60_000.0,
+            "currency": "CAD",
+            "sector": "Financials",
+            "country": "United States",
+            "asset_type": "equity",
+        },
+        {
+            "ticker": "AAA",
+            "value_cad": 30_000.0,
+            "currency": "USD",
+            "sector": "Technology",
+            "country": "United States",
+            "asset_type": "equity",
+        },
+    ]
+    prices = {
+        # Direct CDR has enough observations, but the US listing is longer.
+        "VISA.NE": _price_points(visa)[:41],
+        "V": _price_points(visa),
+        "AAA": _price_points(other),
+    }
+    report = risk_report.build_risk_report(
+        holdings,
+        cash_cad=10_000.0,
+        net_worth_cad=100_000.0,
+        price_series=prices,
+        benchmark_series=_price_points(market),
+        benchmark_label="SPY",
+        today=date(2026, 3, 2),
+    )
+
+    corr = report["correlation"]
+    assert corr["available"] is True
+    assert corr["observations"] >= 80
+    assert "VISA.NE" in corr["matrix"].columns
+    assert "V" not in corr["matrix"].columns
+    assert all(pair["observations"] >= 80 for pair in corr["pairs"])
+    beta = report["beta"]["by_ticker"]["VISA.NE"]
+    assert beta["price_ticker"] == "V"
+    assert beta["observations"] >= 80
+
+
+def test_build_risk_report_looks_through_known_etf_sectors():
+    holdings = [
+        {
+            "ticker": "VFV.TO",
+            "value_cad": 50_000.0,
+            "currency": "CAD",
+            "sector": "",
+            "country": "Canada",
+            "asset_type": "etf",
+        },
+        {
+            "ticker": "VCE.TO",
+            "value_cad": 25_000.0,
+            "currency": "CAD",
+            "sector": "",
+            "country": "Canada",
+            "asset_type": "etf",
+        },
+        {
+            "ticker": "KILO-B.TO",
+            "value_cad": 15_000.0,
+            "currency": "CAD",
+            "sector": "",
+            "country": "Canada",
+            "asset_type": "etf",
+        },
+    ]
+    report = risk_report.build_risk_report(
+        holdings,
+        cash_cad=10_000.0,
+        net_worth_cad=100_000.0,
+        price_series={},
+        today=date(2026, 3, 2),
+    )
+
+    sectors = {row["group"]: row for row in report["exposures"]["sector"]}
+    assert "Unknown" not in sectors
+    assert sectors["Technology"]["value_cad"] == pytest.approx(18_500.0)
+    assert sectors["Financial Services"]["value_cad"] == pytest.approx(14_500.0)
+    assert sectors["Gold"]["value_cad"] == pytest.approx(15_000.0)
+    assert not any("ETF look-through unavailable" in w for w in report["warnings"])
+    assert not any("no sector metadata" in w for w in report["warnings"])
+    assert not any(item["key"] == "max_sector_pct" for item in report["breaches"])
+
+    # Sector shock follows the look-through weights, not the full ETF weight.
+    shock = next(
+        row
+        for row in report["stress_tests"]
+        if row["key"].startswith("sector_minus_20:")
+    )
+    assert shock["key"] == "sector_minus_20:Technology"
+    assert shock["pnl_cad"] == pytest.approx(-3_700.0)
+    assert risk_report._etf_sector_profile("KILO.B.TO") == {"Gold": 1.0}
+
+
 def test_resolve_stat_aliases_is_deterministic_offline():
     aliases = risk_report.resolve_stat_aliases(
         ["nvda.ne", "VISA.NE", "GOOG.NE", "RY.TO", "AAA"]

@@ -151,6 +151,16 @@ jobs:
           FMP_API_KEY: ${{ secrets.FMP_API_KEY }}
         run: python main.py paper compare --account TRADE_PLAN --json | tee paper-plan-compare.json
 
+      - name: Capture all-strategy comparison
+        env:
+          DATABASE_URL: ${{ secrets.SUPABASE_DB_URL }}
+          DATABASE_REST_URL: ${{ secrets.SUPABASE_REST_URL }}
+          SUPABASE_PUBLISHABLE_KEY: ${{ secrets.SUPABASE_PUBLISHABLE_KEY }}
+          ALPHAVANTAGE_API_KEY: ${{ secrets.ALPHAVANTAGE_API_KEY }}
+          FINNHUB_API_KEY: ${{ secrets.FINNHUB_API_KEY }}
+          FMP_API_KEY: ${{ secrets.FMP_API_KEY }}
+        run: python main.py paper compare-all --json | tee paper-compare-all.json
+
       - name: Publish paper tracker summary
         if: always()
         run: |
@@ -282,8 +292,59 @@ jobs:
                   f"{capture.get('captured_on')}.",
               ]
 
+          def append_strategy_compare(filename):
+              global lines
+              path = pathlib.Path(filename)
+              if not path.exists():
+                  return
+              try:
+                  data = json.loads(path.read_text())
+              except Exception as exc:
+                  lines.extend(["", f"Could not parse {filename}: {exc}"])
+                  return
+              lines.extend(["", "## Strategy comparison — all paper accounts", ""])
+              if not data.get("available"):
+                  lines.append("Comparison is not available yet.")
+                  for warning in data.get("warnings") or []:
+                      lines.append(f"- Warning: {warning}")
+                  return
+              lines.append(
+                  f"Common window: **{data.get('start')} → {data.get('end')}** "
+                  f"({data.get('days', 0)} days) · benchmark "
+                  f"**{data.get('benchmark_symbol')}**"
+              )
+              if data.get("leader_label"):
+                  lines.append(f"Best total return: **{data.get('leader_label')}**")
+              lines += [
+                  "",
+                  "| Strategy | TWR | XIRR | Max drawdown | Excess vs benchmark | vs real | Net P&L (CAD) | Snapshots |",
+                  "|---|---:|---:|---:|---:|---:|---:|---:|",
+              ]
+              for row in data.get("strategies") or []:
+                  lines.append(
+                      f"| {row.get('label')} | "
+                      f"{fmt(row.get('total_return'), 'pct')} | "
+                      f"{fmt(row.get('xirr'), 'pct')} | "
+                      f"{fmt(row.get('max_drawdown'), 'pct')} | "
+                      f"{fmt(row.get('excess_return'), 'pct')} | "
+                      f"{fmt(row.get('vs_real'), 'pct')} | "
+                      f"{fmt(row.get('net_pnl_cad'), 'money')} | "
+                      f"{row.get('data_points') or 0} |"
+                  )
+              bench = data.get("benchmark") or {}
+              if bench:
+                  lines.append(
+                      f"| Benchmark ({bench.get('label')}) | "
+                      f"{fmt(bench.get('total_return'), 'pct')} | — | "
+                      f"{fmt(bench.get('max_drawdown'), 'pct')} | — | — | — | "
+                      f"{bench.get('data_points') or 0} |"
+                  )
+              for warning in data.get("warnings") or []:
+                  lines.append(f"- Warning: {warning}")
+
           append_compare("Paper shadow portfolio (technical)", "paper-compare.json")
           append_compare("Trade-plan paper portfolio", "paper-plan-compare.json")
+          append_strategy_compare("paper-compare-all.json")
 
           run_path = pathlib.Path("paper-plan-run.json")
           if run_path.exists():
@@ -341,6 +402,7 @@ jobs:
             paper-plan-init.json
             paper-plan-run.json
             paper-plan-compare.json
+            paper-compare-all.json
           if-no-files-found: warn
           retention-days: 14
 

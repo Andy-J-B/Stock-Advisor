@@ -52,9 +52,16 @@ def initialize_app():
     Legacy ``portfolio.json`` / ``settings.json`` files are no longer created;
     the ledger and the ``setting`` table are the source of truth.  Existing
     JSON files are still imported once by ``database._migrate_from_json``.
+
+    In non-interactive runs (CI), setup messages go to stderr so commands run
+    with ``--json`` keep stdout machine-readable.
     """
+    interactive = sys.stdin.isatty() and not os.environ.get("CI")
+    info_console = console if interactive else Console(stderr=True)
     if not DATA_DIR.exists():
-        console.print("[bold yellow]First time setup: Creating data directories...[/bold yellow]")
+        info_console.print(
+            "[bold yellow]First time setup: Creating data directories...[/bold yellow]"
+        )
         DATA_DIR.mkdir(parents=True, exist_ok=True)
 
     init_db()
@@ -65,11 +72,11 @@ def initialize_app():
     # In CI or any non-interactive shell there is no one to answer the
     # risk-profile prompts, so fall back to a sensible default instead of
     # blocking on stdin (which aborts with EOF in GitHub Actions).
-    if sys.stdin.isatty() and not os.environ.get("CI"):
+    if interactive:
         risk_allocation = _prompt_risk_allocation()
     else:
         risk_allocation = dict(DEFAULT_RISK_ALLOCATION)
-        console.print(
+        info_console.print(
             "[yellow]Non-interactive environment: using default risk allocation "
             "(30/40/30). Run `settings` to customize.[/yellow]"
         )
@@ -80,5 +87,5 @@ def initialize_app():
     )
     Setting.get_or_create(key="currency", defaults={"value": "USD"})
 
-    console.print("[bold green]Profile saved successfully![/bold green]\n")
+    info_console.print("[bold green]Profile saved successfully![/bold green]\n")
     return True

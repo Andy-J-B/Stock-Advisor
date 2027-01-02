@@ -39,3 +39,11 @@ def test_initialize_app_is_idempotent():
     assert setup.initialize_app() is True
     assert setup.initialize_app() is False
     assert Setting.select().where(Setting.key == "risk_allocation").count() == 1
+
+
+def test_initialize_app_noninteractive_messages_go_to_stderr(capsys):
+    assert setup.initialize_app() is True
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "Non-interactive environment" in captured.err
+    assert "Profile saved successfully" in captured.err

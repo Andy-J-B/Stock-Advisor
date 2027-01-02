@@ -354,7 +354,8 @@ def test_sync_cli_json_includes_run_date(monkeypatch):
     result = runner.invoke(app, ["sync-predictions", "/snap", "--json"])
 
     assert result.exit_code == 0, result.output
-    payload = json.loads(result.output[result.output.index("{") :])
+    # --json stdout must be pure JSON even on first-run CI setup.
+    payload = json.loads(result.stdout)
     assert payload["run_date"] == "2026-01-02"
     assert payload["snapshot_id"] == "snap"
 

@@ -54,7 +54,7 @@ Never edit committed runtime data under `data/`.
 | `src/portfolio.py` | Compatibility facade over the ledger plus FX conversion and Supabase auto-sync. |
 | `src/paper.py` | Paper/shadow account lifecycle, plan execution (technical, daily `TRADE_PLAN`, and quant-alg `PREDICTIONS` consensus sources), status, compare/diff capture and paper alerts; pulls/pushes shared state around commands. |
 | `src/paper_sync.py` | Shared paper state in Supabase (`paper_accounts`, `paper_snapshots`, `paper_compare_snapshots`, `paper_settings`) with offline fallback and local-vs-remote merge rules. |
-| `src/paper_comparison.py` | Dashboard strategy comparison over a common window: real portfolio vs active paper accounts (`PAPER`, `TRADE_PLAN`, `PREDICTIONS`) vs benchmark, with TWR/XIRR/drawdown/net P&L and best-effort Supabase loading. |
+| `src/paper_comparison.py` | Strategy comparison over a common window: real portfolio vs active paper accounts (`PAPER`, `TRADE_PLAN`, `PREDICTIONS`) vs benchmark, with TWR/XIRR/drawdown/net P&L, best-effort Supabase loading for the dashboard and local SQLite loading for `paper compare-all`. |
 | `src/config.py`, `src/setup.py` | Risk-allocation settings and first-run seeding. |
 | `src/data_client.py` | yfinance/FMP/Finnhub/FX calls + TTL caching + batch fetching. |
 | `src/alpha_vantage.py` | Alpha Vantage client (news sentiment, fundamentals, technicals, movers). |
@@ -220,7 +220,11 @@ When adding a command:
   default 10). Keep the graceful empty/warning fallback when Supabase REST is
   unavailable, and preserve one-per-ticker-per-day idempotency for prediction
   reruns. `.github/workflows/prediction-snapshot.yml` initializes `PREDICTIONS`
-  and runs the tracker after `sync-predictions`.
+  and runs the tracker after `sync-predictions`. `paper compare-all` (and
+  `src.paper_comparison.load_local_strategy_comparison`) compares all active
+  paper strategies plus real and benchmark over one common window; `paper-daily`
+  publishes that comparison in its job summary/artifacts as well as the
+  dashboard's Strategy Comparison tab.
 
 ## Testing conventions
 

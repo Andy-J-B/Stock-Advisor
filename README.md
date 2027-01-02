@@ -110,6 +110,7 @@ python main.py paper init [--account PAPER] [--cash 100000] [--currency CAD] [--
 python main.py paper status [--account PAPER] [--require-eligible] [--json]
 python main.py paper run [--account NAME] [--source technical|trade-plan|predictions] [--tickers NVDA,MSFT.TO] [--limit 10] [--no-watchlist] [--remote-watchlist] [--dry-run] [--ignore-earnings] [--date 2026-01-02]
 python main.py paper compare [--account PAPER] [--since 2026-01-01] [--period 1y] [--benchmark VFV.TO] [--capture/--no-capture] [--json]
+python main.py paper compare-all [--accounts PAPER,TRADE_PLAN,PREDICTIONS] [--since 2026-01-01] [--period 1y] [--benchmark VFV.TO] [--json]
 python main.py paper alerts [--account PAPER] [--now 2026-06-15T15:00:00Z] [--json]
 python main.py paper sync [--account NAME] [--pull-only|--push-only] [--json]
 python main.py paper config [--virtual-cash 100000] [--benchmark VFV.TO] [--min-days 90] [--commission-bps 10] [--slippage-bps 5] [--fx-spread-bps 10]
@@ -125,6 +126,9 @@ python main.py paper init --account PREDICTIONS
 python main.py paper run --account PREDICTIONS --source predictions --date 2026-01-02
 python main.py paper status --account PREDICTIONS
 python main.py paper compare --account PREDICTIONS
+
+# Side-by-side comparison of every paper strategy + real + benchmark
+python main.py paper compare-all
 ```
 
 - **`paper init`** creates the `PAPER` account with virtual cash (default CAD
@@ -194,6 +198,13 @@ python main.py paper compare --account PREDICTIONS
   "Changes since <previous capture>" table (CLI) with metric deltas and
   added/removed/changed holdings; rerunning on the same day updates that day's
   capture in place, and `--no-capture` computes the diff without saving.
+- **`paper compare-all`** builds one side-by-side strategy table and common
+  calendar window for all active paper accounts (by default `PAPER`,
+  `TRADE_PLAN`, `PREDICTIONS` and any other active paper accounts), the real
+  portfolio and the benchmark. Use `--accounts` to select a subset. It reads
+  shared paper state pulled from Supabase, reports TWR/XIRR/max drawdown/net
+  P&L/excess returns, and writes no compare diff capture (use `paper compare`
+  for per-account day-over-day diffs).
 - **Daily schedule** — `.github/workflows/paper-daily.yml` runs weekdays after
   the US/TSX close (22:23 UTC) through the same NYSE/TSX trading-day guard,
   shares paper accounts, snapshots, compare baselines and settings through the
@@ -201,10 +212,11 @@ python main.py paper compare --account PREDICTIONS
   fallback), initializes both `PAPER` and
   `TRADE_PLAN`, runs the technical `paper run --remote-watchlist` and the
   trade-plan `paper run --account TRADE_PLAN --source trade-plan`, then captures
-  both `paper compare` diffs, writes both metric/diff tables plus the day's
+  both `paper compare` diffs and the all-strategy `paper compare-all` snapshot,
+  writes both metric/diff tables plus the all-strategy comparison and the day's
   plan-execution counts to the job summary, and uploads the JSON
   `paper-run.json` / `paper-compare.json` / `paper-plan-run.json` /
-  `paper-plan-compare.json` artifacts. Manual dispatch accepts `force` and
+  `paper-plan-compare.json` / `paper-compare-all.json` artifacts. Manual dispatch accepts `force` and
   `tickers`; set the optional `PAPER_TICKERS` repo variable to override the
   technical watchlist. Locally, schedule the same cycle after close, e.g.:
   `15 18 * * 1-5 cd /path/to/Stock-Advisor && .venv/bin/python main.py paper init && .venv/bin/python main.py paper init --account TRADE_PLAN && .venv/bin/python main.py paper run && .venv/bin/python main.py paper run --account TRADE_PLAN --source trade-plan && .venv/bin/python main.py paper compare && .venv/bin/python main.py paper compare --account TRADE_PLAN`.

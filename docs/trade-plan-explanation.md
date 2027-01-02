@@ -177,6 +177,7 @@ python main.py paper init --account PREDICTIONS
 python main.py paper run --account PREDICTIONS --source predictions --date 2026-01-02
 python main.py paper status --account PREDICTIONS
 python main.py paper compare --account PREDICTIONS
+python main.py paper compare-all
 ```
 
 - **Universe:** tickers with a directional consensus on that run date's

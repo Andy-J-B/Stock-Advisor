@@ -302,7 +302,11 @@ history when the CDR's own series is missing or too short, while keeping the
 original ticker and CAD currency for weights and exposure. USD/CAD listings of
 the same security (`V`/`VISA.NE`, `BRK-B`/`BRK.TO`, `MU`/`MU.NE`) collapse into
 one exposure for correlation and hidden-concentration clusters instead of being
-compared as duplicate holdings. Historical and
+compared as duplicate holdings. When both listings have history, correlation
+and beta use whichever series has the most observations (usually the US listing).
+Known ETFs whose provider metadata omits a sector use static approximate sector
+look-through: `VFV.TO` (S&P 500), `VCE.TO` (S&P/TSX Composite) and
+`KILO-B.TO`/`KILO.B.TO` (gold). Historical and
 hypothetical stress figures are estimates with their assumptions shown. Run
 `python main.py risk-report --check` in CI/scheduled jobs to exit non-zero on
 any breach.
